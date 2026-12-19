@@ -1,1 +1,35 @@
-# cp77_daz_bridge
+# CP77 DAZ Bridge
+
+Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
+
+- Turns a V body (vanilla, Hyst Angel or another body mod) into morph sliders for Genesis
+- Sends dressed Genesis figures from DAZ Studio to Blender, already fitted and weighted
+- Weight painting, pose tests and cloth bones for skirts and dresses
+- Exports `.glb` files for WolvenKit with GarmentSupport and textures
+
+Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; the head slider needs that figure.
+
+## Install
+
+1. Download [`cp77_daz_bridge.py`](cp77_daz_bridge.py).
+2. In Blender, open **Edit > Preferences > Add-ons**, choose **Install from Disk** and pick the file.
+3. In the 3D Viewport, press **N** and open the **CP77 DAZ** tab.
+
+Later versions can be installed with the update button in that tab.
+
+## Use
+
+1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. The sliders are in **Parameters > Actor > CP77**.
+2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
+3. **Tweak and weights:** edit the shape, test poses and paint weights.
+4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit.
+
+Folders and settings are saved outside the add-on, so updates and new files do not reset them.
+
+## Before you share a mod
+
+DAZ content in a game needs an [Interactive License](https://www.daz3d.com/interactive-license-info). Ask the authors of body mods before you include their files.
+
+## Credits
+
+Made by **ryourbee** · [Instagram](https://instagram.com/rayandiakhmad)

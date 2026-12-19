@@ -1,24 +1,28 @@
-"""CP77 DAZ Bridge: baju DAZ Studio ke Cyberpunk 2077.
+"""CP77 DAZ Bridge: bring DAZ Studio clothing to Cyberpunk 2077.
 
-Pasang : Edit > Preferences > Add-ons > Install from Disk > pilih file ini.
-Panel  : 3D Viewport > tekan N > tab "CP77 DAZ".
+Made by ryourbee (https://instagram.com/rayandiakhmad).
 
-1. Morph   : pilih .glb badan V (Angel, vanilla, atau mod lain). Add-on membuat morph
-             Genesis dan script "CP77 Kirim <badan>" di DAZ.
-2. Buka    : di DAZ, pakaikan baju lalu jalankan script itu. Blender terbuka dengan baju
-             yang sudah pas, lengkap dengan weight dari badan V.
-3. Tweak   : ubah bentuk, cat weight, coba pose. Untuk kain, ambil weight dari rangka kain.
-4. Export  : weight dirapikan, GarmentSupport dan tekstur dibuat, lalu .glb disimpan.
+Install: Edit > Preferences > Add-ons > Install from Disk, then pick this file.
+Panel:   3D Viewport > press N > "CP77 DAZ" tab.
 
-Tidak ada file DAZ asli yang diubah. Untuk menghapus morph, hapus file .dsf-nya.
+1. Body    Pick the .glb files of V's body. The add-on writes morph sliders for Genesis
+           and a "CP77 Send" script for DAZ Studio.
+2. Open    Dress Genesis in DAZ Studio and run that script. Blender opens with the
+           clothing already fitted and weighted to V's body.
+3. Tweak   Edit the shape, paint weights, test poses, add cloth bones.
+4. Export  Weights, GarmentSupport and textures are finished and saved with the .glb.
+
+Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 """
 
 bl_info = {
     "name": "CP77 DAZ Bridge",
-    "version": (3, 4, 0),
+    "author": "ryourbee",
+    "version": (4, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
-    "description": "Jadikan badan Cyberpunk sebagai morph Genesis, lalu bawa bajunya kembali",
+    "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
+    "doc_url": "https://github.com/idnayar/cp77_daz_bridge",
     "category": "Import-Export",
 }
 
@@ -48,24 +52,37 @@ from bpy.props import (
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-WELD = 1e-5  # meter; vertex kembar di seam UV dianggap satu titik
+WELD = 1e-5  # metres; vertices this close count as one (UV seams)
 GS_KEY = "GarmentSupport"
-MAX_VERTICES = 65535  # batas per submesh
-MAX_BUFFER = 1_400_000  # byte; WolvenKit 9.1.1 bisa salah menulis mesh yang lebih besar
-MAX_INFLUENCES = 8  # batas bobot per vertex di WolvenKit
+MAX_VERTICES = 65535  # per submesh
+MAX_BUFFER = 1_400_000  # bytes; WolvenKit 9.1.1 may write larger meshes incorrectly
+MAX_INFLUENCES = 8  # WolvenKit's limit per vertex
 VENDOR = "CP77 Bridge"
-SEND = "_Kirim"  # akhiran nama morph tersembunyi yang dipakai script kirim
+AUTHOR, AUTHOR_URL = "ryourbee", "https://instagram.com/rayandiakhmad"
+SEND = "_Send"  # suffix of the hidden morph used by the send script
+REPORT = "CP77 Report"
+
+# Settings used while converting. Everything in this table is remembered between sessions.
+DEFAULTS = {
+    "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
+    "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
+    "repair": True, "repair_limit": 0.01, "textures": True, "texture_size": "2048",
+    "all_bodies": False,
+}
+# Folders and names. Remembered too, and never touched by "Reset settings".
+PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
+          "repo", "auto_check")
 HOME = Path.home()
 
 
-# ---------------------------------------------------------------- geometri
+# ---------------------------------------------------------------- geometry
 
 def unit(v):
     return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
 
 
 def vertex_normals(co, tris):
-    """Normal per vertex, berbobot luas segitiga."""
+    """Vertex normals, weighted by triangle area."""
     a, b, c = co[tris[:, 0]], co[tris[:, 1]], co[tris[:, 2]]
     face = np.cross(b - a, c - a)
     out = np.zeros_like(co)
@@ -75,7 +92,7 @@ def vertex_normals(co, tris):
 
 
 def weld(co):
-    """Gabungkan vertex yang posisinya sama. Balikan: (indeks wakil, peta balik)."""
+    """Merge vertices at the same position. Returns (representatives, map back)."""
     key = np.round(co / WELD).astype(np.int64)
     _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
     return first, inverse.reshape(-1)
@@ -89,7 +106,7 @@ def unique_edges(tris):
 
 
 def smooth(values, edges, rounds, strength=0.5):
-    """Haluskan data per vertex di sepanjang edge."""
+    """Smooth per-vertex data along the edges."""
     if not len(edges) or rounds <= 0:
         return values
     n = len(values)
@@ -109,7 +126,7 @@ def smooth(values, edges, rounds, strength=0.5):
 
 
 class Surface:
-    """Permukaan segitiga dengan pencarian titik terdekat dan jarak bertanda."""
+    """Triangle surface with closest-point and signed-distance queries."""
 
     def __init__(self, co, tris):
         first, inverse = weld(co)
@@ -131,7 +148,7 @@ class Surface:
         )
 
     def closest(self, points):
-        """Titik terdekat, segitiganya, bobot barycentric, dan normal halus."""
+        """Closest point, its triangle, barycentric weights and smooth normal."""
         hit = np.empty((len(points), 3))
         face = np.empty(len(points), dtype=np.int64)
         find = self.tree.find_nearest
@@ -157,7 +174,7 @@ class Surface:
         return hit, corner, bary, normal
 
     def signed(self, points):
-        """Jarak bertanda: positif = di luar badan."""
+        """Signed distance: positive = outside the body."""
         hit, _corner, _bary, normal = self.closest(points)
         offset = points - hit
         length = np.linalg.norm(offset, axis=1)
@@ -166,7 +183,7 @@ class Surface:
 
 
 class Samples:
-    """Titik uji: semua vertex, tengah setiap sisi, dan tengah setiap segitiga."""
+    """Test points: every vertex, edge middle and triangle centre."""
 
     def __init__(self, count, edges, faces):
         self.count, self.edges, self.faces = count, edges, faces
@@ -177,7 +194,7 @@ class Samples:
         )
 
     def to_vertices(self, push, size):
-        """Untuk tiap vertex, ambil dorongan terbesar dari titik uji di sekitarnya."""
+        """For each vertex, take the largest push of the test points around it."""
         n, e = self.count, len(self.edges)
         sample = np.concatenate(
             [np.arange(n), np.repeat(np.arange(n, n + e), 2),
@@ -188,14 +205,14 @@ class Samples:
         )
         order = np.argsort(size[sample], kind="stable")
         out = np.zeros((n, 3))
-        out[vertex[order]] = push[sample[order]]  # yang terbesar ditulis terakhir
+        out[vertex[order]] = push[sample[order]]  # the largest is written last
         return out
 
 
-# ------------------------------------------------------- baca mesh Blender
+# ------------------------------------------------------- read Blender meshes
 
 def rest_coordinates(obj):
-    """Koordinat asli (Basis), tanpa shape key dan armature."""
+    """Basis coordinates, without shape keys or armature."""
     mesh = obj.data
     out = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
     if mesh.shape_keys:
@@ -219,8 +236,8 @@ def to_world(obj, co):
 
 
 def body_meshes(collection):
-    """Mesh badan di sebuah koleksi; kalau ada beberapa LOD, pakai LOD 1 saja."""
-    # Tanpa vertex group berarti bukan bagian badan, mis. "Icosphere" penanda tulang.
+    """Body meshes of a collection; only LOD 1 when there are several."""
+    # No vertex groups means it is not body, e.g. the "Icosphere" bone marker.
     meshes = [o for o in collection.all_objects
               if o.type == "MESH" and o.data.polygons and o.vertex_groups]
     lods = {o: re.search(r"LOD_(\d+)", o.name, re.I) for o in meshes}
@@ -240,11 +257,11 @@ def body_geometry(collection):
         faces.append(tris + offset)
         offset += len(co)
     if not points:
-        raise ValueError(f"Koleksi '{collection.name}' tidak berisi mesh.")
+        raise ValueError(f"Collection '{collection.name}' contains no mesh.")
     return np.concatenate(points), np.concatenate(faces)
 
 
-# ------------------------------------------------------------ baca file DAZ
+# ------------------------------------------------------------ read DAZ files
 
 def read_dson(path):
     data = Path(path).read_bytes()
@@ -258,7 +275,7 @@ def fragment(url):
 
 
 def point(value):
-    """Titik DSON: daftar channel {id, value} atau [x, y, z]."""
+    """DSON point: a list of {id, value} channels or [x, y, z]."""
     if value and isinstance(value[0], dict):
         axes = {c["id"]: c.get("current_value", c.get("value", 0)) for c in value}
         return np.array([axes.get(a, 0.0) for a in "xyz"], dtype=float)
@@ -266,7 +283,7 @@ def point(value):
 
 
 def daz_to_blender(co):
-    """DAZ: cm, Y ke atas, menghadap +Z. Blender: m, Z ke atas, menghadap -Y."""
+    """DAZ: cm, Y up, facing +Z. Blender: m, Z up, facing -Y."""
     co = np.asarray(co, dtype=float)
     return np.stack([co[..., 0], -co[..., 2], co[..., 1]], axis=-1) * 0.01
 
@@ -276,16 +293,16 @@ def blender_to_daz(co):
 
 
 def standard_names(nodes):
-    """ID tulang di file figure -> nama baku (lShldrBend dst.).
+    """Bone IDs in a figure file -> standard names (lShldrBend and so on).
 
-    ID di dalam .dsf tidak selalu sama dengan nama yang tampil di DAZ. Dicocokkan lewat
-    ID, nama, dan label; sisanya lewat urutan tulang dari tangan dan betis ke atas.
+    IDs in the .dsf are not always the names shown in DAZ. Match by ID, name and label;
+    find the rest by walking up from the hands and shins.
     """
     def plain(text):
         return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
 
     ids = {node["id"] for node in nodes}
-    if "l_upperarm" in ids:  # Genesis 9 memakai nama baku yang sama
+    if "l_upperarm" in ids:  # Genesis 9 already uses the standard names
         return {}
     standard = {row[0] for row in SEGMENTS.values() if row[0]}
     known = {}
@@ -325,7 +342,7 @@ def standard_names(nodes):
 
 
 class Genesis:
-    """Mesh dasar, sendi, dan weight dari file figure Genesis."""
+    """Base mesh, joints and weights from a Genesis figure file."""
 
     def __init__(self, path):
         data = read_dson(path)
@@ -333,7 +350,7 @@ class Genesis:
             shape = max(data["geometry_library"], key=lambda g: g["vertices"]["count"])
             nodes = data["node_library"]
         except (KeyError, ValueError):
-            raise ValueError(f"{Path(path).name} bukan file figure Genesis.") from None
+            raise ValueError(f"{Path(path).name} is not a Genesis figure file.") from None
         self.geometry_id = shape["id"]
         self.url = data.get("asset_info", {}).get("id", "")
         self.co = daz_to_blender(shape["vertices"]["values"])
@@ -369,12 +386,12 @@ class Genesis:
                 node = fragment(joint.get("node", joint["id"]))
                 self.weights[alias.get(node, node)] = values
         if not self.weights:
-            raise ValueError("Weight figure ini tidak didukung. Pakai Genesis 3, 8, 8.1, atau 9.")
+            raise ValueError("The weights of this figure are not supported. Use Genesis 3, 8, 8.1 or 9.")
 
 
-# ------------------------------------------------- samakan pose dan proporsi
+# ------------------------------------------------- match pose and proportions
 
-# nama ruas: (Genesis 3/8, Genesis 9, Cyberpunk, induk); "{}" diisi sisi kiri/kanan
+# segment: (Genesis 3/8, Genesis 9, Cyberpunk, parent)
 FINGERS = (("Index", "index", "Index"), ("Mid", "mid", "Middle"),
            ("Ring", "ring", "Ring"), ("Pinky", "pinky", "Pinky"))
 
@@ -402,7 +419,7 @@ def segment_table():
 
 
 SEGMENTS = segment_table()
-# ruas berikutnya yang menentukan arah dan panjang sebuah ruas
+# the next segment, which sets the direction and length of this one
 NEXT = {"upper": "fore", "fore": "hand", "hand": "Mid1", "thigh": "shin", "shin": "foot",
         "foot": "toe", "Thumb1": "Thumb2",
         **{f"{a}{n}": f"{a}{n + 1}" for a, _b, _c in FINGERS for n in (1, 2)}}
@@ -413,7 +430,7 @@ def rotation_between(a, b):
 
 
 def body_frame(joints):
-    """Titik tengah dan sumbu badan dari sendi bahu dan pinggul."""
+    """Body centre and axes from the shoulder and hip joints."""
     hip = (joints["L.thigh"] + joints["R.thigh"]) / 2
     chest = (joints["L.upper"] + joints["R.upper"]) / 2
     up = unit(chest - hip)
@@ -424,7 +441,7 @@ def body_frame(joints):
 
 
 def segment_transforms(source, target):
-    """Untuk tiap ruas: matriks A dan titik p, q sehingga x -> A (x - p) + q."""
+    """For each segment: matrix A and points p, q so that x -> A (x - p) + q."""
     hip_a, axes_a, size_a = body_frame(source)
     hip_b, axes_b, size_b = body_frame(target)
     rotation = {"torso": axes_b @ axes_a.T}
@@ -449,7 +466,7 @@ def segment_transforms(source, target):
 
 
 def named_joints(column, positions):
-    """Posisi sendi menurut nama ruas. column: 0 = Genesis 3/8, 1 = Genesis 9, 2 = Cyberpunk."""
+    """Joint positions by segment. column: 0 = Genesis 3/8, 1 = Genesis 9, 2 = Cyberpunk."""
     return {
         name: np.asarray(positions[row[column]], dtype=float)
         for name, row in SEGMENTS.items()
@@ -464,18 +481,18 @@ NEEDED = [f"{s}.{p}" for s in "LR"
 def check_joints(joints, label):
     missing = [SEGMENTS[n][2] for n in NEEDED if n not in joints]
     if missing:
-        raise ValueError(f"Sendi tidak lengkap di {label}: {', '.join(missing[:4])}")
+        raise ValueError(f"Missing joints in {label}: {', '.join(missing[:4])}")
 
 
 def pose_genesis(genesis, target_joints):
-    """Tekuk dan skalakan Genesis memakai weight-nya sendiri agar sejajar dengan badan V."""
+    """Bend and scale Genesis with its own weights until it lines up with V's body."""
     column = 1 if "l_upperarm" in genesis.joints else 0
     joints = named_joints(column, genesis.joints)
     try:
         check_joints(joints, "Genesis")
     except ValueError as error:
-        show_report("Tulang di file Genesis", [" | ".join(row) for row in genesis.node_names])
-        raise ValueError(f"{error}. Daftar tulangnya ada di Text Editor, 'CP77 Laporan'.") from None
+        show_report("Bones in the Genesis file", [" | ".join(row) for row in genesis.node_names])
+        raise ValueError(f"{error}. The bone list is in the Text Editor, 'CP77 Report'.") from None
     transforms = segment_transforms(joints, target_joints)
     segment_of = {row[column]: n for n, row in SEGMENTS.items() if n in transforms and row[column]}
 
@@ -503,14 +520,14 @@ def pose_genesis(genesis, target_joints):
 
 
 def segment_for(genesis, bone, segment_of):
-    """Ruas sebuah tulang; tulang twist, wajah, dan dada ikut induk terdekat yang punya ruas."""
+    """Segment of a bone; twist, face and chest bones follow their nearest parent that has one."""
     while bone and bone not in segment_of:
         bone = genesis.parents.get(bone)
     return segment_of.get(bone, "torso")
 
 
 def own_pose(genesis, target):
-    """Sendi dengan proporsi badan V, tetapi arah lengan, kaki, dan jari tetap milik Genesis."""
+    """Joints with V's proportions but Genesis' own arm, leg and finger directions."""
     source = named_joints(1 if "l_upperarm" in genesis.joints else 0, genesis.joints)
     _hip, axes_a, _size = body_frame(source)
     _hip, axes_b, _size = body_frame(target)
@@ -528,10 +545,10 @@ def own_pose(genesis, target):
     return out
 
 
-# ---------------------------------------------------- bungkus ke permukaan V
+# ---------------------------------------------------- wrap onto V's surface
 
 def open_border(surface):
-    """Tandai titik di tepi terbuka (mis. leher, karena badan V tidak punya kepala)."""
+    """Mark points on open borders, e.g. the neck, where V's body ends."""
     e = np.sort(np.concatenate(
         [surface.tris[:, [0, 1]], surface.tris[:, [1, 2]], surface.tris[:, [2, 0]]]), axis=1)
     pairs, count = np.unique(e, axis=0, return_counts=True)
@@ -541,10 +558,10 @@ def open_border(surface):
 
 
 def wrap(co, tris, target, rounds=24, reach=0.06, skip=None, stiff=20, least=1):
-    """Tarik mesh ke permukaan tujuan sambil menjaga kehalusannya.
+    """Pull a mesh onto the target surface while keeping it smooth.
 
-    Bagian tanpa pasangan (kepala, mata, gigi) ikut bergeser bersama tetangganya.
-    skip menandai titik yang tidak boleh menempel, misalnya bagian dalam mulut.
+    Parts without a counterpart (head, eyes, teeth) move along with their neighbours.
+    skip marks points that must not stick, such as the inside of the mouth.
     """
     first, inverse = weld(co)
     start = co[first]
@@ -568,13 +585,13 @@ def wrap(co, tris, target, rounds=24, reach=0.06, skip=None, stiff=20, least=1):
         if skip is not None:
             good &= ~skip[first]
         if not good.any():
-            raise ValueError("Badan V dan Genesis tidak bertemu. Cek apakah badannya benar.")
+            raise ValueError("V's body and Genesis do not overlap. Check that you picked the right body.")
         step = np.where(good[:, None], hit - now, 0)
-        # Isi bagian tanpa pasangan dari titik terpercaya terdekat, lalu haluskan.
+        # Fill unmatched points from the nearest trusted ones, then smooth.
         bad = np.flatnonzero(~good)
         if len(bad):
             step[bad] = fill(start, edges, step, good, bad)
-        # Arah sebaliknya: lekuk badan V yang belum tersentuh menarik Genesis ke sana.
+        # The other way round: hollows of V that were not reached pull Genesis in.
         step = step + reverse_pull(now + step, faces, probes, probe_normals, reach)
         shift = shift + step
         shift = smooth(shift, edges, int(round(stiff * (1 - progress) ** 2)) + least)
@@ -615,19 +632,19 @@ def fill(co, edges, values, good, bad):
     return out[bad]
 
 
-# ----------------------------------------------------------- badan Cyberpunk
+# ----------------------------------------------------------- Cyberpunk body
 
 def armature_of(collection):
-    """Armature dengan tulang terbanyak: pada badan terpisah, itu armature badannya."""
+    """The armature with the most bones: for a body in parts, that is the main one."""
     rigs = [o for o in collection.all_objects if o.type == "ARMATURE"]
     if not rigs:
         raise ValueError(
-            f"Koleksi '{collection.name}' tidak punya armature. Impor .glb dari WolvenKit.")
+            f"Collection '{collection.name}' has no armature. Import a .glb from WolvenKit.")
     return max(rigs, key=lambda o: len(o.data.bones))
 
 
 def cyberpunk_joints(collection):
-    """Gabungkan sendi dari semua armature: badan mod sering memisah lengan kiri dan kanan."""
+    """Joints of all armatures together: body mods often ship the arms separately."""
     armature_of(collection)
     positions = {}
     for obj in collection.all_objects:
@@ -640,27 +657,27 @@ def cyberpunk_joints(collection):
 
 
 def check_arms(target, joints, turn):
-    """Lengan yang lupa diimpor membuat lengan Genesis tidak punya acuan."""
+    """Without the arm meshes, Genesis' arms would have nothing to match."""
     points = np.array([(joints[f"{s}.{a}"] + joints[f"{s}.{b}"]) / 2
                        for s in "LR" for a, b in (("upper", "fore"), ("fore", "hand"))])
     points = points @ turn.T
     if np.linalg.norm(target.closest(points)[0] - points, axis=1).max() > 0.1:
-        raise ValueError("Lengan tidak ditemukan. Impor juga a0_000_..._l.glb dan _r.glb "
-                         "bersama badannya (pilih ketiga file sekaligus).")
+        raise ValueError("Arms not found. Also pick a0_000_..._l.glb and _r.glb "
+                         "together with the body.")
 
 
 def facing_turn(joints):
-    """Matriks putar agar badan V menghadap -Y seperti impor DAZ."""
+    """Rotation that makes V's body face -Y like a DAZ import."""
     forward = sum(joints[f"{s}.toe"][1] - joints[f"{s}.foot"][1] for s in "LR")
     turn = np.diag([-1.0, -1.0, 1.0]) if forward > 0 else np.eye(3)
     if (turn @ (joints["L.upper"] - joints["R.upper"]))[0] <= 0:
-        raise ValueError("Sisi kiri dan kanan badan V tertukar. Impor ulang .glb tanpa mirror.")
+        raise ValueError("Left and right of V's body are swapped. Import the .glb again without mirroring.")
     return turn
 
 
-# ----------------------------------------------------------------- kepala V
+# ----------------------------------------------------------------- V's head
 
-JAW = "mid_J_jaw_JNT"  # tulang yang hanya ada di mesh kepala
+JAW = "mid_J_jaw_JNT"  # this bone only exists in head meshes
 NOT_SKIN = ("Mouth", "Teeth", "EyeSocket", "Pupils", "Irises", "Sclera", "Cornea",
             "EyeMoisture", "EyeReflection", "Tear", "Lacrimals", "InnerMouth", "Gums", "Tongue")
 EYES = ("Pupils", "Irises", "Sclera", "Cornea", "EyeMoisture", "EyeReflection")
@@ -674,13 +691,13 @@ def is_head(obj):
 
 
 def head_of(collection):
-    """Koleksi kepala yang diimpor bersama badan ini, kalau ada."""
+    """Collection of the head that was imported with this body, if any."""
     folder = bpy.data.collections.get(collection.get("cp77_head", ""))
     return folder if folder and body_meshes(folder) else None
 
 
 def outer_skin(co, tris):
-    """Hanya permukaan yang terlihat dari luar: tanpa rongga mata, mulut, dan hidung."""
+    """Only what is visible from outside: no eye sockets, mouth or nostrils."""
     surface = Surface(co, tris)
     middle = surface.co[surface.tris].mean(1)
     a, b, c = (surface.co[surface.tris[:, k]] for k in range(3))
@@ -704,7 +721,7 @@ def outer_skin(co, tris):
 
 
 def face_profile(tree, heights, side=0.0):
-    """Kedalaman muka (y) di tiap ketinggian, dilihat dari depan. Kosong = nan."""
+    """Face depth (y) at each height, seen from the front. nan = nothing there."""
     out = np.full(len(heights), np.nan)
     for i, z in enumerate(heights):
         hit = tree.ray_cast(Vector((side, -2, z)), Vector((0, 1, 0)))[0]
@@ -714,7 +731,7 @@ def face_profile(tree, heights, side=0.0):
 
 
 def deepest(depth, heights, low, high):
-    """Titik profil paling masuk dibanding garis lurus antara dua ketinggian."""
+    """Profile point furthest behind the straight line between two heights."""
     inside = np.flatnonzero((heights > low) & (heights < high) & np.isfinite(depth))
     if len(inside) < 3:
         return None
@@ -725,41 +742,41 @@ def deepest(depth, heights, low, high):
 
 
 def shared_marks(tree, eye, lip_top, lip_bottom):
-    """Titik wajah yang dicari dengan cara sama di kedua kepala (menghadap -Y)."""
+    """Face landmarks found the same way on both heads (facing -Y)."""
     marks = {}
     z = np.arange(lip_bottom - 0.06, eye + 0.07, 0.0005)
     y = face_profile(tree, z)
     nose = np.flatnonzero((z > lip_top + 0.006) & (z < eye - 0.004) & np.isfinite(y))
     if not len(nose):
-        raise ValueError("hidung tidak terbaca")
+        raise ValueError("the nose could not be found")
     tip = nose[y[nose].argmin()]
-    marks["ujung hidung"] = np.array([0, y[tip], z[tip]])
-    marks["bawah hidung"] = deepest(y, z, lip_top, z[tip])
-    marks["pangkal hidung"] = deepest(y, z, z[tip], eye + 0.035)
+    marks["nose tip"] = np.array([0, y[tip], z[tip]])
+    marks["nose base"] = deepest(y, z, lip_top, z[tip])
+    marks["nose bridge"] = deepest(y, z, z[tip], eye + 0.035)
     chin = np.flatnonzero((z < lip_bottom - 0.01) & (z > lip_bottom - 0.035) & np.isfinite(y))
     if len(chin):
         k = chin[y[chin].argmin()]
-        marks["dagu"] = np.array([0, y[k], z[k]])
-        marks["bawah bibir"] = deepest(y, z, z[k], lip_bottom)
+        marks["chin"] = np.array([0, y[k], z[k]])
+        marks["lip fold"] = deepest(y, z, z[k], lip_bottom)
         under = tree.ray_cast(Vector((0, y[k] + 0.015, lip_bottom - 0.12)), Vector((0, 0, 1)))[0]
         if under is not None and under.z > lip_bottom - 0.06:
-            marks["bawah dagu"] = np.array(under)
-    # sayap hidung: tempat kedalaman melompat paling tajam ke samping
-    if marks["bawah hidung"] is not None:
-        level = (marks["bawah hidung"][2] * 2 + z[tip]) / 3
+            marks["under chin"] = np.array(under)
+    # nostril wings: where the depth drops off most sharply
+    if marks["nose base"] is not None:
+        level = (marks["nose base"][2] * 2 + z[tip]) / 3
         x = np.arange(0.006, 0.03, 0.0005)
         for sign in (1, -1):
             row = np.array([face_profile(tree, [level], sign * v)[0] for v in x])
             jump = np.diff(row)
             if np.isfinite(jump).any():
                 k = int(np.nanargmax(jump))
-                marks[f"sayap hidung {sign}"] = np.array([sign * x[k], row[k], level])
+                marks[f"nostril {sign}"] = np.array([sign * x[k], row[k], level])
     for name, at, way in (
-            ("ubun", (0, marks["ujung hidung"][1] + 0.10, eye + 0.4), (0, 0, -1)),
-            ("belakang", (0, 2, eye + 0.02), (0, -1, 0)),
-            ("dahi", (0, -2, eye + 0.05), (0, 1, 0)),
-            ("pelipis 1", (2, marks["ujung hidung"][1] + 0.07, eye + 0.04), (-1, 0, 0)),
-            ("pelipis -1", (-2, marks["ujung hidung"][1] + 0.07, eye + 0.04), (1, 0, 0))):
+            ("crown", (0, marks["nose tip"][1] + 0.10, eye + 0.4), (0, 0, -1)),
+            ("back", (0, 2, eye + 0.02), (0, -1, 0)),
+            ("forehead", (0, -2, eye + 0.05), (0, 1, 0)),
+            ("temple 1", (2, marks["nose tip"][1] + 0.07, eye + 0.04), (-1, 0, 0)),
+            ("temple -1", (-2, marks["nose tip"][1] + 0.07, eye + 0.04), (1, 0, 0))):
         hit = tree.ray_cast(Vector(at), Vector(way))[0]
         if hit is not None:
             marks[name] = np.array(hit)
@@ -767,7 +784,7 @@ def shared_marks(tree, eye, lip_top, lip_bottom):
 
 
 def cyberpunk_face(folder, turn, surface):
-    """Titik acuan wajah V dari tulang wajahnya. Kiri = sisi +x setelah diputar."""
+    """V's face landmarks from the face bones. Left = +x after turning."""
     bones = {}
     for obj in folder.all_objects:
         if obj.type == "ARMATURE":
@@ -781,30 +798,30 @@ def cyberpunk_face(folder, turn, surface):
     try:
         for side, sign in (("l", 1), ("r", -1)):
             p = f"{side}_J_"
-            marks[f"mata dalam {sign}"] = bones[p + "eye_lid_corner_inside_0_JNT"]
-            marks[f"mata luar {sign}"] = mean(p + "eye_lid_up_rowA_3_JNT", p + "eye_lid_dn_rowA_3_JNT")
-            marks[f"mata atas {sign}"] = mean(p + "eye_lid_up_rowA_1_JNT", p + "eye_lid_up_rowA_2_JNT")
-            marks[f"mata bawah {sign}"] = mean(p + "eye_lid_dn_rowA_1_JNT", p + "eye_lid_dn_rowA_2_JNT")
-            marks[f"sudut bibir {sign}"] = mean(p + "mug_mouth_rowA_3_JNT", p + "mug_mouth_rowA_4_JNT")
-        marks["bibir atas"] = mean("l_J_mug_mouth_rowA_0_JNT", "r_J_mug_mouth_rowA_0_JNT")
-        marks["bibir bawah"] = mean("l_J_mug_mouth_rowA_6_JNT", "r_J_mug_mouth_rowA_6_JNT")
+            marks[f"eye inner {sign}"] = bones[p + "eye_lid_corner_inside_0_JNT"]
+            marks[f"eye outer {sign}"] = mean(p + "eye_lid_up_rowA_3_JNT", p + "eye_lid_dn_rowA_3_JNT")
+            marks[f"eye top {sign}"] = mean(p + "eye_lid_up_rowA_1_JNT", p + "eye_lid_up_rowA_2_JNT")
+            marks[f"eye bottom {sign}"] = mean(p + "eye_lid_dn_rowA_1_JNT", p + "eye_lid_dn_rowA_2_JNT")
+            marks[f"mouth corner {sign}"] = mean(p + "mug_mouth_rowA_3_JNT", p + "mug_mouth_rowA_4_JNT")
+        marks["upper lip"] = mean("l_J_mug_mouth_rowA_0_JNT", "r_J_mug_mouth_rowA_0_JNT")
+        marks["lower lip"] = mean("l_J_mug_mouth_rowA_6_JNT", "r_J_mug_mouth_rowA_6_JNT")
         head = bones["Head"]
     except KeyError as error:
-        raise ValueError(f"tulang wajah {error} tidak ada") from None
-    for sign in (1, -1):  # telinga tidak punya tulang; posisinya tetap terhadap tulang Head
+        raise ValueError(f"face bone {error} is missing") from None
+    for sign in (1, -1):  # ears have no bones; their position is fixed relative to the Head bone
         for name, x, y, z in EARS:
-            marks[f"telinga {name} {sign}"] = head + [sign * x, y, z]
+            marks[f"ear {name} {sign}"] = head + [sign * x, y, z]
     names = list(marks)
     found = surface.closest(np.array([marks[n] for n in names]))[0]
     return dict(zip(names, found))
 
 
 def genesis_face(genesis, co):
-    """Titik acuan wajah Genesis dari batas material: kelopak mata, bibir, dan telinga."""
+    """Genesis face landmarks from material borders: eyelids, lips and ears."""
     index = {name.lower(): n for n, name in enumerate(genesis.surfaces)}
     missing = [n for n in ("Lips", "Ears", "EyeSocket", "Face") if n.lower() not in index]
     if missing:
-        raise ValueError("figure ini tidak punya material " + ", ".join(missing))
+        raise ValueError("this figure has no material " + ", ".join(missing))
 
     def points(name):
         return np.unique(genesis.tris[genesis.tri_surface == index[name.lower()]])
@@ -816,37 +833,37 @@ def genesis_face(genesis, co):
         ear = points("Ears")
         ear = ear[co[ear, 0] * sign > 0]
         if len(edge) < 6 or len(ear) < 6:
-            raise ValueError("batas kelopak mata atau telinga tidak terbaca")
+            raise ValueError("the eyelid or ear borders could not be found")
         rims[sign] = edge
         inner, outer = edge[(co[edge, 0] * sign).argmin()], edge[(co[edge, 0] * sign).argmax()]
-        marks[f"mata dalam {sign}"], marks[f"mata luar {sign}"] = co[inner], co[outer]
+        marks[f"eye inner {sign}"], marks[f"eye outer {sign}"] = co[inner], co[outer]
         middle = np.abs(co[edge, 0] - (co[inner, 0] + co[outer, 0]) / 2)
         near = edge[middle < 0.25 * abs(co[outer, 0] - co[inner, 0])]
         half = np.median(co[near, 2])
-        marks[f"mata atas {sign}"] = co[near[co[near, 2] >= half]].mean(0)
-        marks[f"mata bawah {sign}"] = co[near[co[near, 2] < half]].mean(0)
-        marks[f"telinga atas {sign}"] = co[ear[co[ear, 2].argmax()]]
-        marks[f"telinga bawah {sign}"] = co[ear[co[ear, 2].argmin()]]
-        marks[f"telinga belakang {sign}"] = co[ear[co[ear, 1].argmax()]]
+        marks[f"eye top {sign}"] = co[near[co[near, 2] >= half]].mean(0)
+        marks[f"eye bottom {sign}"] = co[near[co[near, 2] < half]].mean(0)
+        marks[f"ear top {sign}"] = co[ear[co[ear, 2].argmax()]]
+        marks[f"ear bottom {sign}"] = co[ear[co[ear, 2].argmin()]]
+        marks[f"ear back {sign}"] = co[ear[co[ear, 1].argmax()]]
     lips = points("Lips")
-    marks["sudut bibir 1"] = co[lips[co[lips, 0].argmax()]]
-    marks["sudut bibir -1"] = co[lips[co[lips, 0].argmin()]]
+    marks["mouth corner 1"] = co[lips[co[lips, 0].argmax()]]
+    marks["mouth corner -1"] = co[lips[co[lips, 0].argmin()]]
     centre = lips[np.abs(co[lips, 0]) < 0.004]
     if not len(centre):
-        raise ValueError("bibir tidak terbaca")
-    marks["bibir atas"] = co[centre[co[centre, 2].argmax()]] * [0, 1, 1]
-    marks["bibir bawah"] = co[centre[co[centre, 2].argmin()]] * [0, 1, 1]
+        raise ValueError("the lips could not be found")
+    marks["upper lip"] = co[centre[co[centre, 2].argmax()]] * [0, 1, 1]
+    marks["lower lip"] = co[centre[co[centre, 2].argmin()]] * [0, 1, 1]
     return marks, rims
 
 
 def ease_up(z, low, high):
-    """0 di bawah low, 1 di atas high, peralihan halus di antaranya."""
+    """0 below low, 1 above high, smooth in between."""
     t = np.clip((z - low) / max(high - low, 1e-3), 0, 1)
     return t * t * (3 - 2 * t)
 
 
 def bend_space(source, target, ease=1e-4):
-    """Thin-plate spline 3D: fungsi halus yang membawa titik source ke target."""
+    """3D thin-plate spline: a smooth function that carries source onto target."""
     n = len(source)
     distance = np.linalg.norm(source[:, None] - source[None], axis=2)
     side = np.c_[np.ones(n), source]
@@ -866,7 +883,7 @@ def bend_space(source, target, ease=1e-4):
 
 
 def similarity(a, b):
-    """Geser, putar, dan skala seragam terbaik dari titik a ke b."""
+    """Best move, rotation and uniform scale from points a to b."""
     ca, cb = a.mean(0), b.mean(0)
     u, d, vt = np.linalg.svd((b - cb).T @ (a - ca))
     flip = np.diag([1, 1, np.sign(np.linalg.det(u @ vt))])
@@ -876,7 +893,7 @@ def similarity(a, b):
 
 
 def pieces(tris, chosen):
-    """Bagian-bagian terpisah di antara segitiga terpilih."""
+    """Separate islands among the chosen triangles."""
     part = tris[chosen]
     if not len(part):
         return []
@@ -895,24 +912,24 @@ def pieces(tris, chosen):
 
 
 def fit_head(genesis, posed, body_shape, folder, turn, body_surface, neck):
-    """Bentuk kepala V pada mesh Genesis. Balikan posisi semua vertex (badan tidak berubah)."""
+    """V's head shape on the Genesis mesh. Returns all vertices; the body is unchanged."""
     co, tris = body_geometry(folder)
     outer_co, outer_tris = outer_skin(co @ turn.T, tris)
     surface = Surface(outer_co, outer_tris)
     v_marks = cyberpunk_face(folder, turn, surface)
-    v_marks.update(shared_marks(surface.tree, v_marks["mata atas 1"][2],
-                                v_marks["bibir atas"][2], v_marks["bibir bawah"][2]))
+    v_marks.update(shared_marks(surface.tree, v_marks["eye top 1"][2],
+                                v_marks["upper lip"][2], v_marks["lower lip"][2]))
     g_marks, rims = genesis_face(genesis, posed)
     kinds = [str(name).lower() for name in genesis.surfaces]
     inner = np.isin(genesis.tri_surface,
                     [n for n, k in enumerate(kinds) if k in {x.lower() for x in NOT_SKIN}])
     skin = Surface(posed, genesis.tris[~inner])
-    g_marks.update(shared_marks(skin.tree, g_marks["mata atas 1"][2],
-                                g_marks["bibir atas"][2], g_marks["bibir bawah"][2]))
+    g_marks.update(shared_marks(skin.tree, g_marks["eye top 1"][2],
+                                g_marks["upper lip"][2], g_marks["lower lip"][2]))
     names = [n for n in g_marks if n in v_marks]
     a = np.array([g_marks[n] for n in names])
     b = np.array([v_marks[n] for n in names])
-    # Leher bawah sudah pas dari tahap badan, jadi menjadi jangkar.
+    # The lower neck already fits from the body step, so it anchors the head.
     low, high = neck
     ring = np.flatnonzero((body_shape[:, 2] > low - 0.05) & (body_shape[:, 2] < low)
                           & (np.abs(body_shape[:, 0]) < 0.12))
@@ -930,7 +947,7 @@ def fit_head(genesis, posed, body_shape, folder, turn, body_surface, neck):
     shape, good = wrap(start, genesis.tris, every, 14, 0.012, skip, 12, 2)
     shape = start + part * (shape - start)
     balls = []
-    # Bola mata dan gigi tidak boleh penyok: pindahkan utuh.
+    # Eyeballs and teeth must not be dented: move them as a whole.
     for group in (EYES, TEETH):
         ids = [n for n, k in enumerate(kinds) if k in {x.lower() for x in group}]
         for piece in pieces(genesis.tris, np.isin(genesis.tri_surface, ids)):
@@ -943,12 +960,12 @@ def fit_head(genesis, posed, body_shape, folder, turn, body_surface, neck):
     keep_lids_out(genesis, posed, shape, balls)
     face = part[:, 0] > 0.99
     gap = np.linalg.norm(every.closest(shape[face & good])[0] - shape[face & good], axis=1)
-    note = f"kepala selisih {gap.mean() * 1000:.1f} mm, {len(names)} titik acuan"
+    note = f"head is off by {gap.mean() * 1000:.1f} mm, {len(names)} landmarks"
     return shape, note
 
 
 def keep_lids_out(genesis, before, shape, balls):
-    """Kelopak dan rongga mata tetap di luar bola mata, sejauh jarak aslinya."""
+    """Keep eyelids and sockets as far outside the eyeballs as they were."""
     for sign in (1, -1):
         mine = [p for p in balls if before[p, 0].mean() * sign > 0]
         if not mine:
@@ -968,11 +985,11 @@ def keep_lids_out(genesis, before, shape, balls):
 
 
 def build_morph(genesis, collection, rounds=24):
-    """Bentuk badan V untuk Genesis (frame Blender-DAZ, meter).
+    """V's body shape for Genesis (DAZ frame in Blender axes, metres).
 
-    Balikan: delta di pose V (untuk mengirim baju), delta di pose Genesis sendiri (untuk
-    slider), pergeseran sendi untuk slider, titik yang cocok, selisihnya, (delta, sendi)
-    slider kepala atau None, dan catatan.
+    Returns the delta in V's pose (for sending clothing), the delta in Genesis' own pose
+    (for the slider), joint shifts for the slider, matched points, their distance,
+    (delta, joints) of the head slider or None, and a note.
     """
     joints = cyberpunk_joints(collection)
     turn = facing_turn(joints)
@@ -983,7 +1000,7 @@ def build_morph(genesis, collection, rounds=24):
     posed, bend, _move = pose_genesis(genesis, wanted)
     final, matched = wrap(posed, genesis.tris, target, rounds)
     matched &= posed[:, 2] < target.co[:, 2].max()
-    # Badan V berakhir di leher. Di atasnya wajah Genesis dibiarkan utuh, hanya ikut bergeser.
+    # V's body ends at the neck. Above it, the Genesis face only moves along.
     top = target.co[:, 2].max()
     neck = (top - 0.03, top + 0.03)
     ring = matched & (posed[:, 2] > top - 0.05) & (posed[:, 2] < top) & (np.abs(posed[:, 0]) < 0.1)
@@ -991,7 +1008,7 @@ def build_morph(genesis, collection, rounds=24):
     part = ease_up(posed[:, 2], *neck)[:, None]
     final = final * (1 - part) + (posed + lift) * part
     gap = np.linalg.norm(target.closest(final[matched])[0] - final[matched], axis=1)
-    # Bentuk yang sama, dikembalikan ke pose asli Genesis.
+    # The same shape, back in Genesis' own pose.
     rest, plain, move = pose_genesis(genesis, own_pose(genesis, wanted))
     back = plain @ np.linalg.inv(bend)
     rest = rest + np.einsum("nij,nj->ni", back, final - posed)
@@ -1002,7 +1019,7 @@ def build_morph(genesis, collection, rounds=24):
 
     shifts = {}
     for bone, at in genesis.joints.items():
-        if bone in genesis.parents:  # node figure sendiri tidak digeser
+        if bone in genesis.parents:  # the figure node itself stays put
             end = genesis.ends.get(bone)
             shifts[genesis.ids[bone]] = (
                 joint(bone, at), None if end is None else joint(bone, end))
@@ -1014,12 +1031,12 @@ def build_morph(genesis, collection, rounds=24):
             head = change, face_shifts(genesis, change)
             final = shape
         except ValueError as error:
-            note = f"slider kepala dilewati, {error}"
+            note = f"head slider skipped: {error}"
     return final - genesis.co, rest - genesis.co, shifts, matched, gap, head, note
 
 
 def face_shifts(genesis, change):
-    """Sendi wajah (mata, rahang, bibir) ikut bagian wajah yang digerakkannya."""
+    """Face joints (eyes, jaw, lips) follow the part of the face they move."""
     root = next((b for b in genesis.joints if b.lower() == "head"), None)
     shifts = {}
     for bone in genesis.joints:
@@ -1035,27 +1052,27 @@ def face_shifts(genesis, change):
     return shifts
 
 
-# telinga V terhadap tulang Head, meter: (nama, ke samping, ke belakang, ke atas)
-EARS = (("atas", 0.0753, -0.0071, 0.0628), ("bawah", 0.0666, -0.0183, 0.0074),
-        ("belakang", 0.0809, 0.0133, 0.0404))
+# V's ears relative to the Head bone, metres: (name, sideways, back, up)
+EARS = (("top", 0.0753, -0.0071, 0.0628), ("bottom", 0.0666, -0.0183, 0.0074),
+        ("back", 0.0809, 0.0133, 0.0404))
 
 
-# ------------------------------------------------------------- tulis ke DAZ
+# ------------------------------------------------------------- write to DAZ
 
 def safe_name(text):
     return re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_") or "V"
 
 
 def library_root(path):
-    """Folder library DAZ = induk dari folder 'data' tempat file figure berada."""
+    """DAZ library folder = parent of the 'data' folder that holds the figure."""
     for parent in Path(path).parents:
         if parent.name.lower() == "data":
             return parent.parent
-    raise ValueError("File figure harus berada di dalam folder 'data' pada library DAZ.")
+    raise ValueError("The figure file must be inside the 'data' folder of a DAZ library.")
 
 
 def joint_formulas(genesis, figure, name, shifts):
-    """Rumus DSON: geser sendi mengikuti nilai slider, supaya tetap bisa dipose."""
+    """DSON formulas: move the joints with the slider, so the figure can still be posed."""
     formulas = []
     for bone, (center, end) in shifts.items():
         for channel, shift in (("center_point", center), ("end_point", end)):
@@ -1074,12 +1091,12 @@ def joint_formulas(genesis, figure, name, shifts):
 
 
 def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
-    """shifts diisi: slider untuk dipakai sendiri. Kosong: morph tersembunyi untuk mengirim."""
+    """With shifts: a slider to use directly. Without: the hidden morph used for sending."""
     figure_path = Path(figure_path)
     root = library_root(figure_path)
     sending = shifts is None
     name = f"CP77_{safe_name(label)}" + (SEND if sending else part and f"_{part}")
-    title = f"CP77 {label}" + (" (untuk kirim baju)" if sending else part and f" {part}")
+    title = f"CP77 {label}" + (" (used by CP77 Send)" if sending else part and f" {part}")
     path = figure_path.parent / "Morphs" / VENDOR / "Body" / f"{name}.dsf"
     asset = "/" + quote(path.relative_to(root).as_posix())
     figure = genesis.url or "/" + quote(figure_path.relative_to(root).as_posix())
@@ -1092,7 +1109,7 @@ def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
         "file_version": "0.6.0.0",
         "asset_info": {
             "id": asset, "type": "modifier",
-            "contributor": {"author": VENDOR, "email": "", "website": ""},
+            "contributor": {"author": AUTHOR, "email": "", "website": AUTHOR_URL},
             "revision": "1.0", "modified": now,
         },
         "modifier_library": [{
@@ -1118,67 +1135,15 @@ def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
-    if sending:
-        return path
-
-    script = root / "Scripts" / "CP77" / f"{name}.dsa"
-    script.parent.mkdir(parents=True, exist_ok=True)
-    for target, value in ((script, "1"), (script.with_name(f"{name}_Lepas.dsa"), "0")):
-        target.write_text(DAZ_SCRIPT.replace("%NAME%", name).replace("%TITLE%", title)
-                          .replace("%VALUE%", value), encoding="utf-8")
+    for old in ("_Kirim", "_Kepala"):  # names used before 4.0
+        (path.parent / f"CP77_{safe_name(label)}{old}.dsf").unlink(missing_ok=True)
     return path
 
 
-DAZ_SCRIPT = """// DAZ Studio version 4.x filetype DAZ Script
-// Untuk DAZ Studio 4.x dan 6.x.
-// Dibuat oleh CP77 DAZ Bridge. Mengatur morph badan V menjadi %VALUE% dan
-// mengatur semua mesh di scene ke Base Resolution.
-(function () {
-    var sMorph = "%NAME%";
-    var sTitle = "%TITLE%";
-    var nFound = 0;
-    var i, oNode, oObject, oMorph, oShape, oLod;
-    try {
-    for (i = 0; i < Scene.getNumNodes(); i++) {
-        oNode = Scene.getNode(i);
-        oObject = oNode.getObject();
-        if (!oObject) {
-            continue;
-        }
-        // Baju mengikuti lewat Auto Follow, jadi hanya figure utama yang diatur.
-        oMorph = oObject.findModifier(sMorph);
-        if (oMorph && oMorph.inherits("DzMorph") &&
-            !(oNode.inherits("DzFigure") && oNode.getFollowTarget())) {
-            oMorph.getValueChannel().setValue(%VALUE%);
-            nFound++;
-        }
-        oShape = oObject.getCurrentShape();
-        if (oShape && oShape.inherits("DzFacetShape")) {
-            oLod = oShape.getLODControl();
-            if (oLod) {
-                oLod.setValue(0);
-            }
-        }
-    }
-    if (nFound) {
-        MessageBox.information("%VALUE%" == "0" ? "Morph " + sTitle + " dilepas." :
-            "Genesis sudah berbentuk " + sTitle + ".\\nCek bajunya, lalu jalankan CP77 Kirim di folder yang sama.", sTitle, "&OK");
-    } else {
-        MessageBox.information("Morph " + sTitle + " tidak ditemukan.\\n" +
-            "Muat figure Genesis yang benar. Kalau figure sudah ada di scene sebelum morph " +
-            "dibuat, muat ulang scene-nya.", sTitle, "&OK");
-    }
-    } catch (oError) {
-        MessageBox.warning("Script berhenti: " + oError, sTitle, "&OK");
-    }
-})();
-"""
-
-
-# ------------------------------------------------------ baju DAZ ke Cyberpunk
+# ------------------------------------------------------ DAZ clothing to Cyberpunk
 
 def evaluated_copy(obj):
-    """Mesh apa adanya di viewport, tetapi tanpa subdivision."""
+    """The mesh as seen in the viewport, but without subdivision."""
     heavy = [m for m in obj.modifiers if m.type in {"SUBSURF", "MULTIRES"} and m.show_viewport]
     for modifier in heavy:
         modifier.show_viewport = False
@@ -1211,7 +1176,7 @@ def decimated(mesh, ratio):
 
 
 def split_by_material(mesh):
-    """Satu mesh per material yang dipakai."""
+    """One mesh per material in use."""
     used = sorted({p.material_index for p in mesh.polygons})
     if len(used) < 2:
         return [mesh]
@@ -1236,7 +1201,7 @@ def split_by_material(mesh):
 
 
 def clean_layers(mesh):
-    """Sisakan satu UV map; buang atribut warna dari DAZ."""
+    """Keep one UV map; remove colour attributes from DAZ."""
     keep = next((layer.name for layer in mesh.uv_layers if layer.active_render), None)
     for name in [layer.name for layer in mesh.uv_layers if layer.name != keep]:
         mesh.uv_layers.remove(mesh.uv_layers[name])
@@ -1247,7 +1212,7 @@ def clean_layers(mesh):
 
 
 def push_out(co, tris, body, gap, rounds=10, depth=0.02):
-    """Keluarkan baju yang menembus kulit sedikit (maks. depth)."""
+    """Move clothing that pokes slightly through the skin out again (up to depth)."""
     first, inverse = weld(co)
     start = co[first]
     faces = inverse[tris]
@@ -1271,7 +1236,7 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
 
 
 class SkinSource:
-    """Weight dari baju atau badan Cyberpunk, dibaca di titik permukaan mana pun."""
+    """Weights of a Cyberpunk body or garment, read at any surface point."""
 
     def __init__(self, collection, allowed=None, order=None):
         points, faces, rows, names, offset = [], [], [], {}, 0
@@ -1290,7 +1255,7 @@ class SkinSource:
             faces.append(triangles(obj) + offset)
             offset += len(co)
         if not rows:
-            raise ValueError(f"Koleksi '{collection.name}' tidak punya weight yang cocok.")
+            raise ValueError(f"Collection '{collection.name}' has no usable weights.")
         co, tris = np.concatenate(points), np.concatenate(faces)
         self.names = list(names)
         table = np.array(rows)
@@ -1300,11 +1265,11 @@ class SkinSource:
         self.weights = full[weld(co)[0]]
 
     def at(self, co, normals=None):
-        """Weight di tiap titik. Balikan (weight, tanda meragukan).
+        """Weights at each point. Returns (weights, doubtful flags).
 
-        Titik terdekat bisa berada di bagian badan yang salah (jari sebelah, lengan ke
-        pinggang, paha ke paha). Bila arah permukaannya tidak cocok, cari permukaan lain
-        di sekitarnya yang searah dengan baju.
+        The closest point may lie on the wrong body part (next finger, arm to waist,
+        thigh to thigh). When the directions disagree, look for a surface nearby that
+        faces the same way as the garment.
         """
         surface = self.surface
         hit, corner, bary, normal = surface.closest(co)
@@ -1336,7 +1301,7 @@ class SkinSource:
 
 
 def limit_weights(w):
-    """Buang bobot kecil, sisakan paling banyak 8 per vertex, jumlahkan jadi 1."""
+    """Drop tiny weights, keep at most 8 per vertex, normalise to 1."""
     w = w.copy()
     if w.shape[1] > MAX_INFLUENCES:
         extra = np.argpartition(w, -MAX_INFLUENCES, axis=1)[:, :-MAX_INFLUENCES]
@@ -1346,11 +1311,11 @@ def limit_weights(w):
 
 
 def garment_weights(co, tris, source, rounds, loose_rounds=0, drape=None):
-    """Weight untuk baju, dihaluskan melewati seam dan batas submesh.
+    """Garment weights, smoothed across seams and submesh borders.
 
-    loose_rounds > 0: bagian yang jauh dari kulit (rok, mantel) dihaluskan lebih kuat,
-    supaya tidak terbelah mengikuti kaki.
-    drape: SkinSource rangka kain; bagian yang jauh dari kulit memakai weight-nya.
+    loose_rounds > 0: parts far from the skin (skirts, coats) are smoothed more, so they
+    do not split along the legs.
+    drape: SkinSource of a cloth rig; parts far from the skin use its weights.
     """
     first, inverse = weld(co)
     faces = inverse[tris]
@@ -1370,7 +1335,7 @@ def garment_weights(co, tris, source, rounds, loose_rounds=0, drape=None):
 
 
 def spread_into(values, edges, holes, rounds=200):
-    """Isi vertex yang meragukan dari tetangganya yang sudah pasti."""
+    """Fill doubtful vertices from neighbours that are certain."""
     n = len(values)
     i = np.concatenate([edges[:, 0], edges[:, 1]])
     j = np.concatenate([edges[:, 1], edges[:, 0]])
@@ -1403,7 +1368,7 @@ def set_weights(objects, parts, weights, names):
 
 
 def pack(objects):
-    """Satukan semua submesh baju agar perbatasannya tidak retak saat diubah."""
+    """Join all submeshes, so their borders do not crack when edited."""
     points, faces, parts, offset = [], [], [], 0
     for obj in objects:
         co = to_world(obj, rest_coordinates(obj))
@@ -1415,7 +1380,7 @@ def pack(objects):
 
 
 def move_garment(objects, parts, delta):
-    """Geser semua shape key sama jauhnya, sehingga GarmentSupport tetap cocok."""
+    """Move all shape keys by the same amount, so GarmentSupport still fits."""
     for obj, part in zip(objects, parts):
         mesh = obj.data
         local = (delta[part] @ np.linalg.inv(np.array(obj.matrix_world)[:3, :3]).T).ravel()
@@ -1432,7 +1397,7 @@ def move_garment(objects, parts, delta):
 # ------------------------------------------------------------ garment support
 
 def squeezed_body(collection):
-    """Badan dan pergeserannya saat tergencet baju (shape key GarmentSupport badan)."""
+    """The body, and how it moves when squeezed by clothing (its own GarmentSupport key)."""
     co, tris = body_geometry(collection)
     shifts = []
     for obj in body_meshes(collection):
@@ -1448,10 +1413,10 @@ def squeezed_body(collection):
 
 
 def add_garment_support(objects, body_collection, offset, presses):
-    """Buat shape key GarmentSupport dan atribut warnanya.
+    """Create the GarmentSupport shape key and its colour attributes.
 
-    Baju dikecilkan ke badan yang SUDAH tergencet, karena badan seperti Angel
-    ikut mengecil di dada. Jarak antar-lapisan disisakan sedikit agar urutannya tetap.
+    The garment shrinks onto the body that is ALREADY squeezed, because bodies like Angel
+    shrink at the chest too. A small gap between layers keeps their order.
     """
     body, shift = squeezed_body(body_collection)
     co, tris, parts = pack(objects)
@@ -1497,20 +1462,16 @@ def add_garment_support(objects, body_collection, offset, presses):
         mesh.update()
 
 
-# ------------------------------------------------------------------ konversi
+# ------------------------------------------------------------------ conversion
 
-def convert_garments(objects, body_collection, base_collection, settings):
-    """Balikan (koleksi baru, laporan)."""
-    armature = armature_of(base_collection)
-    base_meshes = body_meshes(base_collection)
-    if not base_meshes:
-        raise ValueError(f"Koleksi '{base_collection.name}' tidak berisi mesh baju ber-weight.")
-    base_mesh = base_meshes[0]
+def convert_garments(objects, body_collection, settings):
+    """Returns (new collection, statistics)."""
+    armature = armature_of(body_collection)
+    base_mesh = body_meshes(body_collection)[0]
     turn = np.linalg.inv(facing_turn(cyberpunk_joints(body_collection)))
     body = Surface(*body_geometry(body_collection))
     bones = {b.name for b in armature.data.bones}
-    source = base_collection if settings["weights"] == "BASE" else body_collection
-    skin = SkinSource(source, bones)
+    skin = SkinSource(body_collection, bones)
 
     meshes = [evaluated_copy(o) for o in objects]
     for mesh in meshes:
@@ -1520,8 +1481,8 @@ def convert_garments(objects, body_collection, base_collection, settings):
     if not len(corners) or ((corners < low) | (corners > high)).any(1).mean() > 0.5:
         for mesh in meshes:
             bpy.data.meshes.remove(mesh)
-        raise ValueError("Baju tidak berada di posisi badan V. Cek skala impor DAZ (0,01) "
-                         "dan pastikan script CP77 sudah dijalankan di DAZ.")
+        raise ValueError("The garment is not at V's position. Check the DAZ import scale (0.01) "
+                         "and send it with the CP77 Send script.")
     total = len(corners)
     if total > settings["budget"]:
         meshes = [decimated(m, settings["budget"] / total) for m in meshes]
@@ -1557,16 +1518,13 @@ def convert_garments(objects, body_collection, base_collection, settings):
     set_weights(parts_made, parts,
                 garment_weights(co, tris, skin, settings["weight_smooth"],
                                 80 if settings["weights"] == "AUTO" else 0), skin.names)
-    if settings["support"]:
-        add_garment_support(parts_made, body_collection,
-                            settings["support_offset"], settings["presses"])
     return collection, {"before": total, "after": len(co),
                         "parts": len(meshes), "inside": left}
 
 
-# ------------------------------------------------------------------ uji pose
+# ------------------------------------------------------------------ pose test
 
-KEYWORD_PARENTS = (  # tulang bantu -> tulang utama; perkiraan untuk uji saja
+KEYWORD_PARENTS = (  # helper bone -> main bone; an estimate for testing only
     (("calf", "lowleg", "knee"), "Leg"), (("thigh", "leg_", "groin", "buttock"), "UpLeg"),
     (("knuckle", "thumb", "pinky", "ring_", "mid_", "ind_"), "Hand"),
     (("wrist", "elbow"), "ForeArm"), (("biceps", "triceps", "deltoid", "shl"), "Arm"),
@@ -1595,15 +1553,15 @@ def bone_parent(name):
     return "Spine3"
 
 
-# (tulang, sumbu, derajat) pada badan yang menghadap -Y dengan sisi kiri di +X
+# (bone, axis, degrees) on a body facing -Y with its left side at +X
 POSES = {
-    "lengan ke atas": (("LeftShoulder", "Y", -10), ("RightShoulder", "Y", 10),
+    "arms up": (("LeftShoulder", "Y", -10), ("RightShoulder", "Y", 10),
                        ("LeftArm", "Y", -55), ("RightArm", "Y", 55)),
-    "lengan ke depan": (("LeftArm", "X", -55), ("RightArm", "X", -55)),
-    "jongkok": (("LeftUpLeg", "X", -80), ("RightUpLeg", "X", -80), ("LeftLeg", "X", 95),
+    "arms forward": (("LeftArm", "X", -55), ("RightArm", "X", -55)),
+    "squat": (("LeftUpLeg", "X", -80), ("RightUpLeg", "X", -80), ("LeftLeg", "X", 95),
                 ("RightLeg", "X", 95), ("Spine", "X", 15)),
-    "melangkah": (("LeftUpLeg", "X", -35), ("RightUpLeg", "X", 20), ("RightLeg", "X", 35)),
-    "memutar badan": (("Spine1", "Z", 20), ("Spine2", "Z", 15)),
+    "step": (("LeftUpLeg", "X", -35), ("RightUpLeg", "X", 20), ("RightLeg", "X", 35)),
+    "twist": (("Spine1", "Z", 20), ("Spine2", "Z", 15)),
 }
 
 
@@ -1627,7 +1585,7 @@ def pose_matrices(names, heads, pose, turn):
 
 
 def show_pose(collections, joints, label):
-    """Pasang pose pada semua armature, supaya baju dan badan bisa dilihat bergerak."""
+    """Pose all armatures, so the garment and body can be seen moving."""
     turn = facing_turn(joints)
     heads = {}
     rigs = [o for c in collections for o in c.all_objects if o.type == "ARMATURE"]
@@ -1665,27 +1623,27 @@ def chosen_vertices(objects, parts, count, only_selected):
         obj.data.vertices.foreach_get("select", flags)
         mask[part] = flags
     if not mask.any():
-        raise ValueError("Belum ada vertex terpilih. Pilih di Edit Mode, atau matikan "
-                         "'Hanya vertex terpilih'.")
+        raise ValueError("No vertices selected. Select some in Edit Mode, or turn off "
+                         "'Selected vertices only'.")
     return mask
 
 
 def tidy_weights(objects, bones):
-    """Buang grup asing, isi vertex kosong dari tetangga, maks. 8 tulang, jumlah 1."""
+    """Remove foreign groups, fill empty vertices from neighbours, limit to 8, normalise."""
     for obj in objects:
         for group in [g for g in obj.vertex_groups if g.name not in bones]:
             obj.vertex_groups.remove(group)
     co, tris, parts, table, names = read_weights(objects)
     empty = table.sum(1) < 1e-4
     if empty.all():
-        raise ValueError("Baju belum punya weight. Klik 'Auto weight dari badan'.")
+        raise ValueError("The garment has no weights. Click 'Calculate from body'.")
     first, inverse = weld(co)
     if empty.any():
         edges = unique_edges(inverse[tris])
         filled = spread_into(table[first], edges, empty[first])[inverse]
         table[empty] = filled[empty]
         lonely = np.flatnonzero(table.sum(1) < 1e-4)
-        if len(lonely):  # bagian terpisah tanpa weight sama sekali
+        if len(lonely):  # separate parts without any weight
             known = np.flatnonzero(table.sum(1) >= 1e-4)
             for index in lonely:
                 nearest = known[np.linalg.norm(co[known] - co[index], axis=1).argmin()]
@@ -1702,7 +1660,7 @@ def mirror_name(name):
 
 
 def mirror_weights(objects, from_left, joints):
-    """Salin weight satu sisi ke sisi lain menurut posisi cerminnya."""
+    """Copy the weights of one side to the other by mirrored position."""
     from mathutils.kdtree import KDTree
 
     co, _tris, parts, table, names = read_weights(objects)
@@ -1715,7 +1673,7 @@ def mirror_weights(objects, from_left, joints):
     giver = np.flatnonzero(co[:, 0] * sign > 1e-4)
     taker = np.flatnonzero(co[:, 0] * sign < -1e-4)
     if not len(giver) or not len(taker):
-        raise ValueError("Baju ini hanya ada di satu sisi.")
+        raise ValueError("This garment exists on one side only.")
     tree = KDTree(len(giver))
     for n, index in enumerate(giver):
         tree.insert(Vector(co[index]), n)
@@ -1723,7 +1681,7 @@ def mirror_weights(objects, from_left, joints):
     done = 0
     for index in taker:
         _point, n, distance = tree.find(Vector((-co[index][0], co[index][1], co[index][2])))
-        if distance < 0.01:  # bagian asimetris dibiarkan
+        if distance < 0.01:  # asymmetric parts are left alone
             table[index] = table[giver[n]][swap]
             done += 1
     set_weights(objects, parts, limit_weights(table), list(order))
@@ -1731,14 +1689,14 @@ def mirror_weights(objects, from_left, joints):
 
 
 def use_drape_rig(garment, body_collection, base_collection, rounds):
-    """Ganti armature baju ke rangka kain. Bagian longgar ikut tulang kain, sisanya badan."""
+    """Switch the garment to a cloth rig. Loose parts follow its bones, the rest the body."""
     rig = armature_of(base_collection)
     bones = {b.name for b in rig.data.bones}
     body_bones = {b.name for o in body_collection.all_objects if o.type == "ARMATURE"
                   for b in o.data.bones}
     cloth = sorted(bones - body_bones)
     if not cloth:
-        raise ValueError(f"'{base_collection.name}' tidak punya tulang kain tambahan.")
+        raise ValueError(f"'{base_collection.name}' has no extra cloth bones.")
     objects = body_meshes(garment)
     old = armature_of(garment)
     body = SkinSource(body_collection, bones)
@@ -1791,7 +1749,7 @@ def garment_weight_table(objects, parts, count):
 
 
 def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
-    """Hitung titik yang menembus di tiap pose; bila diminta, longgarkan baju di situ."""
+    """Count points that poke through in each pose; loosen the garment there if asked."""
     joints = cyberpunk_joints(body_collection)
     turn = facing_turn(joints)
     heads = {}
@@ -1807,7 +1765,7 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
     faces = inverse[tris]
     edges = unique_edges(faces)
     samples = Samples(len(start), edges, faces)
-    # Hanya titik yang di luar kulit saat diam yang dinilai.
+    # Only points outside the skin at rest are judged.
     outside = skin.surface.signed(samples.at(start))[0] > -1e-4
 
     scenes = []
@@ -1851,10 +1809,10 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
     return before, after, float(np.linalg.norm(delta, axis=1).max())
 
 
-# -------------------------------------------------------------- varian badan
+# -------------------------------------------------------------- other bodies
 
 def light_body(surface, limit=16000):
-    """Salinan ringan badan untuk pencocokan; Angel punya lebih dari 100 ribu vertex."""
+    """Light copy of a body for matching; Angel has over 100,000 vertices."""
     if len(surface.co) <= limit:
         return surface.co, surface.tris
     mesh = bpy.data.meshes.new("cp77_tmp")
@@ -1868,7 +1826,7 @@ def light_body(surface, limit=16000):
 
 
 def make_variant(collection, source_collection, target_collection, label, settings):
-    """Salin baju Cyberpunk dan refit dari satu badan V ke badan V lain."""
+    """Copy a Cyberpunk garment and refit it from one V body to another."""
     target = Surface(*body_geometry(target_collection))
     check_arms(target, cyberpunk_joints(target_collection), np.eye(3))
     light = Surface(*light_body(Surface(*body_geometry(source_collection))))
@@ -1906,9 +1864,9 @@ def make_variant(collection, source_collection, target_collection, label, settin
     return new, left
 
 
-# ------------------------------------------------------------------- tekstur
+# ------------------------------------------------------------------- textures
 
-CHANNELS = (  # (nama keluaran, kata pada nama socket, kata pada nama file)
+CHANNELS = (  # (output name, words in socket names, words in file names)
     ("Normal", ("normal",), ("normal", "nrm", "_nm", "_n")),
     ("Bump", ("bump", "height", "displacement"), ("bump", "height", "disp", "_b")),
     ("Roughness", ("rough",), ("rough", "_r")),
@@ -1938,7 +1896,7 @@ def socket_channel(link):
 
 
 def material_textures(material):
-    """Kanal -> gambar. Ikuti kabel node dulu, lalu tebak dari nama file."""
+    """Channel -> image. Follow the node links first, then guess from file names."""
     found, unsure = {}, []
     for channel, path in json.loads(material.get("cp77_maps", "{}")).items():
         if Path(path).is_file():
@@ -1985,7 +1943,7 @@ def save_texture(image, path, size, flip_green):
         width, height = copy.size
         if not width or not height:
             return False
-        # WolvenKit menolak ukuran ganjil; pangkat dua aman untuk semua kompresi.
+        # WolvenKit rejects odd sizes; powers of two work with every compression.
         wanted = [min(size, 2 ** round(np.log2(side))) for side in (width, height)]
         if wanted != [width, height]:
             copy.scale(*wanted)
@@ -2009,7 +1967,7 @@ def save_texture(image, path, size, flip_green):
 
 
 def export_textures(objects, folder, size):
-    """Simpan tekstur tiap material. Cyberpunk memakai normal DirectX, DAZ memakai OpenGL."""
+    """Save the textures of each material. Cyberpunk uses DirectX normals, DAZ OpenGL."""
     folder.mkdir(parents=True, exist_ok=True)
     lines, done, saved = [], set(), 0
     for obj in objects:
@@ -2027,26 +1985,26 @@ def export_textures(objects, folder, size):
                     saved += 1
                     lines.append(f"  {channel}: {path.name}")
                 else:
-                    lines.append(f"  {channel}: GAGAL dibaca ({image.name})")
+                    lines.append(f"  {channel}: COULD NOT BE READ ({image.name})")
             missing = [c for c in ("BaseColor", "Normal", "Roughness") if c not in textures]
             if missing:
-                lines.append(f"  belum ada: {', '.join(missing)}")
+                lines.append(f"  missing: {', '.join(missing)}")
             if "Opacity" in textures:
-                lines.append("  memakai transparansi: metal_base.remt saja tidak cukup")
+                lines.append("  uses transparency: metal_base.remt alone is not enough")
     return saved, lines
 
 
-# --------------------------------------------------------------- pemeriksaan
+# --------------------------------------------------------------- checks
 
 def check_garment(collection, body_collection):
-    """Balikan (daftar kesalahan, daftar peringatan)."""
+    """Returns (errors, warnings)."""
     errors, warnings = [], []
     meshes = [o for o in collection.all_objects if o.type == "MESH"]
     rigs = [o for o in collection.all_objects if o.type == "ARMATURE"]
     if not meshes:
-        return ["Koleksi tidak berisi mesh."], warnings
+        return ["The collection contains no mesh."], warnings
     if len(rigs) != 1:
-        errors.append(f"Harus ada tepat satu armature, sekarang {len(rigs)}.")
+        errors.append(f"There must be exactly one armature, found {len(rigs)}.")
     bones = {b.name for rig in rigs for b in rig.data.bones}
     numbers, support, size = [], [], 0
     for obj in sorted(meshes, key=lambda o: o.name):
@@ -2055,9 +2013,9 @@ def check_garment(collection, body_collection):
         if match:
             numbers.append(int(match[1]))
         else:
-            errors.append(f"{name}: nama harus submesh_00_LOD_1, submesh_01_LOD_1, dst.")
+            errors.append(f"{name}: name must be submesh_00_LOD_1, submesh_01_LOD_1 and so on.")
         if not mesh.polygons:
-            errors.append(f"{name}: tidak punya face.")
+            errors.append(f"{name}: has no faces.")
             continue
         uv = mesh.uv_layers.active
         corner = np.empty(len(mesh.loops), dtype=np.int64)
@@ -2070,53 +2028,53 @@ def check_garment(collection, body_collection):
             key = np.column_stack([corner, np.round(flat * 1e5).astype(np.int64)])
             real = len(np.unique(key, axis=0))
             if np.ptp(flat, axis=0).max() < 1e-6:
-                errors.append(f"{name}: UV kosong.")
+                errors.append(f"{name}: UV map is empty.")
         else:
-            errors.append(f"{name}: tidak punya UV map.")
+            errors.append(f"{name}: has no UV map.")
         if real > MAX_VERTICES:
-            errors.append(f"{name}: {real} vertex setelah seam UV, batasnya {MAX_VERTICES}.")
-        # Perkiraan: 56 byte per vertex (termasuk GarmentSupport) + 2 byte per indeks.
+            errors.append(f"{name}: {real} vertices after UV seams, the limit is {MAX_VERTICES}.")
+        # Estimate: 56 bytes per vertex (with GarmentSupport) + 2 bytes per index.
         size += real * 56 + sum(p.loop_total - 2 for p in mesh.polygons) * 6
         totals = [(sum(g.weight for g in v.groups), sum(g.weight > 0 for g in v.groups))
                   for v in mesh.vertices]
         empty = sum(total < 1e-4 for total, _n in totals)
         if empty:
-            errors.append(f"{name}: {empty} vertex tanpa weight.")
+            errors.append(f"{name}: {empty} vertices without weights.")
         if max(n for _t, n in totals) > MAX_INFLUENCES:
-            warnings.append(f"{name}: ada vertex dengan lebih dari {MAX_INFLUENCES} weight.")
+            warnings.append(f"{name}: a vertex has more than {MAX_INFLUENCES} weights.")
         alien = [g.name for g in obj.vertex_groups if g.name not in bones]
         if alien:
-            errors.append(f"{name}: vertex group tanpa tulang: {', '.join(alien[:3])}.")
+            errors.append(f"{name}: vertex groups without a bone: {', '.join(alien[:3])}.")
         extra = [m.name for m in obj.modifiers if m.type != "ARMATURE"]
         if extra:
-            warnings.append(f"{name}: modifier belum di-apply: {', '.join(extra)}.")
+            warnings.append(f"{name}: modifiers not applied: {', '.join(extra)}.")
         keys = [k.name for k in mesh.shape_keys.key_blocks] if mesh.shape_keys else []
         support.append(GS_KEY in keys)
         strange = [k for k in keys[1:] if k != GS_KEY]
         if strange:
-            warnings.append(f"{name}: shape key diabaikan WolvenKit: {', '.join(strange[:3])}.")
+            warnings.append(f"{name}: shape keys ignored by WolvenKit: {', '.join(strange[:3])}.")
     if size > MAX_BUFFER:
-        warnings.append(f"Ukuran mesh sekitar {size / 1e6:.1f} MB. Di atas 1,4 MB, WolvenKit 9.1.1 "
-                        "bisa menulis file yang tidak terbaca game; kurangi vertex.")
+        warnings.append(f"Mesh size is about {size / 1e6:.1f} MB. Above 1.4 MB, WolvenKit 9.1.1 "
+                        "may write files the game cannot read; lower 'Max vertices'.")
     if numbers and sorted(numbers) != list(range(len(numbers))):
-        errors.append("Nomor submesh tidak urut dari 00 atau ada yang kembar.")
+        errors.append("Submesh numbers do not count up from 00, or some are duplicates.")
     if any(support) and not all(support):
-        errors.append("GarmentSupport hanya ada di sebagian submesh; WolvenKit akan membuangnya.")
+        errors.append("Only some submeshes have GarmentSupport; WolvenKit will drop it.")
     elif not any(support):
-        warnings.append("Belum ada GarmentSupport.")
+        warnings.append("No GarmentSupport yet.")
     if body_collection:
         body = Surface(*body_geometry(body_collection))
         co, _tris, _parts = pack([o for o in meshes if o.data.polygons])
         away = body.signed(co)[0]
         inside = int(((away < -1e-4) & (away > -0.02)).sum())
         if inside:
-            warnings.append(f"{inside} vertex menembus kulit saat diam.")
+            warnings.append(f"{inside} vertices poke through the skin at rest.")
     return errors, warnings
 
 
 def show_report(title, lines):
-    """Laporan di Text Editor dan konsol."""
-    text = bpy.data.texts.get("CP77 Laporan") or bpy.data.texts.new("CP77 Laporan")
+    """Report in the Text Editor and the console."""
+    text = bpy.data.texts.get(REPORT) or bpy.data.texts.new(REPORT)
     text.clear()
     text.write("\n".join([title, "=" * len(title), *lines, ""]))
     print(text.as_string())
@@ -2131,14 +2089,14 @@ def export_garment(context, collection, path):
         backup = path.with_suffix(".glb.bak")
         if not backup.exists():
             shutil.copy2(path, backup)
-    # Blender memberi akhiran .001 bila namanya kembar; kembalikan sementara.
+    # Blender adds .001 to duplicate names; give the real names back for a moment.
     renamed = []
     for obj in meshes:
         wanted = re.sub(r"\.\d+$", "", obj.name)
         if wanted != obj.name:
             other, own = bpy.data.objects.get(wanted), obj.name
             if other:
-                other.name = "cp77_tukar"
+                other.name = "cp77_swap"
             obj.name = wanted
             renamed.append((obj, own, other, wanted))
     selected, active = list(context.selected_objects), context.view_layer.objects.active
@@ -2152,14 +2110,14 @@ def export_garment(context, collection, path):
         if hasattr(bpy.types, "EXPORT_SCENE_OT_cp77_glb"):
             result = bpy.ops.export_scene.cp77_glb(
                 filepath=str(path), limit_selected=True, is_skinned=True, export_poses=False)
-            tool = "add-on WolvenKit"
+            tool = "WolvenKit add-on"
         else:
             result = bpy.ops.export_scene.gltf(
                 filepath=str(path), export_format="GLB", use_selection=True, export_yup=True,
                 export_skins=True, export_all_influences=True, export_morph=True,
                 export_morph_normal=False, export_attributes=True, export_animations=False,
                 export_tangents=True, export_materials="PLACEHOLDER", export_apply=False)
-            tool = "glTF bawaan Blender"
+            tool = "Blender's glTF exporter"
     finally:
         for obj, own, other, wanted in reversed(renamed):
             obj.name = own
@@ -2171,20 +2129,19 @@ def export_garment(context, collection, path):
             obj.select_set(True)
         context.view_layer.objects.active = active
     if "FINISHED" not in result or not path.is_file():
-        raise ValueError("Export gagal. Lihat pesan di System Console.")
+        raise ValueError("Export failed. See the System Console.")
     return tool
 
 
-# ------------------------------------------------------------ script DAZ: kirim
+# ------------------------------------------------------------ DAZ send script
 
 SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
-// Untuk DAZ Studio 4.x dan 6.x.
-// CP77 Kirim: kirim baju yang dipakai Genesis ke Blender, lalu ke Cyberpunk 2077.
-// Kalau ada baju yang sedang dipilih, hanya itu yang dikirim.
+// CP77 DAZ Bridge by ryourbee. Works in DAZ Studio 4.x and 6.x.
+// Sends the clothing worn by Genesis to Blender, or only the garments that are selected.
 (function () {
-    var sTitle = "CP77 Kirim " + %LABEL%;
-    var sLauncher = %LAUNCHER%; // file .cmd di folder kiriman (Windows)
-    var bTweak = %TWEAK%; // true = buka Blender untuk tweak, false = langsung jadi
+    var sTitle = "CP77 Send " + %LABEL%;
+    var sLauncher = %LAUNCHER%; // .cmd file in the jobs folder (Windows)
+    var bTweak = %TWEAK%; // true = open Blender to tweak, false = export right away
     var sBlender = %BLENDER%;
     var sAddon = %ADDON%;
     var sJobs = %JOBS%;
@@ -2289,7 +2246,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return false;
     }
 
-    // Kembalikan semua nilai yang diubah, dari yang terakhir.
+    // Put every changed value back, last one first.
     function restore(aRestore) {
         while (aRestore.length) {
             var aLast = aRestore.pop();
@@ -2308,7 +2265,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
 
-        // ---- cari Genesis yang punya morph badan V
+        // ---- find the Genesis that has V's morph
         for (i = 0; i < Scene.getNumNodes() && !oFigure; i++) {
             oNode = Scene.getNode(i);
             oObject = oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() ? meshOf(oNode) : null;
@@ -2318,13 +2275,13 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
         if (!oFigure) {
-            MessageBox.information("Genesis dengan morph " + sMorph + " tidak ada di scene.\n" +
-                "Muat Genesis, pakaikan bajunya, lalu jalankan lagi. Kalau Genesis sudah ada, " +
-                "muat ulang scene-nya.", sTitle, "&OK");
+            MessageBox.information("No Genesis with the morph " + sMorph + " in this scene.\n" +
+                "Load Genesis, dress it and run this again. If Genesis is already there, " +
+                "reload the scene.", sTitle, "&OK");
             return;
         }
 
-        // ---- baju yang dikirim
+        // ---- garments to send
         for (i = 0; i < Scene.getNumNodes(); i++) {
             oNode = Scene.getNode(i);
             if (!oNode.inherits("DzBone") && oNode.elementID !== oFigure.elementID && oNode.isVisible() &&
@@ -2339,12 +2296,12 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         aItems = aPicked.length ? aPicked : aAll;
         if (!aItems.length) {
-            MessageBox.information("Genesis belum memakai baju.", sTitle, "&OK");
+            MessageBox.information("Genesis is not wearing any clothing.", sTitle, "&OK");
             return;
         }
 
-        // ---- bentuk badan V, pose nol
-        // Di DAZ Studio 6 daftar ini bukan Array sungguhan, jadi disalin satu per satu.
+        // ---- V's body shape, zero pose
+        // In DAZ Studio 6 this list is not a real Array, so copy it item by item.
         lBones = oFigure.getAllBones();
         for (i = 0; i < lBones.length; i++) {
             aPose.push(lBones[i]);
@@ -2360,7 +2317,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         setFor(oFigure.getScaleControl(), 1);
         oObject = meshOf(oFigure);
-        for (i = 0; i < oObject.getNumModifiers(); i++) { // lepas morph badan V lain
+        for (i = 0; i < oObject.getNumModifiers(); i++) { // turn off other V morphs
             oNode = oObject.getModifier(i);
             if (oNode.inherits("DzMorph") && oNode.name.indexOf("CP77_") === 0 && oNode.name !== sMorph) {
                 setFor(oNode.getValueChannel(), 0);
@@ -2368,12 +2325,12 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         setFor(oMorph.getValueChannel(), 1);
 
-        // ---- tulis kiriman
+        // ---- write the job
         sJob = sJobs + "/" + (new Date()).getTime();
         new DzDir(sJobs).mkpath(sJob);
         oFile = new DzFile(sJob + "/scene.json");
         if (!oFile.open(DzFile.WriteOnly)) {
-            MessageBox.information("Tidak bisa menulis ke " + sJob, sTitle, "&OK");
+            MessageBox.information("Cannot write to " + sJob, sTitle, "&OK");
             return;
         }
         oFile.writeLine("{\"format\":1,\"morph\":" + text(sMorph) + ",\"figure\":{\"label\":" +
@@ -2386,7 +2343,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         oFile.writeLine("]}");
         oFile.close();
         if (sLauncher) {
-            oStart = new DzFile(sJob + "/jalankan.cmd");
+            oStart = new DzFile(sJob + "/open.cmd");
             if (oStart.open(DzFile.WriteOnly)) {
                 oStart.writeLine("@call \"%~dp0..\\" + sLauncher + "\" \"%~dp0.\"");
                 oStart.close();
@@ -2396,7 +2353,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         launch(sJob);
     }
 
-    // ---- jalankan Blender, terpisah dari DAZ Studio
+    // ---- start Blender, independent of DAZ Studio
     function started(aArguments) {
         try {
             oProcess = new DzProcess(aArguments);
@@ -2407,7 +2364,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function launch(sJob) {
-        if (sLauncher && started(["cmd.exe", "/c", (sJob + "/jalankan.cmd").replace(/\//g, "\\")])) {
+        if (sLauncher && started(["cmd.exe", "/c", (sJob + "/open.cmd").replace(/\//g, "\\")])) {
             return;
         }
         if (started(bTweak ?
@@ -2415,20 +2372,20 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             [sBlender, "-b", "--python", sAddon, "--", "--job", sJob])) {
             return;
         }
-        MessageBox.information("Baju sudah terkirim, tetapi Blender tidak bisa dijalankan dari sini.\n" +
-            "Buka Blender, tab CP77 DAZ, lalu klik Buka kiriman terakhir.", sTitle, "&OK");
+        MessageBox.information("The clothing was sent, but Blender could not be started from here.\n" +
+            "Open Blender, go to the CP77 DAZ tab and click Open last sent clothing.", sTitle, "&OK");
     }
 
     function report(oError) {
-        var sText = "Versi DAZ Studio: " + App.versionString + "\n" + oError + "\n" +
-            (oError.stack ? oError.stack : "baris " + oError.lineNumber);
-        var oLog = new DzFile(sJobs + "/galat_daz.txt");
+        var sText = "DAZ Studio version: " + App.versionString + "\n" + oError + "\n" +
+            (oError.stack ? oError.stack : "line " + oError.lineNumber);
+        var oLog = new DzFile(sJobs + "/daz_error.txt");
         if (oLog.open(DzFile.WriteOnly)) {
             oLog.writeLine(sText);
             oLog.close();
         }
-        MessageBox.warning("Pengiriman berhenti. Pose dan bentuk sudah dikembalikan.\n\n" + sText +
-            "\n\nCatatan: " + sJobs + "/galat_daz.txt", sTitle, "&OK");
+        MessageBox.warning("Sending stopped. Your pose and shapes were restored.\n\n" + sText +
+            "\n\nLog: " + sJobs + "/daz_error.txt", sTitle, "&OK");
     }
 
     var oProcess = null;
@@ -2444,7 +2401,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 """
 
 
-# -------------------------------------------------------------- persiapan sekali
+# -------------------------------------------------------------- setup
 
 def config_folder():
     folder = Path(bpy.utils.user_resource("CONFIG", path="cp77_bridge", create=True))
@@ -2453,24 +2410,46 @@ def config_folder():
 
 
 def read_config():
+    """Saved settings and prepared bodies. A new Blender version takes over the old file."""
     path = config_folder() / "config.json"
     if not path.is_file():
-        raise ValueError("Belum disiapkan. Klik 'Siapkan' dulu di Blender.")
-    return json.loads(path.read_text(encoding="utf-8"))
+        older = list(config_folder().parents[2].glob("*/config/cp77_bridge/config.json"))
+        path = max(older, key=lambda p: p.stat().st_mtime, default=None)
+    config = {}
+    for candidate in (path, path.with_suffix(".bak")) if path else ():
+        try:
+            config = json.loads(candidate.read_text(encoding="utf-8"))
+            break
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"[CP77] {candidate.name} is damaged, trying the backup: {error}")
+    if "settings" not in config:  # layout used before 4.0
+        config["settings"] = {
+            **config.pop("options", {}),
+            **{k: str(config.pop(k)) for k in ("output", "cli", "texture_size") if config.get(k)}}
+    config.setdefault("bodies", {})
+    return config
 
 
 def write_config(config):
-    (config_folder() / "config.json").write_text(
-        json.dumps(config, indent=1), encoding="utf-8")
+    path = config_folder() / "config.json"
+    fresh = path.with_suffix(".new")
+    fresh.write_text(json.dumps(config, indent=1), encoding="utf-8")
+    os.replace(fresh, path)  # a crash while saving never leaves half a file
+    shutil.copy2(path, path.with_suffix(".bak"))
 
 
-def default_output():
+def options_of(config):
+    return {**DEFAULTS, **config["settings"]}
+
+
+def output_folder(config):
     documents = HOME / "Documents"
-    return (documents if documents.is_dir() else HOME) / "CP77 Baju"
+    return Path(config["settings"].get("output")
+                or (documents if documents.is_dir() else HOME) / "CP77 Clothing")
 
 
 def daz_libraries():
-    """Folder library DAZ dari registry Windows dan lokasi bawaan."""
+    """DAZ library folders from the Windows registry and the default locations."""
     found = []
     try:
         import winreg
@@ -2489,7 +2468,7 @@ def daz_libraries():
             for child in children if depth else []:
                 scan(key + "\\" + child, depth - 1)
 
-        scan(r"Software\DAZ", 3)  # Studio4, Studio6, dan versi berikutnya
+        scan(r"Software\DAZ", 3)  # Studio4, Studio6 and later
     except ImportError:
         pass
     public = Path(os.environ.get("PUBLIC", "C:/Users/Public"))
@@ -2504,25 +2483,29 @@ def daz_libraries():
 
 
 def figure_paths(settings):
-    """Figure yang akan diberi morph. AUTO = semua Genesis perempuan dan Genesis 9 yang ada."""
-    if settings.figure != "AUTO":
-        return [find_figure(settings)]
+    """Genesis figures that get the morph. The library that was found is remembered."""
+    if settings.figure == "CUSTOM":
+        path = Path(bpy.path.abspath(settings.figure_file))
+        if not path.is_file():
+            raise ValueError("Pick the figure .dsf file first.")
+        return [path]
     given = Path(bpy.path.abspath(settings.library)) if settings.library else None
     if given and given.name.lower() == "data":
         given = given.parent
-    libraries = [given] if given else daz_libraries()
+    wanted = [(p, label) for p, label in FIGURES
+              if settings.figure == p or settings.figure == "AUTO" and not label.endswith(" Male")]
     out = {}
-    for library in libraries:
-        for relative, label in FIGURES:
-            if label.endswith(" Male"):
-                continue
-            for vendor in ("DAZ 3D", "Daz 3D"):
+    for library in [given] if given else daz_libraries():
+        for relative, label in wanted:
+            for vendor in ("DAZ 3D", "Daz 3D", "daz 3d"):
                 path = library / "data" / vendor / relative
-                if path.is_file():
-                    out.setdefault(label, path)
+                if label not in out and path.is_file():
+                    out[label] = path
     if not out:
-        raise ValueError("Genesis tidak ditemukan. Isi 'Library DAZ' dengan folder yang berisi "
-                         "'data' dan 'People'.")
+        raise ValueError(f"{wanted[0][1]} was not found. Set 'DAZ library' to the folder that "
+                         "contains 'data' and 'People'.")
+    if not settings.library:
+        settings.library = str(library_root(next(iter(out.values()))))
     return list(out.values())
 
 
@@ -2535,7 +2518,7 @@ def save_body(collection, name):
 def body_profile(config, name):
     profile = config.get("bodies", {}).get(name)
     if not profile:
-        raise ValueError(f"Badan '{name}' belum disiapkan. Buka langkah 1 di Blender.")
+        raise ValueError(f"Body '{name}' is not prepared yet. Do step 1 in Blender first.")
     return profile
 
 
@@ -2547,7 +2530,7 @@ def load_body(entry):
     with bpy.data.libraries.load(entry["file"], link=False) as (source, target):
         target.collections = [n for n in source.collections if n == entry["collection"]]
     if not target.collections or not target.collections[0]:
-        raise ValueError("Data badan rusak. Klik 'Siapkan' lagi di Blender.")
+        raise ValueError("The saved body is damaged. Repeat step 1 in Blender.")
     collection = target.collections[0]
     collection["cp77_body"] = stamp
     bpy.context.scene.collection.children.link(collection)
@@ -2556,7 +2539,7 @@ def load_body(entry):
 
 
 def template_mesh(paths):
-    """Cari .mesh pasangan .glb di proyek WolvenKit (source/raw dan source/archive)."""
+    """The .mesh that belongs to a .glb in a WolvenKit project (source/raw, source/archive)."""
     for path in paths:
         if "base__full" not in path.stem and len(paths) > 1:
             continue
@@ -2573,8 +2556,8 @@ def template_mesh(paths):
     return None
 
 
-def prepare(settings, paths, cli):
-    """Siapkan satu badan V: morph, data badan, dan script DAZ. Badan lain tidak tersentuh."""
+def prepare(settings, paths):
+    """Prepare one V body: morphs, body data and DAZ scripts. Other bodies stay as they are."""
     figures = figure_paths(settings)
     shapes, lines, roots = {}, [], []
     key = safe_name(settings.label)
@@ -2585,8 +2568,8 @@ def prepare(settings, paths, cli):
         slider = write_morph(path, genesis, own, settings.label, shifts)
         lines.append(f"Slider 'CP77 {settings.label}': {slider}")
         if head:
-            slider = write_morph(path, genesis, head[0], settings.label, head[1], "Kepala")
-            lines.append(f"Slider 'CP77 {settings.label} Kepala': {slider}")
+            slider = write_morph(path, genesis, head[0], settings.label, head[1], "Head")
+            lines.append(f"Slider 'CP77 {settings.label} Head': {slider}")
         if note:
             lines.append(f"{path.stem}: {note}")
         shapes[path.stem] = (genesis.co + delta).astype(np.float32)
@@ -2594,16 +2577,11 @@ def prepare(settings, paths, cli):
         root = library_root(path)
         if root not in roots:
             roots.append(root)
-        lines.append(f"{path.stem}: selisih {gap.mean() * 1000:.1f} mm, {matched.mean():.0%} cocok")
+        lines.append(f"{path.stem}: off by {gap.mean() * 1000:.1f} mm, {matched.mean():.0%} matched")
     folder = config_folder()
     np.savez_compressed(folder / f"genesis_{key}.npz", **shapes)
-    try:
-        config = read_config()
-    except ValueError:
-        config = {}
-    config.setdefault("bodies", {})
-    config.update(settings.tuning())
-    jobs = folder / "kiriman"
+    config = read_config()
+    jobs = folder / "jobs"
     jobs.mkdir(exist_ok=True)
     twin = template_mesh(paths)
     template = folder / f"template_{key}.mesh"
@@ -2611,21 +2589,19 @@ def prepare(settings, paths, cli):
         shutil.copy2(twin, template)
     config["bodies"][key] = {
         "label": settings.label, "code": safe_name(settings.code).lower(),
-        "body": save_body(settings.body, f"badan_{key}"),
+        "body": save_body(settings.body, f"body_{key}"),
         "genesis": str(folder / f"genesis_{key}.npz"), "template": str(template) if twin else "",
         "roots": [str(root) for root in roots], "morph": f"CP77_{key}{SEND}",
     }
-    config["script_version"] = list(bl_info["version"])
-    config.update({"jobs": str(jobs), "cli": cli})
+    config.update({"jobs": str(jobs), "scripts": script_stamp()})
     write_config(config)
-    Path(config["output"]).mkdir(parents=True, exist_ok=True)
-    lines += [f"Script DAZ: {p}" for p in write_send_scripts(key, config["bodies"][key], jobs, roots)]
-    lines.append(f"Badan yang siap: {', '.join(config['bodies'])}")
+    lines += [f"DAZ script: {p}" for p in write_send_scripts(key, config["bodies"][key], jobs, roots)]
+    lines.append(f"Prepared bodies: {', '.join(config['bodies'])}")
     return lines
 
 
 def write_send_scripts(key, body, jobs, roots):
-    """Tulis script CP77 Kirim untuk satu badan ke setiap library DAZ."""
+    """Write the CP77 Send scripts of one body to each DAZ library."""
     written = []
     for tweak in (True, False):
         values = {"BLENDER": Path(bpy.app.binary_path).as_posix(),
@@ -2636,32 +2612,39 @@ def write_send_scripts(key, body, jobs, roots):
         for name, value in values.items():
             text = text.replace(f"%{name}%", json.dumps(value))
         for root in roots:
-            name = f"CP77 Kirim {key}" + ("" if tweak else " (langsung jadi)")
+            name = f"CP77 Send {key}" + ("" if tweak else " (auto export)")
             target = Path(root) / "Scripts" / "CP77" / f"{name}.dsa"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
             written.append(target)
+            for old in (f" Kirim {key}", f" Kirim {key} (langsung jadi)", f"_{key}",
+                        f"_{key}_Lepas", f"_{key}_Kepala", f"_{key}_Kepala_Lepas"):
+                (target.parent / f"CP77{old}.dsa").unlink(missing_ok=True)  # before 4.0
     return written
 
 
+def script_stamp():
+    return [*bl_info["version"], bpy.app.binary_path]
+
+
 def refresh_scripts():
-    """Setelah add-on berganti versi, perbarui script DAZ untuk badan yang sudah disiapkan."""
+    """Rewrite the DAZ scripts after the add-on or Blender itself was updated."""
     try:
         config = read_config()
-        if config.get("script_version") == list(bl_info["version"]):
+        if config.get("scripts") == script_stamp() or not config["bodies"]:
             return
-        for key, body in config.get("bodies", {}).items():
+        for key, body in config["bodies"].items():
             roots = [r for r in body.get("roots", []) if Path(r).is_dir()]
             write_send_scripts(key, body, config["jobs"], roots)
-        config["script_version"] = list(bl_info["version"])
+        config["scripts"] = script_stamp()
         write_config(config)
     except (ValueError, OSError, KeyError) as error:
-        print(f"[CP77] Script DAZ belum diperbarui: {error}")
+        print(f"[CP77] DAZ scripts were not updated: {error}")
 
 
 def write_launcher(jobs, tweak):
-    """File .cmd yang membuka Blender lepas dari proses DAZ Studio."""
-    name = "Blender tweak.cmd" if tweak else "Blender langsung.cmd"
+    """.cmd file that opens Blender independently of DAZ Studio."""
+    name = "Open in Blender.cmd" if tweak else "Auto export.cmd"
     blender, addon = (str(p).replace("%", "%%") for p in (
         Path(bpy.app.binary_path), Path(__file__).resolve()))
     start = f'start "CP77" "{blender}"' if tweak else f'start "CP77" /min "{blender}" -b'
@@ -2670,9 +2653,9 @@ def write_launcher(jobs, tweak):
     return name
 
 
-# --------------------------------------------------------------- proses kiriman
+# --------------------------------------------------------------- sent clothing
 
-MAP_LABELS = (  # label properti material DAZ -> kanal; urutan menentukan prioritas
+MAP_LABELS = (  # DAZ material property -> channel; earlier entries win
     ("BaseColor", ("diffuse color", "base color")), ("Normal", ("normal map",)),
     ("Roughness", ("glossy roughness", "lobe 1 roughness", "diffuse roughness")),
     ("Metalness", ("metallic weight", "metallicity")),
@@ -2686,7 +2669,7 @@ def decode(value):
 
 
 def build_item(item, fix):
-    """Objek Blender dari satu baju kiriman DAZ, dalam frame menghadap -Y."""
+    """Blender object from one garment sent by DAZ, facing -Y."""
     label = decode(item["label"])
     mesh = bpy.data.meshes.new(label)
     co = daz_to_blender(np.array(item["vertices"], dtype=float).reshape(-1, 3))
@@ -2700,7 +2683,7 @@ def build_item(item, fix):
         faces.append(corner)
         corners += face[1 + size:]
     if not faces:
-        raise ValueError(f"{label}: tidak punya permukaan.")
+        raise ValueError(f"{label}: has no surface.")
     mesh.from_pydata(fix(co).tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
     layer = mesh.uv_layers.new(name="UVMap")
@@ -2715,7 +2698,7 @@ def build_item(item, fix):
             if match:
                 chosen[channel] = match
         material["cp77_maps"] = json.dumps(chosen)
-        material["cp77_name"] = decode(entry["name"])  # tanpa akhiran .001 dari Blender
+        material["cp77_name"] = decode(entry["name"])  # without Blender's .001 suffix
         mesh.materials.append(material)
     if mesh.materials:
         mesh.polygons.foreach_set("material_index", np.clip(slots, 0, len(mesh.materials) - 1))
@@ -2727,25 +2710,25 @@ def build_item(item, fix):
 
 
 def shape_correction(figure, shapes):
-    """Bandingkan Genesis kiriman dengan bentuk V yang seharusnya.
+    """Compare the Genesis that was sent with the V shape it should have.
 
-    Selisih kecil (karakter atau morph lain masih aktif) dikoreksi ke bajunya juga.
+    Small differences (a character morph is still on) are corrected on the garment too.
     """
     actual = daz_to_blender(np.array(figure["vertices"], dtype=float).reshape(-1, 3))
     with np.load(shapes, allow_pickle=False) as data:
         options = [k for k in data.files
                    if not k.endswith("_tris") and len(data[k]) == len(actual)]
         if not options:
-            raise ValueError("Genesis di scene bukan yang disiapkan, atau tidak di Base "
-                             "Resolution. Klik 'Siapkan' lagi bila kamu memakai figure lain.")
+            raise ValueError("Genesis in the scene is not the prepared figure, or not at Base "
+                             "Resolution. Repeat step 1 if you use another figure.")
         best = min(options, key=lambda k: np.linalg.norm(data[k] - actual, axis=1).mean())
         wanted, tris = data[best].astype(float), data[best + "_tris"].astype(np.int64)
     off = wanted - actual
     size = np.linalg.norm(off, axis=1)
     far = float(np.percentile(size, 95))
     if far > 0.08:
-        raise ValueError(f"Bentuk Genesis meleset {far * 100:.0f} cm dari badan V. Lepaskan pose "
-                         "dan morph karakter (Zero Figure), lalu kirim lagi.")
+        raise ValueError(f"Genesis is off by {far * 100:.0f} cm from V's body. Remove poses "
+                         "and character morphs (Zero Figure), then send again.")
     if far < 0.0005:
         return (lambda co: co), None
     surface = Surface(actual, tris)
@@ -2755,52 +2738,48 @@ def shape_correction(figure, shapes):
         _hit, corner, bary, _normal = surface.closest(co)
         return co + (off[corner] * bary[:, :, None]).sum(1)
 
-    return fix, (f"Genesis memakai morph lain (selisih sampai {far * 1000:.0f} mm); "
-                 "bajunya sudah dikoreksi.")
+    return fix, (f"Genesis uses other morphs (up to {far * 1000:.0f} mm off); "
+                 "the clothing was corrected for that.")
 
 
 def import_mesh(config, template, glb):
-    """Isi salinan template .mesh dengan .glb lewat WolvenKit.CLI."""
-    if not config.get("cli") or not template:
-        return None
-    if not Path(config["cli"]).is_file() or not Path(template).is_file():
+    """Put the .glb into a copy of the template .mesh with WolvenKit.CLI."""
+    cli, _problem = wolvenkit_cli(config["settings"].get("cli", ""))
+    if not cli or not template or not Path(template).is_file():
         return None
     mesh = glb.with_suffix(".mesh")
     shutil.copy2(template, mesh)
     before = mesh.read_bytes()
     run = subprocess.run(
-        [config["cli"], "import", str(glb), "-o", str(glb.parent), "--keep"],
+        [str(cli), "import", str(glb), "-o", str(glb.parent), "--keep"],
         capture_output=True, text=True, errors="replace", check=False)
     if run.returncode or mesh.read_bytes() == before:
         mesh.unlink()
-        tail = (run.stdout + run.stderr).strip().splitlines()[-1:] or ["tanpa pesan"]
-        return f"  .mesh gagal dibuat otomatis: {tail[0][:200]}"
+        tail = (run.stdout + run.stderr).strip().splitlines()[-1:] or ["no message"]
+        return f"  .mesh was not created automatically: {tail[0][:200]}"
     return f"  {mesh.name}"
 
 
-DEFAULTS = {"repair": True, "repair_limit": 0.01, "textures": True, "all_bodies": False}
-
-
 def open_item(item, fix, body, key, options):
-    """Baju kiriman DAZ -> koleksi Cyberpunk yang siap di-tweak."""
+    """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
     obj = build_item(item, fix)
     name = safe_name(obj.name)
-    garment, info = convert_garments([obj], body, body, {**options, "support": False})
+    garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
     garment["cp77_auto"] = True
     garment["cp77_item"] = name
     garment["cp77_body_key"] = key
     before, after, _moved = pose_test(
         body_meshes(garment), body, options["repair"], options["repair_limit"])
-    lines = [f"  {info['parts']} submesh, {info['after']} vertex, "
-             f"{info['inside']} titik menembus saat diam, {sum(after.values())} saat bergerak "
-             f"(tadinya {sum(before.values())})"]
+    lines = [f"  {info['parts']} submeshes, {info['after']} vertices, "
+             f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
+             f"(was {sum(before.values())})"]
     return garment, lines
 
 
 def finish_item(garment, body, config, folder):
-    """Rapikan, buat GarmentSupport dan tekstur, lalu export. Balikan (laporan, berhasil)."""
-    options = {**DEFAULTS, **config["options"]}
+    """Finish weights, GarmentSupport and textures, then export. Returns (report, ok)."""
+    options = options_of(config)
     key = garment["cp77_body_key"]
     profile = body_profile(config, key)
     name = garment.get("cp77_item") or re.sub("_CP77.*$", "", garment.name)
@@ -2810,7 +2789,7 @@ def finish_item(garment, body, config, folder):
     lines, good = [], True
     filled = tidy_weights(objects, {b.name for b in armature_of(garment).data.bones})
     if filled:
-        lines.append(f"  {filled} vertex tanpa weight diisi dari tetangganya")
+        lines.append(f"  {filled} vertices without weights were filled from neighbours")
     if options["support"]:
         add_garment_support(objects, body, options["support_offset"], options["presses"])
     for number, part in enumerate(objects):
@@ -2818,9 +2797,9 @@ def finish_item(garment, body, config, folder):
         material = slots[0].get("cp77_name", slots[0].name) if slots and slots[0] else "-"
         lines.append(f"  submesh_{number:02d} = material {material}")
     if options["textures"]:
-        saved, notes = export_textures(objects, target / "tekstur", config["texture_size"])
-        lines.append(f"  {saved} tekstur")
-        lines += [f"  {line}" for line in notes if "belum ada" in line or "transparan" in line]
+        saved, notes = export_textures(objects, target / "textures", int(options["texture_size"]))
+        lines.append(f"  {saved} textures")
+        lines += [f"  {line}" for line in notes if "missing" in line or "transparency" in line]
     outputs = [(profile["code"], garment, body, profile["template"])]
     if options["all_bodies"]:
         for other_key, other in config["bodies"].items():
@@ -2830,20 +2809,20 @@ def finish_item(garment, body, config, folder):
             made, left = make_variant(garment, body, other_body, other["code"], options)
             made["cp77_variant"] = True
             other_body.hide_viewport = True
-            lines.append(f"  versi {other['label']}: {left} titik menembus")
+            lines.append(f"  version for {other['label']}: {left} points poke through")
             outputs.append((other["code"], made, other_body, other["template"]))
     for code, collection, shape, template in outputs:
         errors, warnings = check_garment(collection, shape)
-        lines += [f"  Peringatan ({code}): {w}" for w in warnings]
+        lines += [f"  Warning ({code}): {w}" for w in warnings]
         if errors:
             good = False
-            lines += [f"  KESALAHAN ({code}): {e}" for e in errors]
+            lines += [f"  ERROR ({code}): {e}" for e in errors]
             continue
         path = target / f"{name}_{code}.glb"
         export_garment(bpy.context, collection, path)
         lines.append(f"  {path.name}")
-        if garment.get("cp77_drape"):  # rangkanya lain, template badan tidak cocok
-            lines.append("  memakai rangka kain: impor ke salinan .mesh rangka kainnya")
+        if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
+            lines.append("  uses a cloth rig: import it into a copy of that rig's .mesh")
             continue
         result = import_mesh(config, template, path)
         if result:
@@ -2855,20 +2834,20 @@ def finish_item(garment, body, config, folder):
 
 def result_folder(config):
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-    folder = Path(config["output"]) / stamp
+    folder = output_folder(config) / stamp
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
 def clear_start_scene():
-    """Buang kubus bawaan bila Blender baru dibuka."""
+    """Remove the default cube if Blender was just opened."""
     cube = bpy.data.objects.get("Cube")
     if cube and not bpy.data.filepath and len(bpy.data.objects) <= 3:
         bpy.data.objects.remove(cube)
 
 
 def keep_recent(jobs, count=10):
-    """Simpan beberapa kiriman terakhir agar bisa diproses ulang tanpa DAZ."""
+    """Keep a few recent jobs, so they can be opened again without DAZ."""
     found = sorted((p.parent for p in Path(jobs).glob("*/scene.json")),
                    key=lambda p: (p / "scene.json").stat().st_mtime)
     for old in found[:-count]:
@@ -2876,24 +2855,24 @@ def keep_recent(jobs, count=10):
 
 
 def finished(path):
-    """Kiriman yang terputus di tengah tidak berakhir dengan ']}'."""
+    """A job that was cut off does not end with ']}'."""
     with open(path, "rb") as handle:
         handle.seek(max(path.stat().st_size - 16, 0))
         return handle.read().rstrip().endswith(b"]}")
 
 
 def open_job(job):
-    """Buka kiriman DAZ untuk di-tweak. Balikan (koleksi baju, badan, laporan, gagal)."""
+    """Open a DAZ job for tweaking. Returns (garments, body, report, failures)."""
     config = read_config()
     data = json.loads((Path(job) / "scene.json").read_text(encoding="utf-8"))
-    key = re.sub("^CP77_", "", decode(data["morph"]))
-    if key not in config.get("bodies", {}):
-        key = key.removesuffix(SEND)
+    morph = decode(data["morph"])
+    key = next((k for k, b in config["bodies"].items()
+                if b.get("morph", f"CP77_{k}") == morph), morph)
     profile = body_profile(config, key)
-    options = {**DEFAULTS, **config["options"]}
+    options = options_of(config)
     for old in bpy.data.collections:
         if old.get("cp77_auto") or old.get("cp77_body"):
-            old.hide_viewport = True  # disembunyikan, tidak dihapus
+            old.hide_viewport = True  # hidden, not deleted
     fix, note = shape_correction(data["figure"], profile["genesis"])
     lines, garments, failed = [note] if note else [], [], 0
     body = load_body(profile["body"])
@@ -2906,9 +2885,9 @@ def open_job(job):
             garment, notes = open_item(item, fix, body, key, options)
             garments.append(garment)
             lines += notes
-        except Exception as error:  # satu baju gagal tidak menghentikan yang lain
+        except Exception as error:  # one failure does not stop the others
             failed += 1
-            lines.append(f"  GAGAL: {error}")
+            lines.append(f"  FAILED: {error}")
             if not isinstance(error, ValueError):
                 lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
     if hasattr(bpy.context.scene, "cp77_bridge"):
@@ -2921,8 +2900,8 @@ def open_job(job):
 
 
 def write_report(folder, lines, done, failed):
-    text = "\n".join([f"CP77 DAZ Bridge: {done} berhasil, {failed} gagal", "", *lines, ""])
-    (folder / "LAPORAN.txt").write_text(text, encoding="utf-8")
+    text = "\n".join([f"CP77 DAZ Bridge: {done} done, {failed} failed", "", *lines, ""])
+    (folder / "REPORT.txt").write_text(text, encoding="utf-8")
     print(text, flush=True)
 
 
@@ -2936,14 +2915,14 @@ def finish_all(garments, body, config):
             done, failed = done + good, failed + (not good)
         except Exception as error:
             failed += 1
-            lines.append(f"  GAGAL: {error}")
+            lines.append(f"  FAILED: {error}")
             if not isinstance(error, ValueError):
                 lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
     return folder, lines, done, failed
 
 
 def run_job(job):
-    """Jalur langsung jadi: buka, rapikan, export, tanpa jendela Blender."""
+    """Auto export: open, finish and export without a Blender window."""
     config = read_config()
     try:
         garments, body, opened, failed = open_job(job)
@@ -2951,18 +2930,18 @@ def run_job(job):
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
         lines, failed = opened + ["", "Export"] + lines, failed + more
     except (ValueError, OSError, KeyError) as error:
-        folder, lines, done, failed = result_folder(config), [f"GAGAL: {error}"], 0, 1
+        folder, lines, done, failed = result_folder(config), [f"FAILED: {error}"], 0, 1
     write_report(folder, lines, done, failed)
     return folder, done, failed
 
 
 def open_folder(folder):
     if hasattr(os, "startfile"):
-        os.startfile(folder)  # hanya ada di Windows
+        os.startfile(folder)  # Windows only
 
 
 def command_line():
-    """Dipanggil script DAZ: blender [-b] --python file_ini.py -- --job folder [--tweak]"""
+    """Called by the DAZ script: blender [-b] --python this_file.py -- --job folder [--tweak]"""
     arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if "--job" not in arguments:
         return False
@@ -2971,17 +2950,17 @@ def command_line():
         folder, _done, _failed = run_job(job)
         open_folder(folder)
         return True
-    if not hasattr(bpy.types, "CP77_PT_bridge_morph"):
+    if not hasattr(bpy.types, "CP77_PT_bridge_body"):
         register()
 
-    def start():  # tunggu sampai jendela Blender siap
+    def start():  # wait until the Blender window is ready
         bpy.ops.cp77bridge.open_job(job=job)
 
     bpy.app.timers.register(start, first_interval=0.5)
     return True
 
 
-# ------------------------------------------------------------------ antarmuka
+# ------------------------------------------------------------------ settings
 
 FIGURES = (
     ("Genesis 8/Female/Genesis8Female.dsf", "Genesis 8 Female"),
@@ -2994,76 +2973,63 @@ FIGURES = (
 )
 
 
-def find_figure(settings):
-    if settings.figure == "CUSTOM":
-        path = Path(bpy.path.abspath(settings.figure_file))
-        if not path.is_file():
-            raise ValueError("Pilih file figure .dsf.")
-        return path
-    addon = bpy.context.preferences.addons.get(__name__)
-    if addon and not settings.library:
-        settings.library = addon.preferences.library
-    root = Path(bpy.path.abspath(settings.library)) if settings.library else None
-    if not root or not root.is_dir():
-        raise ValueError("Isi dulu folder library DAZ.")
-    if root.name.lower() == "data":
-        root = root.parent
-    for vendor in ("Daz 3D", "DAZ 3D", "daz 3d"):
-        path = root / "data" / vendor / settings.figure
-        if path.is_file():
-            if addon:
-                addon.preferences.library = settings.library
-            return path
-    raise ValueError(f"{Path(settings.figure).name} tidak ada di library ini. "
-                     "Cek folder library, atau pilih 'File lain'.")
-
-
-TUNING = ("budget", "split", "push", "gap", "weights", "weight_smooth", "support",
-          "support_offset", "presses", "repair", "repair_limit", "textures", "texture_size",
-          "output", "all_bodies")
 _loading = False
 
 
-def save_tuning(settings, _context=None):
-    """Simpan setelan setiap kali diubah, supaya kiriman DAZ memakai nilai yang sama."""
-    if _loading:
-        return
+def remember(name):
+    """Update callback: save one setting the moment it changes."""
+    def update(settings, _context):
+        if _loading:
+            return
+        value = getattr(settings, name)
+        if isinstance(value, str) and value.startswith("//"):
+            value = bpy.path.abspath(value)  # relative paths only work in this .blend file
+        store({name: value})
+    return update
+
+
+def store(values):
     try:
         config = read_config()
-    except (ValueError, OSError):
-        return  # belum disiapkan; nilainya ikut tersimpan saat Siapkan
-    tuning = settings.tuning()
-    if not settings.output:
-        tuning["output"] = config.get("output") or tuning["output"]
-    config.update(tuning)
-    write_config(config)
+        config["settings"].update(values)
+        write_config(config)
+    except (ValueError, OSError) as error:
+        print(f"[CP77] Setting not saved: {error}")
 
 
-def load_tuning(scene):
-    """Isi panel dengan setelan tersimpan."""
+def load_settings(scene):
+    """Put the saved settings into the panel, whatever the .blend file contains."""
     global _loading
+    settings = scene.cp77_bridge
     try:
-        config = read_config()
-    except (ValueError, OSError):
+        saved = read_config()["settings"]
+    except (ValueError, OSError) as error:
+        print(f"[CP77] Settings not loaded: {error}")
         return
-    saved = {**config.get("options", {}), "output": config.get("output", ""),
-             "texture_size": str(config.get("texture_size", 2048))}
+    adopted = {}  # folders that older versions kept elsewhere
+    for name in ("library", "cli", "game"):
+        value = getattr(settings, name) or getattr(addon_preferences(), name, "")
+        if value and not saved.get(name):
+            adopted[name] = saved[name] = bpy.path.abspath(value)
     _loading = True
     try:
-        for name in TUNING:
+        for name in (*DEFAULTS, *PLACES):
             if name in saved:
                 try:
-                    setattr(scene.cp77_bridge, name, saved[name])
+                    setattr(settings, name, saved[name])
                 except (TypeError, ValueError):
-                    continue  # nilai dari versi lama
+                    continue  # value from an older version
+        settings.loaded = True
     finally:
         _loading = False
+    if adopted:
+        store(adopted)
 
 
 @bpy.app.handlers.persistent
 def on_load(_file=None):
     for scene in bpy.data.scenes:
-        load_tuning(scene)
+        load_settings(scene)
 
 
 def first_load():
@@ -3071,9 +3037,9 @@ def first_load():
     if bpy.app.background:
         return
     refresh_scripts()
-    preferences = addon_preferences()
-    if preferences and preferences.auto_check and preferences.repo and bpy.app.online_access:
-        threading.Thread(target=check_quietly, args=(preferences.repo,), daemon=True).start()
+    settings = bpy.context.scene.cp77_bridge
+    if settings.auto_check and settings.repo and bpy.app.online_access:
+        threading.Thread(target=check_quietly, args=(settings.repo,), daemon=True).start()
         bpy.app.timers.register(show_update, first_interval=2)
 
 
@@ -3083,17 +3049,17 @@ UPDATE = {"version": None, "busy": False, "installed": False}
 
 
 def repo_name(value):
-    """'nama/repo' dari isian atau dari alamat GitHub lengkap."""
+    """'owner/repo' from the setting or from a full GitHub address."""
     match = re.fullmatch(
         r"(?:https?://)?(?:www\.)?(?:github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?",
         value.strip())
     if not match:
-        raise ValueError("Isi Repo GitHub di Preferences add-on, misalnya nama/cp77-daz-bridge.")
+        raise ValueError("Set 'Update from' in the add-on preferences, for example owner/cp77_daz_bridge.")
     return f"{match[1]}/{match[2]}"
 
 
 def fetch_release(repo):
-    """Ambil add-on dari repo dan pastikan isinya utuh. Balikan (versi, isi)."""
+    """Download the add-on and make sure it is complete. Returns (version, contents)."""
     url = f"https://raw.githubusercontent.com/{repo_name(repo)}/HEAD/cp77_daz_bridge.py"
     request = urllib.request.Request(url, headers={"User-Agent": "CP77-DAZ-Bridge"})
     try:
@@ -3101,11 +3067,11 @@ def fetch_release(repo):
             data = answer.read(8_000_000)
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            raise ValueError("cp77_daz_bridge.py tidak ada di repo itu. Pastikan repo-nya publik "
-                             "dan file-nya di folder paling atas.") from None
-        raise ValueError(f"GitHub menjawab {error.code}. Coba lagi nanti.") from None
+            raise ValueError("cp77_daz_bridge.py is not in that repository. It must be public, "
+                             "with the file in the top folder.") from None
+        raise ValueError(f"GitHub answered {error.code}. Try again later.") from None
     except OSError as error:
-        raise ValueError(f"Tidak bisa menghubungi GitHub: {error}") from None
+        raise ValueError(f"Could not reach GitHub: {error}") from None
     try:
         tree = ast.parse(data.decode("utf-8"))
         info = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
@@ -3114,16 +3080,16 @@ def fetch_release(repo):
             raise ValueError
         return tuple(info["version"]), data
     except (ValueError, SyntaxError, StopIteration, KeyError, TypeError):
-        raise ValueError("File di repo rusak atau bukan add-on ini. Tidak ada yang diubah.") from None
+        raise ValueError("The file in the repository is damaged or not this add-on. Nothing was changed.") from None
 
 
-def check_quietly(repo):  # berjalan di thread lain, jadi tidak menyentuh bpy
+def check_quietly(repo):  # runs in another thread, so it must not touch bpy
     UPDATE["busy"] = True
     try:
         version, _data = fetch_release(repo)
         UPDATE["version"] = version if version > bl_info["version"] else None
     except ValueError as error:
-        print(f"[CP77] Cek update: {error}")
+        print(f"[CP77] Update check: {error}")
     finally:
         UPDATE["busy"] = False
 
@@ -3144,10 +3110,10 @@ def version_text(version):
 
 def draw_update(layout):
     if UPDATE["installed"]:
-        layout.label(text="Update terpasang. Mulai ulang Blender.", icon="CHECKMARK")
+        layout.label(text="Update installed. Restart Blender.", icon="CHECKMARK")
     elif UPDATE["version"]:
         layout.operator("cp77bridge.update", icon="IMPORT",
-                        text=f"Pasang versi {version_text(UPDATE['version'])}")
+                        text=f"Install version {version_text(UPDATE['version'])}")
 
 
 def addon_preferences():
@@ -3158,30 +3124,23 @@ def addon_preferences():
 class CP77BridgePreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
 
-    cli: StringProperty(
-        name="WolvenKit.CLI.exe", subtype="FILE_PATH",
-        description="Opsional: supaya .mesh langsung jadi tanpa klik Import di WolvenKit")
-    game: StringProperty(name="Folder Cyberpunk 2077", subtype="DIR_PATH")
-    library: StringProperty(
-        name="Library DAZ", subtype="DIR_PATH", description="Dipakai otomatis di file baru")
-    repo: StringProperty(
-        name="Repo GitHub", default="idnayar/cp77_daz_bridge",
-        description="Repo publik berisi cp77_daz_bridge.py, misalnya nama/repo")
-    auto_check: BoolProperty(
-        name="Cek update saat Blender dibuka", default=True,
-        description="Hanya memberi tahu. Update baru dipasang setelah tombolnya diklik")
+    # Only read once, to take over folders saved before 4.0.
+    library: StringProperty(options={"HIDDEN"})
+    cli: StringProperty(options={"HIDDEN"})
+    game: StringProperty(options={"HIDDEN"})
 
-    def draw(self, _context):
-        box = self.layout.box()
-        box.prop(self, "repo")
-        row = box.row()
-        row.prop(self, "auto_check")
-        row.operator("cp77bridge.update", icon="FILE_REFRESH")
-        draw_update(box)
-        self.layout.prop(self, "library")
-        self.layout.label(text="Opsional: baca dan tulis .mesh secara otomatis")
-        self.layout.prop(self, "cli")
-        self.layout.prop(self, "game")
+    def draw(self, context):
+        settings, layout = context.scene.cp77_bridge, self.layout
+        for name in ("library", "output", "cli", "game", "repo", "auto_check"):
+            layout.prop(settings, name)
+        layout.operator("cp77bridge.update", icon="FILE_REFRESH")
+        draw_credits(layout)
+
+
+def draw_credits(layout):
+    row = layout.row()
+    row.label(text=f"CP77 DAZ Bridge {version_text(bl_info['version'])} by {AUTHOR}")
+    row.operator("wm.url_open", text="Instagram", icon="URL").url = AUTHOR_URL
 
 
 def change_pose(settings, _context):
@@ -3196,98 +3155,105 @@ def change_pose(settings, _context):
         print(f"[CP77] {error}")
 
 
+def saved_props():
+    """Properties that are written to the settings file when they change."""
+    made = {
+        "library": StringProperty(
+            name="DAZ library", subtype="DIR_PATH",
+            description="Folder with 'data', 'People' and 'Scripts'. Empty = find it automatically"),
+        "figure": EnumProperty(
+            name="Figure", default=FIGURES[0][0],
+            items=[("AUTO", "All female figures", "Including Genesis 9")]
+            + [(path, label, "") for path, label in FIGURES]
+            + [("CUSTOM", "Other file", "Pick a .dsf file yourself")]),
+        "figure_file": StringProperty(name="Figure .dsf", subtype="FILE_PATH"),
+        "label": StringProperty(
+            name="Body name", default="Angel", description="Name of the sliders in DAZ Studio"),
+        "code": StringProperty(
+            name="Body code", default="angel",
+            description="ArchiveXL {body} value and file name suffix; vanilla = base_body"),
+        "output": StringProperty(
+            name="Output folder", subtype="DIR_PATH",
+            description="Empty = Documents/CP77 Clothing"),
+        "cli": StringProperty(
+            name="WolvenKit.CLI.exe", subtype="FILE_PATH",
+            description="Optional. Reads and writes .mesh files without opening WolvenKit"),
+        "game": StringProperty(
+            name="Game folder", subtype="DIR_PATH",
+            description="Optional, only used with WolvenKit.CLI. Empty = find it automatically"),
+        "repo": StringProperty(
+            name="Update from", default="idnayar/cp77_daz_bridge",
+            description="Public GitHub repository that contains cp77_daz_bridge.py"),
+        "auto_check": BoolProperty(
+            name="Check for updates on startup", default=True,
+            description="Only tells you. Nothing is installed until you click the button"),
+        "budget": IntProperty(
+            name="Max vertices", min=1000, max=400000,
+            description="For the whole garment. Anything above this is decimated"),
+        "split": BoolProperty(name="Split by material"),
+        "push": BoolProperty(name="Push out of the skin"),
+        "gap": FloatProperty(
+            name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "repair": BoolProperty(
+            name="Fix clipping in motion",
+            description="Loosen the garment where skin pokes through in five test poses"),
+        "repair_limit": FloatProperty(
+            name="Max loosening", min=0.001, max=0.05, precision=4, subtype="DISTANCE"),
+        "weights": EnumProperty(name="Fit", items=[
+            ("AUTO", "Automatic", "Follows the body; loose parts are smoothed like a skirt"),
+            ("BODY", "Tight", "Follows the nearest skin everywhere")]),
+        "weight_smooth": IntProperty(
+            name="Smoothing", min=0, max=200,
+            description="3 for tight clothing, 40 or more for skirts"),
+        "support": BoolProperty(name="GarmentSupport"),
+        "support_offset": FloatProperty(
+            name="Offset", min=0, max=0.01, precision=4, subtype="DISTANCE"),
+        "presses": BoolProperty(
+            name="Compress layers below",
+            description="Turn off for open jackets, so skin does not show behind them"),
+        "textures": BoolProperty(name="Save textures"),
+        "texture_size": EnumProperty(name="Max texture size", items=[
+            (size, size, "") for size in ("1024", "2048", "4096")]),
+        "all_bodies": BoolProperty(
+            name="Export for every prepared body",
+            description="Also refit the garment to the other bodies from step 1"),
+    }
+    for name, prop in made.items():
+        prop.keywords["update"] = remember(name)
+        if name in DEFAULTS:
+            prop.keywords["default"] = DEFAULTS[name]
+    return made
+
+
 class CP77BridgeSettings(bpy.types.PropertyGroup):
+    loaded: BoolProperty(options={"HIDDEN"})
     body: PointerProperty(
-        name="Badan V", type=bpy.types.Collection,
-        description="Koleksi badan Cyberpunk: vanilla atau badan mod")
-    library: StringProperty(
-        name="Library DAZ", subtype="DIR_PATH",
-        description="Folder yang berisi 'data', 'People', dan 'Scripts'")
-    output: StringProperty(
-        name="Folder hasil", subtype="DIR_PATH",
-        description="Kosong = Documents/CP77 Baju", update=save_tuning)
-    figure: EnumProperty(
-        name="Figure",
-        items=[("AUTO", "Semua Genesis perempuan", "Termasuk Genesis 9")] + [(path, label, "") for path, label in FIGURES]
-        + [("CUSTOM", "File lain", "Pilih .dsf sendiri")],
-        default=FIGURES[0][0])
-    figure_file: StringProperty(name="File .dsf", subtype="FILE_PATH")
+        name="V body", type=bpy.types.Collection, description="Collection with V's body")
     garment: PointerProperty(
-        name="Baju aktif", type=bpy.types.Collection,
-        description="Koleksi baju hasil konversi yang sedang dikerjakan")
-    other_body: PointerProperty(
-        name="Badan lain", type=bpy.types.Collection,
-        description="Badan V lain sebagai tujuan varian, mis. vanilla")
-    variant: StringProperty(
-        name="Nama varian", default="base_body",
-        description="Nilai badan untuk ArchiveXL, mis. base_body, ebb, lush")
-    separate: BoolProperty(
-        name="Tiap objek jadi baju sendiri", default=False,
-        description="Aktifkan untuk mengonversi banyak baju sekaligus")
-    weights: EnumProperty(name="Weight dari", items=[
-        ("AUTO", "Otomatis", "Badan V, dengan bagian longgar dihaluskan seperti rok"),
-        ("BASE", "Baju dasar", "Untuk baju yang bentuknya mirip baju dasar, rok, dan mantel"),
-        ("BODY", "Badan V", "Untuk baju ketat; mengikuti gerak kulit paling dekat")], update=save_tuning)
-    weight_smooth: IntProperty(
-        name="Haluskan weight", default=3, min=0, max=200,
-        description="3 untuk baju ketat, 40 atau lebih untuk rok", update=save_tuning)
-    support: BoolProperty(name="Buat GarmentSupport", default=True, update=save_tuning)
-    support_offset: FloatProperty(
-        name="Offset GS", default=0.0005, min=0, max=0.01, precision=4, subtype="DISTANCE", update=save_tuning)
-    presses: BoolProperty(
-        name="Menggencet baju di bawahnya", default=True,
-        description="Matikan untuk jaket terbuka agar kulit tidak muncul di baliknya", update=save_tuning)
-    texture_size: EnumProperty(name="Ukuran tekstur maks.", default="2048", items=[
-        (s, s, "") for s in ("1024", "2048", "4096")], update=save_tuning)
-    label: StringProperty(name="Nama morph", default="Angel")
+        name="Garment", type=bpy.types.Collection, description="The garment you are working on")
     base: PointerProperty(
-        name="Baju dasar", type=bpy.types.Collection,
-        description="Opsional. Baju Cyberpunk yang .mesh-nya akan ditimpa; kosong = pakai rangka badan V")
-    budget: IntProperty(
-        name="Maks. vertex", default=16000, min=1000, max=400000,
-        description="Jumlah seluruh baju; kelebihannya dikurangi dengan Decimate", update=save_tuning)
-    split: BoolProperty(name="Pisah per material", default=True, update=save_tuning)
-    push: BoolProperty(name="Dorong keluar dari kulit", default=True, update=save_tuning)
-    gap: FloatProperty(
-        name="Jarak minimum", default=0.001, min=0, max=0.02, precision=4, subtype="DISTANCE", update=save_tuning)
-    repair: BoolProperty(
-        name="Perbaiki clipping saat bergerak", default=True,
-        description="Longgarkan baju di titik yang menembus pada lima pose uji", update=save_tuning)
-    repair_limit: FloatProperty(
-        name="Longgar maks.", default=0.01, min=0.001, max=0.05, precision=4,
-        subtype="DISTANCE", description="Batas pergeseran saat memperbaiki clipping", update=save_tuning)
-    textures: BoolProperty(name="Simpan tekstur", default=True, update=save_tuning)
-    all_bodies: BoolProperty(
-        name="Buat untuk semua badan yang disiapkan", default=False, update=save_tuning,
-        description="Baju juga di-refit ke setiap badan lain dari langkah 1")
-    code: StringProperty(
-        name="Kode badan", default="angel",
-        description="Nilai {body} ArchiveXL dan akhiran nama file; vanilla = base_body")
+        name="Cloth rig", type=bpy.types.Collection,
+        description="Cyberpunk skirt or coat that already has physics bones")
     only_selected: BoolProperty(
-        name="Hanya vertex terpilih", default=False,
-        description="Auto weight dan Haluskan hanya mengubah vertex yang dipilih di Edit Mode")
+        name="Selected vertices only",
+        description="Calculate and Smooth only change vertices selected in Edit Mode")
     pose: EnumProperty(
         name="Pose", update=change_pose,
-        items=[("diam", "Diam", "")] + [(p, p.capitalize(), "") for p in POSES],
-        description="Lihat baju bergerak. Kembali ke Diam otomatis saat export")
-
-    def options(self):
-        return {"budget": self.budget, "split": self.split, "push": self.push, "gap": self.gap,
-                "weights": self.weights, "weight_smooth": self.weight_smooth,
-                "support": self.support, "support_offset": self.support_offset,
-                "presses": self.presses, "repair": self.repair,
-                "repair_limit": self.repair_limit, "textures": self.textures,
-                "all_bodies": self.all_bodies}
-
-    def tuning(self):
-        output = bpy.path.abspath(self.output) if self.output else str(default_output())
-        return {"options": self.options(), "texture_size": int(self.texture_size),
-                "output": output}
+        items=[("rest", "Rest", "")] + [(p, p.capitalize(), "") for p in POSES],
+        description="Preview the garment in motion. Export always uses the rest pose")
 
     def active_garment(self):
         if not self.garment or not body_meshes(self.garment):
-            raise ValueError("Pilih 'Baju aktif', yaitu koleksi hasil konversi.")
+            raise ValueError("Pick a garment first.")
         return self.garment, body_meshes(self.garment)
+
+    def need_body(self):
+        if not self.body:
+            raise ValueError("Pick V's body first.")
+        return self.body
+
+
+CP77BridgeSettings.__annotations__.update(saved_props())
 
 
 class BridgeOperator:
@@ -3297,6 +3263,8 @@ class BridgeOperator:
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         context.view_layer.update()
+        if not context.scene.cp77_bridge.loaded:  # scene added after the file was opened
+            load_settings(context.scene)
         try:
             message = self.work(context, context.scene.cp77_bridge)
         except (ValueError, OSError, json.JSONDecodeError) as error:
@@ -3308,34 +3276,33 @@ class BridgeOperator:
 
 class CP77_OT_bridge_update(bpy.types.Operator):
     bl_idname = "cp77bridge.update"
-    bl_label = "Cek dan pasang update"
-    bl_description = "Ambil versi terbaru dari repo GitHub di Preferences. Versi lama disimpan"
+    bl_label = "Check for updates"
+    bl_description = "Get the latest version from GitHub. The current version is kept as a backup"
 
-    def execute(self, _context):
-        preferences = addon_preferences()
+    def execute(self, context):
         try:
             if not bpy.app.online_access:
-                raise ValueError("Aktifkan 'Allow Online Access' di Preferences > System dulu.")
-            version, data = fetch_release(preferences.repo if preferences else "")
+                raise ValueError("Turn on 'Allow Online Access' in Preferences > System first.")
+            version, data = fetch_release(context.scene.cp77_bridge.repo)
             if version <= bl_info["version"]:
-                self.report({"INFO"}, f"Sudah versi terbaru ({version_text(bl_info['version'])}).")
+                self.report({"INFO"}, f"This is the latest version ({version_text(bl_info['version'])}).")
                 return {"FINISHED"}
             target = Path(__file__).resolve()
             old = version_text(bl_info["version"])
-            shutil.copy2(target, config_folder() / f"cadangan_{old}.py")
-            fresh = target.with_suffix(".baru")
+            shutil.copy2(target, config_folder() / f"backup_{old}.py")
+            fresh = target.with_suffix(".new")
             fresh.write_bytes(data)
             os.replace(fresh, target)
         except (ValueError, OSError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         UPDATE["installed"] = True
-        self.report({"INFO"}, f"Versi {version_text(version)} terpasang. Mulai ulang Blender.")
+        self.report({"INFO"}, f"Version {version_text(version)} installed. Restart Blender.")
         return {"FINISHED"}
 
 
 def exported_glb(mesh):
-    """Hasil export WolvenKit dari .mesh ini: di folder raw proyek atau di sebelahnya."""
+    """WolvenKit's export of this .mesh: in the project's raw folder or next to it."""
     options = [mesh.with_suffix(".glb")]
     parts = list(mesh.parts)
     for n in range(len(parts) - 2, 0, -1):
@@ -3346,22 +3313,22 @@ def exported_glb(mesh):
 
 
 def wolvenkit_cli(value):
-    """Balikan (path, masalah). Folder juga diterima, asal berisi WolvenKit.CLI.exe."""
+    """Returns (path, problem). A folder that contains WolvenKit.CLI.exe works too."""
     if not value.strip():
-        return None, "WolvenKit.CLI.exe belum diisi di Preferences add-on."
+        return None, "WolvenKit.CLI.exe is not set in the add-on preferences."
     path = Path(bpy.path.abspath(value.strip().strip('"')))
     if path.is_dir():
         path = path / "WolvenKit.CLI.exe"
     if path.name.lower() == "wolvenkit.exe":
-        return None, ("yang diisi WolvenKit.exe (aplikasi biasa). Yang dibutuhkan "
-                      "WolvenKit.CLI.exe, unduhan terpisah bernama WolvenKit.Console.")
+        return None, ("WolvenKit.exe is the normal app. You need "
+                      "WolvenKit.CLI.exe, a separate download named WolvenKit.Console.")
     if not path.is_file():
-        return None, f"WolvenKit.CLI.exe tidak ditemukan di {path}."
+        return None, f"WolvenKit.CLI.exe was not found at {path}."
     return path, ""
 
 
 def game_folder(value):
-    """Folder game dari Preferences, atau dicari di lokasi Steam, GOG, dan Epic."""
+    """Game folder from the settings, or from the usual Steam, GOG and Epic locations."""
     def root(path):
         return next((p for p in (path, *path.parents)
                      if (p / "bin" / "x64" / "Cyberpunk2077.exe").is_file()), None)
@@ -3380,7 +3347,7 @@ def game_folder(value):
 
 
 class BodyFiles(BridgeOperator):
-    """Pemilih file badan, dipakai bersama oleh beberapa tombol."""
+    """File picker for body meshes, shared by several buttons."""
 
     filepath: StringProperty(subtype="FILE_PATH")
     directory: StringProperty(subtype="DIR_PATH")
@@ -3395,13 +3362,13 @@ class BodyFiles(BridgeOperator):
         chosen = [Path(self.directory) / f.name for f in self.files if f.name]
         chosen = paths = chosen or [Path(self.filepath)]
         if not all(p.is_file() for p in paths):
-            raise ValueError("File tidak ditemukan.")
+            raise ValueError("File not found.")
         paths = [self.to_glb(context, p) if p.suffix.lower() == ".mesh" else p for p in paths]
-        paths = list(dict.fromkeys(paths))  # .mesh dan .glb yang sama tidak dobel
+        paths = list(dict.fromkeys(paths))  # a .mesh and its .glb count once
         before = set(bpy.data.objects)
         folders = set(bpy.data.collections)
         source = {}
-        # Material tidak dipakai; kalau aktif, IO Suite memperingatkan tekstur yang hilang.
+        # Materials are not needed; with them on, the IO Suite warns about missing textures.
         suite = getattr(context.scene, "cp77_panel_props", None)
         materials = getattr(suite, "with_materials", None)
         if materials:
@@ -3421,28 +3388,25 @@ class BodyFiles(BridgeOperator):
         keep = [o for o in added
                 if o.type == "ARMATURE" or (o.type == "MESH" and o.vertex_groups)]
         if not any(o.type == "MESH" for o in keep):
-            raise ValueError("Tidak ada mesh ber-weight di file itu.")
+            raise ValueError("These files contain no weighted mesh.")
         heads = [o for o in keep if is_head(o)]
-        # Penutup sambungan menumpuk di atas badan; bentuknya sudah ada di badan dan kepala.
+        # Seam covers lie on top of the body, which already has that shape.
         covers = [o for o in keep if source.get(o) and "seamfix" in source[o].stem.lower()]
         rest = [p for p in paths if "seamfix" not in p.stem.lower()
                 and not any(source.get(o) == p for o in heads)]
         if not rest:
             for obj in added:
                 bpy.data.objects.remove(obj)
-            raise ValueError("Ini hanya kepala. Pilih juga .glb badan dan kedua lengannya.")
+            raise ValueError("This is only a head. Also pick the .glb files of the body and both arms.")
         main = next((p for p in rest if "base__full" in p.stem), rest[0])
-        collection = bpy.data.collections.new(f"BADAN_{main.stem}")
+        collection = bpy.data.collections.new(f"BODY_{main.stem}")
         context.scene.collection.children.link(collection)
-        if heads:  # terpisah, supaya baju tetap memakai rangka dan weight badan
-            folder = bpy.data.collections.new(f"KEPALA_{main.stem}")
+        if heads:  # kept apart, so clothing still uses the body's rig and weights
+            folder = bpy.data.collections.new(f"HEAD_{main.stem}")
             context.scene.collection.children.link(folder)
             collection["cp77_head"] = folder.name
         for obj in added:
-            if obj not in keep:
-                bpy.data.objects.remove(obj)
-                continue
-            if obj in covers:
+            if obj not in keep or obj in covers:
                 bpy.data.objects.remove(obj)
                 continue
             for old in list(obj.users_collection):
@@ -3451,23 +3415,22 @@ class BodyFiles(BridgeOperator):
         for empty in [c for c in bpy.data.collections if c not in folders and c != collection]:
             if not empty.all_objects:
                 bpy.data.collections.remove(empty)
-        return chosen, collection, len(body_meshes(collection)) + sum(
-            o.type == "MESH" for o in heads)
+        return chosen, collection
 
     def to_glb(self, context, path):
         twin = exported_glb(path)
         if twin:
             return twin
-        preferences = addon_preferences()
-        cli, problem = wolvenkit_cli(preferences.cli if preferences else "")
-        game = game_folder(preferences.game if preferences else "")
+        settings = context.scene.cp77_bridge
+        cli, problem = wolvenkit_cli(settings.cli)
+        game = game_folder(settings.game)
         if not problem and not game:
-            problem = ("Folder Cyberpunk 2077 belum benar di Preferences add-on. "
-                       "Pilih folder yang berisi 'bin' dan 'archive'.")
+            problem = ("The game folder in the add-on preferences is not right. "
+                       "Pick the folder that contains 'bin' and 'archive'.")
         if problem:
             raise ValueError(
-                f"Yang kamu pilih '{path.name}', file .mesh. Pilih file .glb-nya, biasanya di "
-                f"folder source/raw proyek WolvenKit. Atau: {problem}")
+                f"You picked '{path.name}', a .mesh file. Pick its .glb instead, usually in "
+                f"source/raw of the WolvenKit project. Or: {problem}")
         out = Path(tempfile.mkdtemp(prefix="cp77_bridge_"))
         run = subprocess.run(
             [str(cli), "export", str(path), "-o", str(out),
@@ -3475,60 +3438,46 @@ class BodyFiles(BridgeOperator):
             capture_output=True, text=True, errors="replace", check=False)
         found = sorted(out.rglob("*.glb"))
         if not found:
-            lines = (run.stdout + run.stderr).strip().splitlines() or ["tanpa pesan"]
-            raise ValueError(f"WolvenKit.CLI gagal: {lines[-1][:200]}")
+            lines = (run.stdout + run.stderr).strip().splitlines() or ["no message"]
+            raise ValueError(f"WolvenKit.CLI failed: {lines[-1][:200]}")
         return found[0]
-
-
-class CP77_OT_bridge_import_body(BodyFiles, bpy.types.Operator):
-    bl_idname = "cp77bridge.import_body"
-    bl_label = "Impor badan saja"
-    bl_description = "Pilih badan dan kedua lengan sekaligus; file .mesh butuh WolvenKit.CLI di Preferences"
-
-    def work(self, context, settings):
-        paths, collection, parts = self.import_files(context)
-        settings.body = collection
-        return f"'{collection.name}' siap: {len(paths)} file, {parts} mesh."
 
 
 class CP77_OT_bridge_prepare(BodyFiles, bpy.types.Operator):
     bl_idname = "cp77bridge.prepare"
-    bl_label = "Buat morph dari .glb badan"
-    bl_description = "Pilih .glb badan, kedua lengan, dan kepala (opsional) sekaligus; sekali untuk tiap badan"
+    bl_label = "Create morph from body .glb"
+    bl_description = "Pick the body, both arms and optionally the head together. Once per body"
 
     def work(self, context, settings):
-        paths, collection, _parts = self.import_files(context)
-        settings.body = collection
-        preferences = addon_preferences()
-        cli = str(wolvenkit_cli(preferences.cli if preferences else "")[0] or "")
-        lines = prepare(settings, paths, cli)
-        show_report("Persiapan selesai", lines)
-        return (f"Slider 'CP77 {settings.label}' siap. Mulai ulang DAZ, pilih Genesis, lalu buka "
+        paths, settings.body = self.import_files(context)
+        lines = prepare(settings, paths)
+        show_report("Setup finished", lines)
+        return (f"Slider 'CP77 {settings.label}' is ready. Restart DAZ Studio, select Genesis and open "
                 "Parameters > Actor > CP77.")
 
 
 class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.open_job"
-    bl_label = "Buka kiriman terakhir"
-    bl_description = "Buka baju dari DAZ untuk di-tweak, memakai setelan sekarang"
+    bl_label = "Open last sent clothing"
+    bl_description = "Open the clothing sent by DAZ Studio with the current settings"
 
     job: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     def work(self, context, settings):
         job = self.job
         if not job:
-            jobs = list(Path(read_config()["jobs"]).glob("*/scene.json"))
+            jobs = list(Path(read_config().get("jobs", "-")).glob("*/scene.json"))
             if not jobs:
-                raise ValueError("Tidak ada kiriman. Jalankan CP77 Kirim di DAZ dulu.")
+                raise ValueError("Nothing was sent yet. Run CP77 Send in DAZ Studio first.")
             jobs = [p for p in jobs if finished(p)]
             if not jobs:
-                raise ValueError("Kiriman dari DAZ terputus. Jalankan CP77 Kirim sekali lagi.")
+                raise ValueError("The last job from DAZ was cut off. Run CP77 Send again.")
             job = str(max(jobs, key=lambda p: p.stat().st_mtime).parent)
         clear_start_scene()
         garments, _body, lines, failed = open_job(job)
-        show_report("Kiriman DAZ", lines)
+        show_report("Clothing from DAZ", lines)
         if not garments:
-            raise ValueError(next((x.strip() for x in lines if "GAGAL" in x), "Tidak ada baju."))
+            raise ValueError(next((x.strip() for x in lines if "FAILED" in x), "No garments."))
         for obj in context.selected_objects:
             obj.select_set(False)
         for obj in body_meshes(settings.garment):
@@ -3537,28 +3486,22 @@ class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
         for area in (context.screen.areas if context.screen else ()):
             if area.type == "VIEW_3D":
                 area.spaces.active.shading.color_type = "OBJECT"
-        return f"{len(garments)} baju siap di-tweak" + (f", {failed} gagal." if failed else ".")
+        return f"{len(garments)} garments ready to tweak" + (f", {failed} failed." if failed else ".")
 
 
 class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.finish"
-    bl_label = "Rapikan dan export"
-    bl_description = "Weight dirapikan, GarmentSupport dan tekstur dibuat, lalu .glb disimpan"
-
-    everything: BoolProperty(name="Semua baju", default=True)
+    bl_label = "Finish and export"
+    bl_description = "Finish weights, GarmentSupport and textures, then save the .glb files"
 
     def work(self, _context, settings):
         config = read_config()
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
-        if self.everything:
-            garments = [c for c in bpy.data.collections if c.get("cp77_auto")
-                        and not c.hide_viewport and body_meshes(c)]
-        else:
-            garments = [settings.active_garment()[0]]
+        settings.need_body()
+        garments = [c for c in bpy.data.collections if c.get("cp77_auto")
+                    and not c.hide_viewport and body_meshes(c)]
         if not garments:
-            raise ValueError("Tidak ada baju. Klik 'Buka kiriman terakhir' dulu.")
-        settings.pose = "diam"
+            raise ValueError("No garments. Click 'Open last sent clothing' first.")
+        settings.pose = "rest"
         for garment in garments:
             garment["cp77_body_key"] = garment.get("cp77_body_key") or safe_name(settings.label)
         folder, lines, done, failed = finish_all(garments, settings.body, config)
@@ -3567,12 +3510,12 @@ class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
         open_folder(folder)
         if failed:
-            raise ValueError(f"{done} berhasil, {failed} gagal. Baca LAPORAN.txt di {folder}")
-        return f"{done} baju disimpan di {folder}"
+            raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
+        return f"{done} garments saved in {folder}"
 
 
 class WeightOperator(BridgeOperator):
-    """Kembali ke mode semula (mis. Weight Paint) setelah selesai."""
+    """Returns to the previous mode (e.g. Weight Paint) afterwards."""
 
     def execute(self, context):
         mode = context.object.mode if context.object else "OBJECT"
@@ -3584,14 +3527,12 @@ class WeightOperator(BridgeOperator):
 
 class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.weights"
-    bl_label = "Auto weight dari badan"
-    bl_description = "Hitung ulang weight dari kulit terdekat yang searah dengan permukaan baju"
+    bl_label = "Calculate from body"
+    bl_description = "Calculate weights from the nearest skin that faces the same way as the garment"
 
     def work(self, _context, settings):
         collection, objects = settings.active_garment()
-        source = settings.base if settings.weights == "BASE" else settings.body
-        if not source:
-            raise ValueError("Pilih koleksi sumber weight.")
+        source = settings.need_body()
         skin = SkinSource(source, {b.name for b in armature_of(collection).data.bones})
         co, tris, parts, table, names = read_weights(objects)
         mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
@@ -3605,13 +3546,13 @@ class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
         full[mask] = 0
         full[np.ix_(mask, [order[n] for n in skin.names])] = new[mask]
         set_weights(objects, parts, full, list(order))
-        return f"Weight {int(mask.sum())} vertex dihitung dari '{source.name}'."
+        return f"Weights of {int(mask.sum())} vertices calculated from '{source.name}'."
 
 
 class CP77_OT_bridge_smooth(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.smooth_weights"
-    bl_label = "Haluskan"
-    bl_description = "Haluskan weight melewati seam; klik beberapa kali untuk efek lebih kuat"
+    bl_label = "Smooth"
+    bl_description = "Smooth weights across seams; click again for a stronger effect"
 
     def work(self, _context, settings):
         _collection, objects = settings.active_garment()
@@ -3621,39 +3562,38 @@ class CP77_OT_bridge_smooth(WeightOperator, bpy.types.Operator):
         soft = smooth(table[first], unique_edges(inverse[tris]), 5)[inverse]
         table[mask] = soft[mask]
         set_weights(objects, parts, limit_weights(table), names)
-        return f"Weight {int(mask.sum())} vertex dihaluskan."
+        return f"Weights of {int(mask.sum())} vertices smoothed."
 
 
 class CP77_OT_bridge_tidy(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.tidy_weights"
-    bl_label = "Rapikan"
-    bl_description = "Maks. 8 tulang per vertex, jumlah 1, vertex kosong diisi dari tetangga"
+    bl_label = "Clean up"
+    bl_description = "At most 8 bones per vertex, normalised, empty vertices filled from neighbours"
 
     def work(self, _context, settings):
         collection, objects = settings.active_garment()
         filled = tidy_weights(objects, {b.name for b in armature_of(collection).data.bones})
-        return f"Weight rapi, {filled} vertex kosong diisi."
+        return f"Weights cleaned, {filled} empty vertices filled."
 
 
 class CP77_OT_bridge_mirror(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.mirror_weights"
-    bl_label = "Cerminkan weight"
-    bl_description = "Salin weight satu sisi ke sisi lain"
+    bl_label = "Mirror weights"
+    bl_description = "Copy the weights of one side to the other"
 
-    from_left: BoolProperty(name="Dari kiri ke kanan", default=True)
+    from_left: BoolProperty(name="Left to right", default=True)
 
     def work(self, _context, settings):
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
+        settings.need_body()
         _collection, objects = settings.active_garment()
         done = mirror_weights(objects, self.from_left, cyberpunk_joints(settings.body))
-        return f"{done} vertex dicerminkan."
+        return f"{done} vertices mirrored."
 
 
 class CP77_OT_bridge_paint(bpy.types.Operator):
     bl_idname = "cp77bridge.paint"
-    bl_label = "Cat weight"
-    bl_description = "Masuk Weight Paint untuk submesh terpilih; Auto Normalize dinyalakan"
+    bl_label = "Paint weights"
+    bl_description = "Enter Weight Paint for the selected submesh with Auto Normalize on"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -3670,7 +3610,7 @@ class CP77_OT_bridge_paint(bpy.types.Operator):
         for obj in context.selected_objects:
             obj.select_set(False)
         rig.hide_set(False)
-        rig.select_set(True)  # supaya Ctrl+klik tulang memilih grupnya
+        rig.select_set(True)  # so Ctrl+click on a bone selects its group
         rig.show_in_front = True
         target.select_set(True)
         context.view_layer.objects.active = target
@@ -3681,207 +3621,62 @@ class CP77_OT_bridge_paint(bpy.types.Operator):
 
 class CP77_OT_bridge_import_base(BodyFiles, bpy.types.Operator):
     bl_idname = "cp77bridge.import_base"
-    bl_label = "Impor rangka kain (.glb)"
-    bl_description = "Baju atau rok Cyberpunk yang sudah punya tulang fisika"
+    bl_label = "Import cloth rig (.glb)"
+    bl_description = "A Cyberpunk garment or skirt that already has physics bones"
 
     def work(self, context, settings):
-        _paths, collection, _parts = self.import_files(context)
-        collection.name = collection.name.replace("BADAN_", "RANGKA_")
+        _paths, collection = self.import_files(context)
+        collection.name = collection.name.replace("BODY_", "RIG_")
         settings.base = collection
-        return f"Rangka '{collection.name}' siap. Klik 'Pakai rangka kain'."
+        return f"Rig '{collection.name}' is ready. Click 'Use cloth rig'."
 
 
 class CP77_OT_bridge_drape(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.drape"
-    bl_label = "Pakai rangka kain"
-    bl_description = "Bagian longgar ikut tulang kain, bagian ketat tetap ikut badan"
+    bl_label = "Use cloth rig"
+    bl_description = "Loose parts follow the cloth bones, tight parts keep following the body"
 
     def work(self, _context, settings):
         if not settings.body or not settings.base:
-            raise ValueError("Pilih badan V dan rangka kain.")
+            raise ValueError("Pick V's body and a cloth rig.")
         garment, _objects = settings.active_garment()
-        settings.pose = "diam"
+        settings.pose = "rest"
         count, share = use_drape_rig(
             garment, settings.body, settings.base, settings.weight_smooth)
-        return f"{count} tulang kain dipakai, {share:.0%} vertex terutama mengikuti kain."
-
-
-class CP77_OT_bridge_morph(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.make_morph"
-    bl_label = "Buat morph dari koleksi"
-    bl_description = "Seperti tombol di atas, untuk badan yang sudah ada di scene"
-
-    def work(self, _context, settings):
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
-        preferences = addon_preferences()
-        cli = str(wolvenkit_cli(preferences.cli if preferences else "")[0] or "")
-        lines = prepare(settings, [], cli)
-        show_report("Persiapan selesai", lines)
-        return f"Morph {settings.label} siap. Mulai ulang DAZ."
+        return f"{count} cloth bones used, {share:.0%} of the vertices mainly follow the cloth."
 
 
 class CP77_OT_bridge_reset(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.reset"
-    bl_label = "Kembalikan setelan awal"
-    bl_description = "Semua setelan kembali ke nilai bawaan; folder hasil tidak berubah"
+    bl_label = "Reset settings"
+    bl_description = "Restore the default values. Folders and names are kept"
 
     def work(self, _context, settings):
-        for name in TUNING:
-            if name != "output":
-                settings.property_unset(name)
-        save_tuning(settings)
-        return "Setelan kembali ke nilai awal."
-
-
-class CP77_OT_bridge_convert(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.convert"
-    bl_label = "Jadikan baju Cyberpunk"
-    bl_description = "Ubah mesh baju DAZ yang dipilih menjadi submesh siap export"
-
-    def work(self, context, settings):
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
-        base = settings.base or settings.body
-        skip = set(settings.body.all_objects) | set(base.all_objects)
-        objects = [o for o in context.selected_objects if o.type == "MESH" and o not in skip]
-        if not objects:
-            raise ValueError("Pilih mesh baju dari DAZ dulu.")
-        objects.sort(key=lambda o: o.name)
-        batches = [[o] for o in objects] if settings.separate else [objects]
-        lines = []
-        for batch in batches:
-            collection, info = convert_garments(
-                batch, settings.body, base, settings.options())
-            errors, warnings = check_garment(collection, settings.body)
-            settings.garment = collection
-            lines += [f"{collection.name}: {info['parts']} submesh, {info['before']} menjadi "
-                      f"{info['after']} vertex, {info['inside']} titik menembus"]
-            lines += [f"  KESALAHAN: {e}" for e in errors]
-            lines += [f"  Peringatan: {w}" for w in warnings]
-        show_report("Konversi baju", lines)
-        for obj in context.selected_objects:
-            obj.select_set(False)
-        for obj in settings.garment.objects:
-            obj.select_set(obj.type == "MESH")
-        if len(batches) > 1:
-            return f"{len(batches)} baju selesai. Detail di Text Editor: CP77 Laporan."
-        return lines[0] + "."
-
-
-class CP77_OT_bridge_support(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.support"
-    bl_label = "Buat ulang GarmentSupport"
-    bl_description = "Pakai setelah kamu mengubah bentuk baju secara manual"
-
-    def work(self, _context, settings):
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
-        _collection, objects = settings.active_garment()
-        add_garment_support(objects, settings.body, settings.support_offset, settings.presses)
-        return f"GarmentSupport dibuat di {len(objects)} submesh."
+        for name, value in DEFAULTS.items():
+            setattr(settings, name, value)
+        return "Settings are back to their defaults. Folders were kept."
 
 
 class CP77_OT_bridge_pose(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.pose"
-    bl_label = "Uji pose"
-    bl_description = "Hitung titik yang menembus di lima pose; perkiraan, bukan pengganti uji di game"
+    bl_label = "Test poses"
+    bl_description = "Count points that poke through in five poses; an estimate, so still test in game"
 
-    repair: BoolProperty(name="Perbaiki", default=False)
+    repair: BoolProperty(name="Fix", default=False)
 
     def work(self, _context, settings):
-        if not settings.body:
-            raise ValueError("Pilih koleksi badan V.")
+        settings.need_body()
         _collection, objects = settings.active_garment()
         before, after, moved = pose_test(
             objects, settings.body, self.repair, settings.repair_limit)
-        lines = [f"{label}: {before[label]}" + (f" menjadi {after[label]}" if self.repair else "")
+        lines = [f"{label}: {before[label]}" + (f" to {after[label]}" if self.repair else "")
                  for label in before]
-        show_report("Titik menembus per pose", lines)
+        show_report("Points poking through per pose", lines)
         if self.repair:
-            return (f"Menembus: {sum(before.values())} menjadi {sum(after.values())} titik, "
-                    f"baju digeser maks. {moved * 1000:.1f} mm.")
+            return (f"Poking through: {sum(before.values())} to {sum(after.values())} points, "
+                    f"garment moved by at most {moved * 1000:.1f} mm.")
         worst = max(before, key=before.get)
-        return f"Menembus: {sum(before.values())} titik, terbanyak di pose {worst}."
-
-
-class CP77_OT_bridge_variant(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.variant"
-    bl_label = "Buat varian badan"
-    bl_description = "Salin baju aktif dan refit dari badan V ke badan lain"
-
-    def work(self, _context, settings):
-        if not settings.body or not settings.other_body or settings.body == settings.other_body:
-            raise ValueError("Pilih badan V dan badan lain yang berbeda.")
-        collection, _objects = settings.active_garment()
-        new, left = make_variant(collection, settings.body, settings.other_body,
-                                 settings.variant, settings.options())
-        return f"'{new.name}' dibuat, {left} titik menembus."
-
-
-class CP77_OT_bridge_textures(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.textures"
-    bl_label = "Simpan tekstur"
-    bl_description = "Simpan tekstur baju aktif sebagai PNG; normal map diubah ke DirectX"
-
-    directory: StringProperty(subtype="DIR_PATH")
-    filter_folder: BoolProperty(default=True, options={"HIDDEN"})
-
-    def invoke(self, context, _event):
-        context.window_manager.fileselect_add(self)
-        return {"RUNNING_MODAL"}
-
-    def work(self, _context, settings):
-        collection, objects = settings.active_garment()
-        if not self.directory:
-            raise ValueError("Pilih folder tujuan.")
-        folder = Path(self.directory) / safe_name(collection.name)
-        saved, lines = export_textures(objects, folder, int(settings.texture_size))
-        show_report("Tekstur", lines)
-        return f"{saved} tekstur disimpan di {folder}."
-
-
-class CP77_OT_bridge_check(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.check"
-    bl_label = "Periksa"
-    bl_description = "Cari masalah yang membuat import WolvenKit gagal"
-
-    def work(self, _context, settings):
-        if not settings.garment:
-            raise ValueError("Pilih 'Baju aktif'.")
-        errors, warnings = check_garment(settings.garment, settings.body)
-        show_report(f"Pemeriksaan {settings.garment.name}",
-                    [f"KESALAHAN: {e}" for e in errors]
-                    + [f"Peringatan: {w}" for w in warnings] or ["Tidak ada masalah."])
-        if errors:
-            raise ValueError(f"{len(errors)} kesalahan. Pertama: {errors[0]}")
-        return f"Siap export, {len(warnings)} peringatan. Detail: CP77 Laporan."
-
-
-class CP77_OT_bridge_export(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.export"
-    bl_label = "Export .glb"
-    bl_description = "Periksa lalu export baju aktif; file lama disimpan sebagai .glb.bak"
-
-    filepath: StringProperty(subtype="FILE_PATH")
-    filter_glob: StringProperty(default="*.glb", options={"HIDDEN"})
-    check_existing: BoolProperty(default=True, options={"HIDDEN"})
-
-    def invoke(self, context, _event):
-        garment = context.scene.cp77_bridge.garment
-        if garment and not self.filepath:
-            self.filepath = f"{garment.name}.glb"
-        context.window_manager.fileselect_add(self)
-        return {"RUNNING_MODAL"}
-
-    def work(self, context, settings):
-        collection, _objects = settings.active_garment()
-        errors, _warnings = check_garment(collection, None)
-        if errors:
-            raise ValueError(f"Export dibatalkan: {errors[0]}")
-        path = Path(bpy.path.abspath(self.filepath)).with_suffix(".glb")
-        tool = export_garment(context, collection, path)
-        return f"Export selesai lewat {tool}: {path.name}"
+        return f"Poking through: {sum(before.values())} points, most in pose {worst}."
 
 
 class BridgePanel:
@@ -3890,24 +3685,23 @@ class BridgePanel:
     bl_category = "CP77 DAZ"
 
 
-class CP77_PT_bridge_morph(BridgePanel, bpy.types.Panel):
-    bl_label = "1. Badan ke morph DAZ"
-    bl_idname = "CP77_PT_bridge_morph"
+class CP77_PT_bridge_body(BridgePanel, bpy.types.Panel):
+    bl_label = "1. Body to DAZ morph"
+    bl_idname = "CP77_PT_bridge_body"
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
+        if not s.loaded:  # drawing may not change settings, so do it right after
+            bpy.app.timers.register(on_load)
         draw_update(layout)
-        layout.prop(s, "label")
-        layout.prop(s, "code")
-        layout.prop(s, "figure")
-        if s.figure == "CUSTOM":
-            layout.prop(s, "figure_file")
-        layout.prop(s, "library")
+        for name in ("library", "figure", *(["figure_file"] if s.figure == "CUSTOM" else []),
+                     "label", "code"):
+            layout.prop(s, name)
         layout.operator("cp77bridge.prepare", icon="SHAPEKEY_DATA")
 
 
 class CP77_PT_bridge_open(BridgePanel, bpy.types.Panel):
-    bl_label = "2. Buka baju dari DAZ"
+    bl_label = "2. Open clothing from DAZ"
     bl_idname = "CP77_PT_bridge_open"
 
     def draw(self, context):
@@ -3918,21 +3712,20 @@ class CP77_PT_bridge_open(BridgePanel, bpy.types.Panel):
 
 
 class CP77_PT_bridge_shape(BridgePanel, bpy.types.Panel):
-    bl_label = "Setelan bentuk"
+    bl_label = "Conversion settings"
     bl_idname = "CP77_PT_bridge_shape"
     bl_parent_id = "CP77_PT_bridge_open"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        layout.label(text="Dipakai saat membuka kiriman:")
         for name in ("budget", "split", "push", "gap", "repair", "repair_limit"):
             layout.prop(s, name)
         layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
 
 class CP77_PT_bridge_weight(BridgePanel, bpy.types.Panel):
-    bl_label = "3. Tweak dan weight"
+    bl_label = "3. Tweak and weights"
     bl_idname = "CP77_PT_bridge_weight"
 
     def draw(self, context):
@@ -3948,23 +3741,23 @@ class CP77_PT_bridge_weight(BridgePanel, bpy.types.Panel):
         row.operator("cp77bridge.smooth_weights")
         row.operator("cp77bridge.tidy_weights")
         row = box.row(align=True)
-        row.operator("cp77bridge.mirror_weights", text="Kiri ke kanan").from_left = True
-        row.operator("cp77bridge.mirror_weights", text="Kanan ke kiri").from_left = False
+        row.operator("cp77bridge.mirror_weights", text="Left to right").from_left = True
+        row.operator("cp77bridge.mirror_weights", text="Right to left").from_left = False
         row = layout.row(align=True)
         row.operator("cp77bridge.pose", icon="ARMATURE_DATA").repair = False
-        row.operator("cp77bridge.pose", text="Uji dan perbaiki").repair = True
+        row.operator("cp77bridge.pose", text="Test and fix").repair = True
 
 
 class CP77_PT_bridge_drape(BridgePanel, bpy.types.Panel):
-    bl_label = "Kain bergerak (rok, dress)"
+    bl_label = "Moving cloth (skirts, dresses)"
     bl_idname = "CP77_PT_bridge_drape"
     bl_parent_id = "CP77_PT_bridge_weight"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
+        layout = self.layout
         layout.operator("cp77bridge.import_base", icon="IMPORT")
-        layout.prop(s, "base", text="Rangka kain")
+        layout.prop(context.scene.cp77_bridge, "base")
         layout.operator("cp77bridge.drape", icon="MOD_CLOTH")
 
 
@@ -3974,51 +3767,24 @@ class CP77_PT_bridge_export(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("support", "support_offset", "presses", "textures", "texture_size",
-                     "all_bodies", "output"):
-            layout.prop(s, name)
+        layout.prop(s, "support")
+        if s.support:
+            layout.prop(s, "support_offset")
+            layout.prop(s, "presses")
+        layout.prop(s, "textures")
+        if s.textures:
+            layout.prop(s, "texture_size")
+        layout.prop(s, "all_bodies")
+        layout.prop(s, "output")
         row = layout.row()
         row.scale_y = 1.5
         row.operator("cp77bridge.finish", icon="EXPORT")
+        draw_credits(layout)
 
 
-class CP77_PT_bridge_other(BridgePanel, bpy.types.Panel):
-    bl_label = "Alat terpisah"
-    bl_idname = "CP77_PT_bridge_other"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        box = layout.box()
-        box.label(text="Badan")
-        box.operator("cp77bridge.import_body", icon="IMPORT")
-        box.operator("cp77bridge.make_morph", icon="SHAPEKEY_DATA")
-        box = layout.box()
-        box.label(text="Baju dari importer lain")
-        box.prop(s, "base")
-        box.prop(s, "separate")
-        box.operator("cp77bridge.convert", icon="MOD_CLOTH")
-        box = layout.box()
-        box.label(text="Baju aktif")
-        box.operator("cp77bridge.support", icon="SHAPEKEY_DATA")
-        box.operator("cp77bridge.textures", icon="TEXTURE")
-        box.operator("cp77bridge.check", icon="VIEWZOOM")
-        box.operator("cp77bridge.export", icon="EXPORT")
-        box.prop(s, "other_body")
-        box.prop(s, "variant")
-        box.operator("cp77bridge.variant", icon="DUPLICATE")
-
-
-CLASSES = (CP77BridgePreferences, CP77BridgeSettings, CP77_OT_bridge_import_body,
-           CP77_OT_bridge_prepare, CP77_OT_bridge_open_job, CP77_OT_bridge_finish,
-           CP77_OT_bridge_weights, CP77_OT_bridge_smooth, CP77_OT_bridge_tidy,
-           CP77_OT_bridge_mirror, CP77_OT_bridge_paint, CP77_OT_bridge_import_base,
-           CP77_OT_bridge_drape, CP77_OT_bridge_morph, CP77_OT_bridge_reset,
-           CP77_OT_bridge_convert, CP77_OT_bridge_support, CP77_OT_bridge_pose,
-           CP77_OT_bridge_variant, CP77_OT_bridge_textures, CP77_OT_bridge_check,
-           CP77_OT_bridge_export, CP77_OT_bridge_update, CP77_PT_bridge_morph, CP77_PT_bridge_open,
-           CP77_PT_bridge_shape, CP77_PT_bridge_weight, CP77_PT_bridge_drape,
-           CP77_PT_bridge_export, CP77_PT_bridge_other)
+CLASSES = [item for name, item in list(globals().items()) if name.startswith("CP77_OT_")]
+CLASSES += [item for name, item in list(globals().items()) if name.startswith("CP77_PT_")]
+CLASSES = [CP77BridgePreferences, CP77BridgeSettings, *CLASSES]
 
 
 def register():
