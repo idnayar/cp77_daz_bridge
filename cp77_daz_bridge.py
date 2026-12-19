@@ -18,7 +18,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 0, 0),
+    "version": (4, 1, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -440,29 +440,89 @@ def body_frame(joints):
     return hip, axes, np.linalg.norm(chest - hip)
 
 
-def segment_transforms(source, target):
-    """For each segment: matrix A and points p, q so that x -> A (x - p) + q."""
+def sole_lines(co, joints):
+    """Direction and length of each foot and its toes along the sole, and the balls of the feet.
+
+    Joints sit at different places in every rig, so they cannot tell whether a foot is flat.
+    """
+    lines, balls = {}, {}
+    for side in "LR":
+        ankle, toe = joints[f"{side}.foot"], joints[f"{side}.toe"]
+        ahead = (toe - ankle) * [1, 1, 0]
+        length = np.linalg.norm(ahead)
+        ahead /= length
+        along = (co - ankle) @ ahead
+        across = np.cross([0, 0, 1], ahead)
+        aside = (co - ankle) @ across
+        foot = (np.abs(aside) < 0.09) & (co[:, 0] * ankle[0] > 0) & (co[:, 2] < ankle[2] + 0.03) & (np.abs(along) < 2.5 * length)
+
+        def bottom(at):
+            near = foot & (np.abs(along - at) < 0.01)
+            if not near.any():
+                raise ValueError("The soles of the feet could not be found.")
+            middle = (aside[near].min() + aside[near].max()) / 2
+            flat = ankle + ahead * at + across * middle
+            return np.array([flat[0], flat[1], co[near, 2].min()])
+
+        heel, ball = bottom(-0.25 * length), bottom(1.05 * length)
+        tip = bottom(along[foot].max() - 0.012)
+        lines[f"{side}.foot"], lines[f"{side}.toe"] = ball - heel, tip - ball
+        balls[f"{side}.toe"] = ball
+    return lines, balls
+
+
+def segment_transforms(source, target, source_feet, target_feet):
+    """For each segment: matrix A and points p, q so that x -> A (x - p) + q.
+
+    Returns the transforms into V's pose, and the same without any rotation: V's
+    proportions in Genesis' own pose.
+    """
+    (source_sole, source_ball), (target_sole, target_ball) = source_feet, target_feet
     hip_a, axes_a, size_a = body_frame(source)
     hip_b, axes_b, size_b = body_frame(target)
-    rotation = {"torso": axes_b @ axes_a.T}
-    scale = {"torso": size_b / size_a}
-    result = {"torso": (rotation["torso"] * scale["torso"], hip_a, hip_b)}
+    turn = axes_b @ axes_a.T
+    rotation, scale = {"torso": turn}, {"torso": size_b / size_a}
+    posed = {"torso": (turn * scale["torso"], hip_a, hip_b)}
+    own, place = dict(posed), {}
     for name, (_g8, _g9, _cp, parent) in SEGMENTS.items():
         if name == "torso" or name not in source or name not in target:
             continue
+        if parent == "torso" or parent not in place:
+            place[name] = target[name]
+        else:
+            place[name] = place[parent] + turn @ np.linalg.inv(rotation[parent]) @ (
+                target[name] - target[parent])
         while parent not in rotation:
             parent = SEGMENTS[parent][3]
         side, part = name.split(".")
         after = f"{side}.{NEXT.get(part, '')}"
         r, s = rotation[parent], scale[parent]
         if after in source and after in target:
-            a = source[after] - source[name]
-            b = target[after] - target[name]
+            a, b = source[after] - source[name], target[after] - target[name]
+        else:
+            a = b = None
+        if name in source_sole:
+            line_a, line_b = source_sole[name], target_sole[name]
+            a, b = (line_a, line_b) if a is None else (a, b)
+            r = rotation_between(r @ line_a, line_b) @ r
+        elif a is not None:
             r = rotation_between(r @ a, b) @ r
+        if a is not None:
             s = np.linalg.norm(b) / max(np.linalg.norm(a), 1e-6)
         rotation[name], scale[name] = r, s
-        result[name] = (r * s, source[name], target[name])
-    return result
+        p, q = source[name], target[name]
+        if name in source_ball:
+            p, q = source_ball[name], target_ball[name]
+            side_foot = f"{side}.foot"
+            place[name] = place[side_foot] + turn @ np.linalg.inv(rotation[side_foot]) @ (
+                q - target[side_foot])
+        posed[name], own[name] = (r * s, p, q), (turn * s, p, place[name])
+    return posed, own
+
+
+def pitch(line):
+    """Degrees that a sole points down towards the toes."""
+    return np.degrees(np.arctan2(-line[2], np.linalg.norm(line[:2])))
 
 
 def named_joints(column, positions):
@@ -484,8 +544,7 @@ def check_joints(joints, label):
         raise ValueError(f"Missing joints in {label}: {', '.join(missing[:4])}")
 
 
-def pose_genesis(genesis, target_joints):
-    """Bend and scale Genesis with its own weights until it lines up with V's body."""
+def genesis_joints(genesis):
     column = 1 if "l_upperarm" in genesis.joints else 0
     joints = named_joints(column, genesis.joints)
     try:
@@ -493,7 +552,15 @@ def pose_genesis(genesis, target_joints):
     except ValueError as error:
         show_report("Bones in the Genesis file", [" | ".join(row) for row in genesis.node_names])
         raise ValueError(f"{error}. The bone list is in the Text Editor, 'CP77 Report'.") from None
-    transforms = segment_transforms(joints, target_joints)
+    return column, joints
+
+
+def pose_genesis(genesis, transforms):
+    """Apply segment transforms with Genesis' own weights.
+
+    Returns the vertices, the matrix at each vertex and a function that moves joints.
+    """
+    column = 1 if "l_upperarm" in genesis.joints else 0
     segment_of = {row[column]: n for n, row in SEGMENTS.items() if n in transforms and row[column]}
 
     total = np.zeros(len(genesis.co))
@@ -524,25 +591,6 @@ def segment_for(genesis, bone, segment_of):
     while bone and bone not in segment_of:
         bone = genesis.parents.get(bone)
     return segment_of.get(bone, "torso")
-
-
-def own_pose(genesis, target):
-    """Joints with V's proportions but Genesis' own arm, leg and finger directions."""
-    source = named_joints(1 if "l_upperarm" in genesis.joints else 0, genesis.joints)
-    _hip, axes_a, _size = body_frame(source)
-    _hip, axes_b, _size = body_frame(target)
-    turn = axes_b @ axes_a.T
-    out = {}
-    for name, (_g8, _g9, _cp, parent) in SEGMENTS.items():
-        if name not in source or name not in target:
-            continue
-        if parent == "torso" or parent not in out:
-            out[name] = target[name]
-            continue
-        way = source[name] - source[parent]
-        length = np.linalg.norm(target[name] - target[parent])
-        out[name] = out[parent] + turn @ way * (length / max(np.linalg.norm(way), 1e-6))
-    return out
 
 
 # ---------------------------------------------------- wrap onto V's surface
@@ -984,12 +1032,36 @@ def keep_lids_out(genesis, before, shape, balls):
         shape[skin[low]] = new + away[low] * (least[low] / np.maximum(now[low], 1e-9))[:, None]
 
 
-def build_morph(genesis, collection, rounds=24):
-    """V's body shape for Genesis (DAZ frame in Blender axes, metres).
+def clean_toes(genesis, before, after, rounds=60):
+    """Toes lie so close together that they get pulled onto their neighbours.
 
-    Returns the delta in V's pose (for sending clothing), the delta in Genesis' own pose
-    (for the slider), joint shifts for the slider, matched points, their distance,
-    (delta, joints) of the head slider or None, and a note.
+    Keep Genesis' own toes, already scaled to V, and let them continue from the foot.
+    """
+    column = 1 if "l_upperarm" in genesis.joints else 0
+    segment_of = {row[column]: n for n, row in SEGMENTS.items() if row[column]}
+    share = np.zeros(len(before))
+    for bone, values in genesis.weights.items():
+        if segment_for(genesis, bone, segment_of).endswith(".toe"):
+            values = np.asarray(values, dtype=float)
+            share[values[:, 0].astype(np.int64)] += values[:, 1]
+    first, inverse = weld(genesis.co)
+    edges = unique_edges(inverse[genesis.tris])
+    shift = (after - before)[first]
+    toes = share[first] > 0.3
+    nearby = edges[toes[edges].any(1)]
+    soft = shift.copy()
+    for _ in range(rounds):
+        soft = smooth(soft, nearby, 8)
+        soft[~toes] = shift[~toes]
+    return before + soft[inverse]
+
+
+def build_morph(genesis, collection, rounds=24):
+    """V's body and head for Genesis (DAZ frame in Blender axes, metres).
+
+    Returns a dict: 'send' = delta in V's pose for sending clothing, 'own' = delta in
+    Genesis' own pose for the slider, 'shifts' = joint shifts for the slider,
+    'heel' = (foot, toe) degrees of V's raised heels, and 'notes' for the report.
     """
     joints = cyberpunk_joints(collection)
     turn = facing_turn(joints)
@@ -997,8 +1069,12 @@ def build_morph(genesis, collection, rounds=24):
     target = Surface(co @ turn.T, tris)
     check_arms(target, joints, turn)
     wanted = {n: turn @ p for n, p in joints.items()}
-    posed, bend, _move = pose_genesis(genesis, wanted)
+    _column, source = genesis_joints(genesis)
+    flat, raised = sole_lines(genesis.co, source), sole_lines(target.co, wanted)
+    into_v, into_own = segment_transforms(source, wanted, flat, raised)
+    posed, bend, _move = pose_genesis(genesis, into_v)
     final, matched = wrap(posed, genesis.tris, target, rounds)
+    final = clean_toes(genesis, posed, final)
     matched &= posed[:, 2] < target.co[:, 2].max()
     # V's body ends at the neck. Above it, the Genesis face only moves along.
     top = target.co[:, 2].max()
@@ -1008,31 +1084,42 @@ def build_morph(genesis, collection, rounds=24):
     part = ease_up(posed[:, 2], *neck)[:, None]
     final = final * (1 - part) + (posed + lift) * part
     gap = np.linalg.norm(target.closest(final[matched])[0] - final[matched], axis=1)
-    # The same shape, back in Genesis' own pose.
-    rest, plain, move = pose_genesis(genesis, own_pose(genesis, wanted))
+    notes = [f"body is off by {gap.mean() * 1000:.1f} mm, {matched.mean():.0%} matched"]
+
+    rest, plain, move = pose_genesis(genesis, into_own)
     back = plain @ np.linalg.inv(bend)
-    rest = rest + np.einsum("nij,nj->ni", back, final - posed)
-
-    def joint(bone, at):
-        there = move(bone, at)
-        return there + lift * ease_up(there[2], *neck) - at
-
-    shifts = {}
-    for bone, at in genesis.joints.items():
-        if bone in genesis.parents:  # the figure node itself stays put
-            end = genesis.ends.get(bone)
-            shifts[genesis.ids[bone]] = (
-                joint(bone, at), None if end is None else joint(bone, end))
-    head, note, folder = None, "", head_of(collection)
+    folder, change = head_of(collection), None
     if folder:
         try:
             shape, note = fit_head(genesis, posed, final, folder, turn, target, neck)
             change = np.einsum("nij,nj->ni", back, shape - final)
-            head = change, face_shifts(genesis, change)
             final = shape
+            notes.append(note)
         except ValueError as error:
-            note = f"head slider skipped: {error}"
-    return final - genesis.co, rest - genesis.co, shifts, matched, gap, head, note
+            notes.append(f"head skipped: {error}")
+    # The same shape, back in Genesis' own pose.
+    rest = rest + np.einsum("nij,nj->ni", back, final - posed)
+    # The slider must not move the figure: same floor, same centre.
+    stay = (source["L.thigh"] + source["R.thigh"]) / 2 - (
+        into_own["L.thigh"][2] + into_own["R.thigh"][2]) / 2
+    stay[2] = genesis.co[:, 2].min() - rest[:, 2].min()
+
+    def joint(bone, at):
+        there = move(bone, at)
+        return there + lift * ease_up(there[2], *neck) - at + stay
+
+    face = face_shifts(genesis, change) if change is not None else {}
+    shifts = {}
+    for bone, at in genesis.joints.items():
+        if bone in genesis.parents:  # the figure node itself stays put
+            end, extra = genesis.ends.get(bone), face.get(bone, 0)
+            shifts[genesis.ids[bone]] = (
+                joint(bone, at) + extra, None if end is None else joint(bone, end) + extra)
+    flat, raised = flat[0], raised[0]
+    foot = np.mean([pitch(raised[f"{s}.foot"]) - pitch(flat[f"{s}.foot"]) for s in "LR"])
+    toes = np.mean([pitch(raised[f"{s}.toe"]) - pitch(flat[f"{s}.toe"]) for s in "LR"]) - foot
+    return {"send": final - genesis.co, "own": rest + stay - genesis.co, "shifts": shifts,
+            "heel": (foot, toes) if foot > 8 else (25.0, -25.0), "notes": notes}
 
 
 def face_shifts(genesis, change):
@@ -1048,7 +1135,7 @@ def face_shifts(genesis, change):
             continue
         index, weight = values[:, 0].astype(np.int64), values[:, 1] ** 2
         shift = (change[index] * weight[:, None]).sum(0) / max(weight.sum(), 1e-9)
-        shifts[genesis.ids[bone]] = (shift, shift if bone in genesis.ends else None)
+        shifts[bone] = shift
     return shifts
 
 
@@ -1071,40 +1158,58 @@ def library_root(path):
     raise ValueError("The figure file must be inside the 'data' folder of a DAZ library.")
 
 
+def formula(genesis, figure, bone, channel, slider, amount):
+    """DSON formula: one bone channel follows a slider."""
+    return {
+        "output": f"{quote(bone)}:{figure}#{quote(bone)}?{channel}",
+        "operations": [
+            {"op": "push", "url": f"{quote(genesis.figure_id)}:#{slider}?value"},
+            {"op": "push", "val": round(float(amount), 5)},
+            {"op": "mult"}]}
+
+
 def joint_formulas(genesis, figure, name, shifts):
-    """DSON formulas: move the joints with the slider, so the figure can still be posed."""
-    formulas = []
-    for bone, (center, end) in shifts.items():
-        for channel, shift in (("center_point", center), ("end_point", end)):
-            if shift is None:
-                continue
-            for axis, value in zip("xyz", blender_to_daz(shift)):
-                if abs(value) < 1e-3:
-                    continue
-                formulas.append({
-                    "output": f"{quote(bone)}:{figure}#{quote(bone)}?{channel}/{axis}",
-                    "operations": [
-                        {"op": "push", "url": f"{quote(genesis.figure_id)}:#{name}?value"},
-                        {"op": "push", "val": round(float(value), 5)},
-                        {"op": "mult"}]})
-    return formulas
+    """Move the joints with the slider, so the figure can still be posed."""
+    return [formula(genesis, figure, bone, f"{channel}/{axis}", name, value)
+            for bone, points in shifts.items()
+            for channel, shift in zip(("center_point", "end_point"), points) if shift is not None
+            for axis, value in zip("xyz", blender_to_daz(shift)) if abs(value) >= 1e-3]
 
 
-def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
-    """With shifts: a slider to use directly. Without: the hidden morph used for sending."""
+def heel_formulas(genesis, figure, name, heel):
+    """Bend feet and toes. Only rotations, so the figure stays exactly where it is."""
+    column, _joints = genesis_joints(genesis)
+    return [formula(genesis, figure, genesis.ids[SEGMENTS[f"{side}.{part}"][column]],
+                    "rotation/x", name, angle)
+            for side in "LR" for part, angle in zip(("foot", "toe"), heel)]
+
+
+def write_morph(figure_path, genesis, label, delta=None, shifts=None, heel=None):
+    """Write one morph file.
+
+    With shifts: the body slider. With heel: the heel slider. Otherwise the hidden morph
+    that the send script uses.
+    """
     figure_path = Path(figure_path)
     root = library_root(figure_path)
-    sending = shifts is None
-    name = f"CP77_{safe_name(label)}" + (SEND if sending else part and f"_{part}")
-    title = f"CP77 {label}" + (" (used by CP77 Send)" if sending else part and f" {part}")
+    hidden = shifts is None and heel is None
+    name = f"CP77_{safe_name(label)}" + (SEND if hidden else "_Heels" if heel else "")
+    title = f"CP77 {label}" + (" (used by CP77 Send)" if hidden else " Heels" if heel else "")
     path = figure_path.parent / "Morphs" / VENDOR / "Body" / f"{name}.dsf"
     asset = "/" + quote(path.relative_to(root).as_posix())
     figure = genesis.url or "/" + quote(figure_path.relative_to(root).as_posix())
-    cm = blender_to_daz(delta)
-    used = np.flatnonzero(np.abs(cm).max(1) > 1e-4)
-    values = [[int(i), *(round(float(v), 5) for v in cm[i])] for i in used]
+    if delta is None:
+        values = [[0, 0, 0, 0]]
+    else:
+        cm = blender_to_daz(delta)
+        used = np.flatnonzero(np.abs(cm).max(1) > 1e-4)
+        values = [[int(i), *(round(float(v), 5) for v in cm[i])] for i in used]
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    formulas = {} if sending else {"formulas": joint_formulas(genesis, figure, name, shifts)}
+    formulas = {}
+    if heel:
+        formulas["formulas"] = heel_formulas(genesis, figure, name, heel)
+    elif shifts:
+        formulas["formulas"] = joint_formulas(genesis, figure, name, shifts)
     document = {
         "file_version": "0.6.0.0",
         "asset_info": {
@@ -1116,12 +1221,13 @@ def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
             "id": name, "name": name,
             "parent": f"{figure}#{quote(genesis.geometry_id)}",
             "presentation": {
-                "type": "Modifier/Shape", "label": title, "description": "",
+                "type": "Modifier/Pose" if heel else "Modifier/Shape", "label": title, "description": "",
                 "icon_large": "", "colors": [[0.35, 0.35, 0.35], [1, 1, 1]],
             },
             "channel": {
                 "id": "value", "type": "float", "name": name, "label": title,
-                "visible": not sending, "auto_follow": True, "value": 0, "min": 0, "max": 1, "clamped": True,
+                "visible": not hidden, "auto_follow": not heel, "clamped": True,
+                "value": 0, "min": 0, "max": 2 if heel else 1,
                 "display_as_percent": True, "step_size": 0.01,
             },
             "region": "Actor", "group": "/CP77",
@@ -1135,7 +1241,7 @@ def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
-    for old in ("_Kirim", "_Kepala"):  # names used before 4.0
+    for old in ("_Kirim", "_Kepala", "_Head"):  # names used before 4.1
         (path.parent / f"CP77_{safe_name(label)}{old}.dsf").unlink(missing_ok=True)
     return path
 
@@ -2301,6 +2407,13 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
 
         // ---- V's body shape, zero pose
+        oObject = meshOf(oFigure);
+        for (i = 0; i < oObject.getNumModifiers(); i++) { // turn off other V sliders first, heels also turn the feet
+            oNode = oObject.getModifier(i);
+            if (oNode.inherits("DzMorph") && oNode.name.indexOf("CP77_") === 0 && oNode.name !== sMorph) {
+                setFor(oNode.getValueChannel(), 0);
+            }
+        }
         // In DAZ Studio 6 this list is not a real Array, so copy it item by item.
         lBones = oFigure.getAllBones();
         for (i = 0; i < lBones.length; i++) {
@@ -2316,13 +2429,6 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             setFor(aPose[i].getZPosControl(), 0);
         }
         setFor(oFigure.getScaleControl(), 1);
-        oObject = meshOf(oFigure);
-        for (i = 0; i < oObject.getNumModifiers(); i++) { // turn off other V morphs
-            oNode = oObject.getModifier(i);
-            if (oNode.inherits("DzMorph") && oNode.name.indexOf("CP77_") === 0 && oNode.name !== sMorph) {
-                setFor(oNode.getValueChannel(), 0);
-            }
-        }
         setFor(oMorph.getValueChannel(), 1);
 
         // ---- write the job
@@ -2563,21 +2669,18 @@ def prepare(settings, paths):
     key = safe_name(settings.label)
     for path in figures:
         genesis = Genesis(path)
-        delta, own, shifts, matched, gap, head, note = build_morph(genesis, settings.body)
-        write_morph(path, genesis, delta, settings.label)
-        slider = write_morph(path, genesis, own, settings.label, shifts)
-        lines.append(f"Slider 'CP77 {settings.label}': {slider}")
-        if head:
-            slider = write_morph(path, genesis, head[0], settings.label, head[1], "Head")
-            lines.append(f"Slider 'CP77 {settings.label} Head': {slider}")
-        if note:
-            lines.append(f"{path.stem}: {note}")
-        shapes[path.stem] = (genesis.co + delta).astype(np.float32)
+        made = build_morph(genesis, settings.body)
+        write_morph(path, genesis, settings.label, made["send"])
+        write_morph(path, genesis, settings.label, made["own"], shifts=made["shifts"])
+        slider = write_morph(path, genesis, settings.label, heel=made["heel"])
+        lines.append(f"Sliders 'CP77 {settings.label}' and 'CP77 {settings.label} Heels': "
+                     f"{slider.parent}")
+        lines += [f"{path.stem}: {note}" for note in made["notes"]]
+        shapes[path.stem] = (genesis.co + made["send"]).astype(np.float32)
         shapes[path.stem + "_tris"] = genesis.tris.astype(np.int32)
         root = library_root(path)
         if root not in roots:
             roots.append(root)
-        lines.append(f"{path.stem}: off by {gap.mean() * 1000:.1f} mm, {matched.mean():.0%} matched")
     folder = config_folder()
     np.savez_compressed(folder / f"genesis_{key}.npz", **shapes)
     config = read_config()

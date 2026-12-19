@@ -7,7 +7,7 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 - Weight painting, pose tests and cloth bones for skirts and dresses
 - Exports `.glb` files for WolvenKit with GarmentSupport and textures
 
-Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; the head slider needs that figure.
+Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
 
 ## Install
 
@@ -19,7 +19,7 @@ Later versions can be installed with the update button in that tab.
 
 ## Use
 
-1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. The sliders are in **Parameters > Actor > CP77**.
+1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. Two sliders appear in **Parameters > Actor > CP77**: **CP77 _body_** for body and head with flat feet, and **CP77 _body_ Heels** to raise the heels.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
 3. **Tweak and weights:** edit the shape, test poses and paint weights.
 4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit.
