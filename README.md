@@ -24,9 +24,14 @@ Later versions can be installed with the update button in that tab.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
 3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
 4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit. Or let step 5 do that.
-5. **Mod project:** type a mod name and author, then click **Build and install**. The add-on makes the `.mesh`, `.xbm` and ArchiveXL item files, packs the mod and copies it to the game folder. WolvenKit itself does not have to be opened. Textures are read from the Principled BSDF of each material. The console commands to spawn the items are in the report.
+5. **Mod project:** type a mod name and author. Each garment has its own name, file name and slot; the list has every [Equipment-EX](https://github.com/psiberx/cp2077-equipment-ex) slot. Then click one of these:
 
-   This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. **Build mod project** makes the same files without installing them, so you can open the `.cpmodproj` in WolvenKit.
+   - **Export .archive** makes the `.mesh`, `.xbm` and ArchiveXL item files and packs them. The result is in the `packed` folder of the project.
+   - **Export and install** also copies the mod to the game.
+
+   Textures come from the Principled BSDF of each material. Pictures are used as they are; anything else, such as noise, mixes, mapping or bump, is baked to a texture first.
+
+   This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
    The file formats follow WolvenKit's source code. This step has not been tested with the real WolvenKit.CLI or in the game yet. Items are for female V, and cloth physics still has to be added by hand.
 
