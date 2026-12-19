@@ -6,7 +6,7 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 - Sends dressed Genesis figures from DAZ Studio to Blender, already fitted and weighted
 - Weight painting, pose tests and cloth bones for skirts and dresses
 - Exports `.glb` files for WolvenKit with GarmentSupport and textures
-- Builds a WolvenKit project with `.mesh` and `.xbm` files, textures already connected
+- Builds and installs a complete ArchiveXL item mod through WolvenKit.CLI
 
 Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
 
@@ -24,9 +24,11 @@ Later versions can be installed with the update button in that tab.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
 3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
 4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit. Or let step 5 do that.
-5. **Mod project:** type a mod name and author, set `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and click **Build mod project**. The textures are read from the Principled BSDF of each material. Open the `.cpmodproj` in WolvenKit and add the item files (`.yaml`, `.xl`, `.ent`, `.app`) with the ArchiveXL wizard. Building again only updates the files made by the add-on.
+5. **Mod project:** type a mod name and author, then click **Build and install**. The add-on makes the `.mesh`, `.xbm` and ArchiveXL item files, packs the mod and copies it to the game folder. WolvenKit itself does not have to be opened. Textures are read from the Principled BSDF of each material. The console commands to spawn the items are in the report.
 
-   This step follows WolvenKit's source code and has not been tested with the real program yet.
+   This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. **Build mod project** makes the same files without installing them, so you can open the `.cpmodproj` in WolvenKit.
+
+   The file formats follow WolvenKit's source code. This step has not been tested with the real WolvenKit.CLI or in the game yet. Items are for female V, and cloth physics still has to be added by hand.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.
 

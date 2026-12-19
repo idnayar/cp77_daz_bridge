@@ -11,7 +11,7 @@ Panel:   3D Viewport > press N > "CP77 DAZ" tab.
            clothing already fitted and weighted to V's body.
 3. Tweak   Edit the shape, paint weights, test poses, add cloth bones.
 4. Export  Weights, GarmentSupport and textures are finished and saved with the .glb,
-           or as a complete WolvenKit project with .mesh and .xbm files.
+           or built as a complete mod and installed, without opening WolvenKit.
 
 Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 """
@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 3, 0),
+    "version": (4, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -30,6 +30,7 @@ bl_info = {
 import ast
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -73,7 +74,7 @@ DEFAULTS = {
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
-          "repo", "auto_check", "mod_name", "author", "appearance", "projects")
+          "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files")
 HOME = Path.home()
 
 
@@ -3082,7 +3083,10 @@ def open_project(config):
     parts = [safe_name(p).lower() for p in (author, name) if re.search("[A-Za-z0-9]", p)]
     cli, problem = wolvenkit_cli(saved.get("cli", ""))
     return {"root": root, "parts": parts, "cli": cli, "problem": problem,
-            "appearance": saved.get("appearance", "").strip() or "default", "meshes": []}
+            "appearance": saved.get("appearance", "").strip() or "default",
+            "game": game_folder(saved.get("game", "")) if cli else None,
+            "items": saved.get("item_files", True), "meshes": [], "spawn": [],
+            "notes": [f"No .mesh and .xbm files were made: {problem}"] if problem else []}
 
 
 def in_project(project, kind, *more):
@@ -3267,8 +3271,232 @@ def project_mesh(project, item, glb, container, materials, chunks):
             raise ValueError(f"The materials were not saved in {mesh.name}: {said}")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(mesh, target)
-    project["meshes"].append(game_path(project, target))
+    project["meshes"].append(target)
     return [f"  {target.name}, appearance '{project['appearance']}'"]
+
+
+SLOTS = {  # id: (label, TweakDB base, EquipmentEx slot, component prefix, game file to copy)
+    "INNER": ("Top", "InnerChest", "TorsoInner", "t1", "t1_079_pwa_tshirt__casual.ent"),
+    "OUTER": ("Jacket or dress", "OuterChest", "TorsoOuter", "t2", "t2_002_pwa_vest__puffy.ent"),
+    "LEGS": ("Pants or skirt", "Leg", "LegsInner", "l1", "l1_070_pwa_pants__loose.ent"),
+    "FEET": ("Shoes", "Foot", "Feet", "s1", "s1_063_pwa_shoe__mexican.ent"),
+    "HEAD": ("Hat", "Head", "Head", "h1", "h2_011_pwa_helmet__riot.ent"),
+    "FACE": ("Glasses or mask", "Face", "Mask", "f1", "h1_015_pwa_specs__visor_holo.ent"),
+}
+ROOT_ENTITY = "player_underwear_item.ent"
+APP_FILE = "player_underwear_item_appearances.app"
+
+
+def guess_slot(objects):
+    """Slot from the height of the garment on V's body, in metres."""
+    low, high = np.percentile(pack(objects)[0][:, 2], (2, 98))
+    if high < 0.55:
+        return "FEET"
+    if high < 1.15:
+        return "LEGS"
+    if low > 1.45:
+        return "HEAD"
+    return "OUTER" if low < 0.75 else "INNER"
+
+
+def game_files(project, names):
+    """Files from the game to start from, the same ones as in WolvenKit's item wizard."""
+    folder = config_folder() / "game"
+    folder.mkdir(exist_ok=True)
+
+    def find():
+        return {name: next(folder.rglob(name), None) for name in names}
+
+    if not all(find().values()):
+        if not project["game"]:
+            raise FileNotFoundError("Set the game folder, so the item files can be made.")
+        wanted = [ROOT_ENTITY, APP_FILE, *(slot[4] for slot in SLOTS.values())]
+        _failed, said = run_cli(
+            project["cli"], "unbundle", project["game"] / "archive" / "pc" / "content",
+            "-o", folder, "-r", rf"[\\/]({'|'.join(map(re.escape, wanted))})$")
+        missing = [name for name, path in find().items() if not path]
+        if missing:
+            raise ValueError(f"{missing[0]} could not be read from the game: {said}")
+    return [find()[name] for name in names]
+
+
+def handle(data, content):
+    return {"HandleId": str(max(handle_ids(data), default=-1) + 1), "Data": content}
+
+
+def set_tags(data, tags):
+    mesh = data["Data"]["RootChunk"]
+    schema = (mesh.get("visualTagsSchema") or {}).get("Data")
+    if not schema:
+        mesh["visualTagsSchema"] = handle(data, {"$type": "entVisualTagsSchema"})
+        schema = mesh["visualTagsSchema"]["Data"]
+    schema["visualTags"] = {"$type": "redTagList", "tags": [cname(tag) for tag in tags]}
+
+
+def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appearance):
+    """Fill the five item files. The first three start as copies of game files."""
+    main = root["Data"]["RootChunk"]
+    main["appearances"] = [{
+        "$type": "entTemplateAppearance", "name": cname(f"{uid}_"),
+        "appearanceName": cname(f"{uid}_"), "appearanceResource": resource(paths["app"])}]
+    main["defaultAppearance"] = cname("default")
+    set_tags(root, ["DynamicAppearance"])
+
+    # '&gender=w': male V sees nothing instead of crashing on a missing mesh
+    app["Data"]["RootChunk"]["appearances"] = []
+    app["Data"]["RootChunk"]["appearances"] = [handle(app, {
+        "$type": "appearanceAppearanceDefinition", "name": cname(f"{uid}_&gender=w"),
+        "partsValues": [{"$type": "appearanceAppearancePart",
+                         "resource": {**resource(paths["entity"]), "Flags": "Soft"}}]})]
+
+    main = entity["Data"]["RootChunk"]
+    parts = main.get("components") or []
+    part = next((c for c in parts if c.get("$type") == "entGarmentSkinnedMeshComponent"), None)
+    if not part:
+        raise ValueError("The game file for this slot has an unknown format.")
+    part["name"] = cname(f"{prefix}_{uid}")
+    part["id"] = str(int(hashlib.sha1(uid.encode()).hexdigest()[:15], 16))
+    part["mesh"] = {**resource(mesh), "Flags": "Soft" if dynamic else "Default"}
+    part["meshAppearance"] = cname(appearance)
+    part["chunkMask"], part["isEnabled"] = str(2 ** 64 - 1), 1
+    part["parentTransform"] = handle(entity, {
+        "$type": "entHardTransformBinding", "bindName": cname("root")})
+    main["components"] = [part]
+    part["skinning"] = handle(entity, {"$type": "entSkinningBinding", "bindName": cname("root")})
+    set_tags(entity, [])
+
+    def new_file(chunk):
+        return {"Header": root["Header"], "Data": {
+            **{k: v for k, v in root["Data"].items() if k in ("Version", "BuildVersion")},
+            "RootChunk": chunk, "EmbeddedFiles": []}}
+
+    columns = ["name", "path", "preload"]
+    factory = new_file({
+        "$type": "C2dArray", "compiledData": [[f"{uid}_factory", paths["root"], "true"]],
+        "compiledHeaders": columns, "data": [], "headers": columns})
+    texts = new_file({"$type": "JsonResource", "root": {"HandleId": "0", "Data": {
+        "$type": "localizationPersistenceOnScreenEntries", "entries": [
+            {"$type": "localizationPersistenceOnScreenEntry", "femaleVariant": text,
+             "maleVariant": "", "primaryKey": "0", "secondaryKey": f"{uid}_{key}"}
+            for key, text in (("name", title), ("text", title))]}}})
+    return {"root": root, "app": app, "entity": entity, "factory": factory, "texts": texts}
+
+
+def may_write(project, path):
+    """False when somebody changed the file after the add-on made it."""
+    made = project["root"] / "blender" / "made.json"
+    known = json.loads(made.read_text(encoding="utf-8")) if made.is_file() else {}
+    key = path.relative_to(project["root"]).as_posix()
+    return not path.is_file() or known.get(key) == hashlib.sha1(path.read_bytes()).hexdigest()
+
+
+def mark_made(project, paths):
+    made = project["root"] / "blender" / "made.json"
+    made.parent.mkdir(exist_ok=True)
+    known = json.loads(made.read_text(encoding="utf-8")) if made.is_file() else {}
+    for path in paths:
+        known[path.relative_to(project["root"]).as_posix()] = (
+            hashlib.sha1(path.read_bytes()).hexdigest())
+    made.write_text(json.dumps(known, indent=1), encoding="utf-8")
+
+
+def make_item(project, item, title, slot, meshes):
+    """Everything the game needs to know the garment as an item (ArchiveXL and TweakXL)."""
+    _label, base, outfit, prefix, source = SLOTS[slot]
+    folder = in_project(project, "archive", item)
+    # 'maskini_top' already contains the mod name, so it is not repeated
+    words = [p for p in project["parts"] if not item.startswith(p)]
+    uid = "_".join([*words, item])
+    files = {"root": f"{item}_root.ent", "app": f"{item}.app", "entity": f"{item}_mesh.ent",
+             "factory": f"{item}_factory.csv", "texts": f"{item}_texts.json"}
+    files = {key: folder / name for key, name in files.items()}
+    paths = {key: game_path(project, path) for key, path in files.items()}
+    # Several bodies: ArchiveXL picks the file, and falls back to base_body.
+    mesh, dynamic = meshes[0], len(meshes) > 1
+    if dynamic:
+        spare = folder / f"{item}_base_body.mesh"
+        if not any(m.name == spare.name for m in meshes):
+            shutil.copy2(meshes[0], spare)
+        mesh = "*" + game_path(project, folder / f"{item}_{{body}}.mesh")
+    else:
+        mesh = game_path(project, mesh)
+
+    sources = game_files(project, (ROOT_ENTITY, APP_FILE, source))
+    with tempfile.TemporaryDirectory(prefix="cp77_item_") as work:
+        work = Path(work)
+        _failed, said = run_cli(project["cli"], "convert", "serialize", *sources, "-o", work)
+        texts = [work / f"{path.name}.json" for path in sources]
+        if not all(path.is_file() for path in texts):
+            raise ValueError(f"The game files could not be opened: {said}")
+        data = item_data(*(json.loads(p.read_text(encoding="utf-8-sig")) for p in texts),
+                         paths, uid, title, prefix, mesh, dynamic, project["appearance"])
+        out = work / "out"
+        out.mkdir()
+        for key, content in data.items():
+            (work / f"{files[key].name}.json").write_text(json.dumps(content), encoding="utf-8")
+        _failed, said = run_cli(project["cli"], "convert", "deserialize",
+                                *(work / f"{path.name}.json" for path in files.values()),
+                                "-o", out)
+        for path in files.values():
+            made = out / path.name
+            if not made.is_file() or not made.stat().st_size:
+                raise ValueError(f"{path.name} was not created: {said}")
+        tweaks = project["root"] / "source" / "resources"
+        files["yaml"] = tweaks / "r6" / "tweaks" / project["parts"][0] / f"{uid}.yaml"
+        files["xl"] = tweaks / f"{uid}.archive.xl"
+        (out / files["yaml"].name).write_text(f"""Items.{uid}:
+  $base: Items.Generic{base}Clothing
+  entityName: {uid}_factory
+  appearanceName: {uid}_!{project["appearance"]}
+  displayName: LocKey#{uid}_name
+  localizedDescription: LocKey#{uid}_text
+  quality: Quality.Legendary
+  appearanceSuffixes: []
+  statModifiers:
+    - !append Quality.IconicItem
+    - !append Character.ScaleToPlayerLevel
+  statModifierGroups:
+    - !append-once Items.IconicQualityRandomization
+  placementSlots:
+    - !append-once OutfitSlots.{outfit}
+""", encoding="utf-8")
+        (out / files["xl"].name).write_text(f"""factories:
+  - {paths["factory"]}
+localization:
+  onscreens:
+    en-us: {paths["texts"]}
+""", encoding="utf-8")
+        kept, written = [], []
+        for path in files.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if may_write(project, path):
+                shutil.copy2(out / path.name, path)
+                written.append(path)
+            else:
+                kept.append(path.name)
+    mark_made(project, written)
+    project["spawn"].append(f'Game.AddToInventory("Items.{uid}")')
+    return [f"  item Items.{uid}, slot: {SLOTS[slot][0]}",
+            *([f"  kept your own changes in {', '.join(kept)}"] if kept else [])]
+
+
+def install_mod(project):
+    """Pack the project with WolvenKit.CLI and copy the result to the game."""
+    if not project["cli"] or not project["game"]:
+        raise ValueError("Set WolvenKit.CLI.exe and the game folder to install the mod.")
+    _failed, said = run_cli(project["cli"], "build", project["root"])
+    packed = project["root"] / "packed"
+    if not any(packed.glob("archive/pc/mod/*.archive")):
+        raise ValueError(f"The mod could not be packed: {said}")
+    files = [path for path in packed.rglob("*") if path.is_file()]
+    for path in files:
+        target = project["game"] / path.relative_to(packed)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(path, target)
+        except PermissionError:
+            raise ValueError(f"{target.name} is in use. Close the game and try again.") from None
+    return [path.relative_to(packed).as_posix() for path in files]
 
 
 def open_item(item, fix, body, key, options):
@@ -3319,6 +3547,10 @@ def finish_item(garment, body, config, folder, project=None):
         saved, notes = export_textures(objects, target / "textures", int(options["texture_size"]))
         lines.append(f"  {saved} textures")
         lines += [f"  {line}" for line in notes if "missing" in line or "transparency" in line]
+    if project:
+        title = garment.get("cp77_item") or name
+        slot = garment.cp77_slot if garment.cp77_slot != "AUTO" else guess_slot(objects)
+        project["meshes"] = []
     outputs = [(profile["code"], garment, body, profile["template"])]
     if options["all_bodies"]:
         for other_key, other in config["bodies"].items():
@@ -3358,6 +3590,16 @@ def finish_item(garment, body, config, folder, project=None):
         result = import_mesh(config, template, path)
         if result:
             lines.append(result)
+    if project and garment.get("cp77_drape"):
+        lines.append("  moving cloth: add the entAnimatedComponent of the cloth rig to the "
+                     "_mesh.ent file in WolvenKit")
+    if project and good and project["cli"] and project["items"]:
+        try:
+            lines += make_item(project, name, title.replace("_", " "), slot, project["meshes"])
+        except FileNotFoundError as error:  # no game folder: the meshes are still useful
+            project["notes"].append(str(error))
+    elif project:
+        lines += [f"  mesh: {game_path(project, path)}" for path in project["meshes"]]
     return lines, good
 
 
@@ -3716,6 +3958,10 @@ def saved_props():
             name="Projects folder", subtype="DIR_PATH",
             description="Where WolvenKit projects are stored. "
                         "Empty = 'WolvenKit projects' in the output folder"),
+        "item_files": BoolProperty(
+            name="Make item files", default=True,
+            description="Also make the .ent, .app, .csv, .json, .yaml and .xl files. Turn off if "
+                        "you made them yourself in WolvenKit"),
         "cli": StringProperty(
             name="WolvenKit.CLI.exe", subtype="FILE_PATH",
             description="Optional. Reads and writes .mesh files without opening WolvenKit"),
@@ -4090,30 +4336,46 @@ class CP77_OT_bridge_finish(ExportOperator, bpy.types.Operator):
 class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.build"
     bl_label = "Build mod project"
-    bl_description = ("Make a WolvenKit project with the .mesh and .xbm files of every visible "
-                      "garment. Textures come from the Principled BSDF. Building again updates "
-                      "those files and leaves the rest of the project alone")
+    bl_description = ("Make a WolvenKit project with all visible garments. Textures come from the "
+                      "Principled BSDF. Building again updates the files made by the add-on and "
+                      "keeps files that you changed")
+
+    install: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.install:
+            return ("Build the mod, pack it with WolvenKit.CLI and copy it to the game folder. "
+                    "Close the game first")
+        return cls.bl_description
 
     def work(self, _context, settings):
         garments, config = self.garments(settings), read_config()
         project = open_project(config)
         _raw, lines, done, failed = finish_all(garments, settings.body, config, project)
-        if project["cli"]:
-            lines += ["", "Mesh paths for your item files:",
-                      *[f"  {path}" for path in project["meshes"]]]
-        else:
-            lines += ["", f"No .mesh and .xbm files were made: {project['problem']}"]
+        lines += ["", *project["notes"][:1]]
+        if self.install and not failed and not project["notes"]:
+            try:
+                lines += ["Installed in the game:",
+                          *[f"  {name}" for name in install_mod(project)]]
+            except (ValueError, OSError) as error:
+                project["notes"].append(f"Not installed: {error}")
+                lines.append(project["notes"][0])
+        if project["spawn"]:
+            lines += ["", "Cyber Engine Tweaks console:",
+                      *[f"  {line}" for line in project["spawn"]]]
         folder = project["root"] / "blender"  # outside 'source', so it is never packed
         folder.mkdir(exist_ok=True)
         write_report(folder, lines, done, failed)
         show_report("Mod project", lines)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
-        open_folder(project["root"])
         if failed:
             raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
-        if not project["cli"]:
-            raise ValueError("Folders, .glb and .png are ready, but not the .mesh and .xbm files: "
-                             + project["problem"])
+        if project["notes"]:
+            raise ValueError(project["notes"][0])
+        if self.install:
+            return f"{done} garments installed. The console commands are in the report"
+        open_folder(project["root"])
         return f"{done} garments are in the project {project['root']}"
 
 
@@ -4391,14 +4653,42 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("mod_name", "author", "appearance", "projects"):
+        for name in ("mod_name", "author"):
             layout.prop(s, name)
+        garments = [c for c in bpy.data.collections if c.get("cp77_auto") and not c.hide_viewport]
+        if garments and s.item_files:
+            box = layout.box()
+            box.label(text="Slot in the game")
+            for garment in garments:
+                box.prop(garment, "cp77_slot", text=garment.get("cp77_item", garment.name))
         if not wolvenkit_cli(s.cli)[0]:
-            layout.label(text="Needed for .mesh and .xbm files:", icon="ERROR")
+            layout.label(text="WolvenKit.CLI is needed:", icon="ERROR")
             layout.prop(s, "cli")
-        row = layout.row()
-        row.scale_y = 1.5
-        row.operator("cp77bridge.build", icon="PACKAGE")
+        column = layout.column()
+        column.scale_y = 1.5
+        column.operator("cp77bridge.build", text="Build and install", icon="PLAY").install = True
+        column.operator("cp77bridge.build", icon="PACKAGE").install = False
+
+
+class CP77_PT_bridge_project_more(BridgePanel, bpy.types.Panel):
+    bl_label = "Project settings"
+    bl_idname = "CP77_PT_bridge_project_more"
+    bl_parent_id = "CP77_PT_bridge_project"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        s, layout = context.scene.cp77_bridge, self.layout
+        for name in ("item_files", "appearance", "projects", "cli", "game"):
+            layout.prop(s, name)
+
+
+class CP77_PT_bridge_credits(BridgePanel, bpy.types.Panel):
+    bl_label = "Credits"
+    bl_idname = "CP77_PT_bridge_credits"
+    bl_options = {"HIDE_HEADER"}
+
+    def draw(self, _context):
+        layout = self.layout
         draw_credits(layout)
 
 
@@ -4411,6 +4701,9 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.cp77_bridge = PointerProperty(type=CP77BridgeSettings)
+    bpy.types.Collection.cp77_slot = EnumProperty(name="Slot", items=[
+        ("AUTO", "Automatic", "Chosen from the height of the garment"),
+        *((key, slot[0], "") for key, slot in SLOTS.items())])
     bpy.app.handlers.load_post.append(on_load)
     bpy.app.timers.register(first_load, first_interval=0.1)
 
@@ -4419,6 +4712,7 @@ def unregister():
     if on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(on_load)
     del bpy.types.Scene.cp77_bridge
+    del bpy.types.Collection.cp77_slot
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
 
