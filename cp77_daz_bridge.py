@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 4, 0),
+    "version": (4, 4, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1371,6 +1371,130 @@ def clean_layers(mesh):
         mesh.color_attributes.remove(mesh.color_attributes[name])
 
 
+def crumpled(rest, moved, faces):
+    """Vertices where the fabric got creases or was torn apart, compared with rest."""
+    pairs = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    owner = np.tile(np.arange(len(faces)), 3)
+    order = np.lexsort((pairs[:, 1], pairs[:, 0]))
+    pairs, owner = pairs[order], owner[order]
+    twin = np.flatnonzero((pairs[1:] == pairs[:-1]).all(1))
+
+    def bend(co):  # cosine between the two faces at each shared edge
+        a, b, c = (co[faces[:, k]] for k in range(3))
+        flat = unit(np.cross(b - a, c - a))
+        return (flat[owner[twin]] * flat[owner[twin + 1]]).sum(1)
+
+    before, after = (np.linalg.norm(co[pairs[:, 0]] - co[pairs[:, 1]], axis=1)
+                     for co in (rest, moved))
+    # tiny edges change length easily without being visible
+    torn = (after > 2.2 * before) & (after - before > 0.002)
+    creased = twin[np.degrees(np.arccos(np.clip(bend(moved), -1, 1)))
+                   - np.degrees(np.arccos(np.clip(bend(rest), -1, 1))) > 40]
+    bad = np.zeros(len(rest), dtype=bool)
+    bad[pairs[torn].ravel()] = True
+    bad[pairs[creased].ravel()] = True
+    return bad
+
+
+def calm(rest, moved, tris, body=None):
+    """Smooth the movement where it crumpled the fabric. Returns (positions, vertices changed).
+
+    The shape of the fabric comes from rest, so seams and folds that belong there stay.
+    Each damaged spot is judged on its own and only changed when that removes the creases
+    and does not push the fabric into the body.
+    """
+    first, inverse = weld(rest)
+    faces = inverse[tris]
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
+                  & (faces[:, 2] != faces[:, 0])]
+    edges = unique_edges(faces)
+    if not len(edges):
+        return moved, 0
+    start = rest[first]
+    move = np.stack([np.bincount(inverse, (moved - rest)[:, k]) for k in range(3)], axis=1)
+    move /= np.bincount(inverse)[:, None]
+    changed = np.zeros(len(start), dtype=bool)
+    step = np.median(np.linalg.norm(start[edges[:, 0]] - start[edges[:, 1]], axis=1))
+    bad = crumpled(start, start + move, faces)
+    for reach in (0.006, 0.012, 0.025, 0.04):
+        if not bad.any():
+            break
+        area = bad.copy()
+        for _ in range(int(np.clip(reach / max(step, 1e-4), 1, 40))):
+            area[edges[area[edges].any(1)].ravel()] = True
+        spot = connected(len(start), edges[area[edges].all(1)])
+        trial = fill_smooth(move, edges, area)
+        still = crumpled(start, start + trial, faces)
+        # a new crease just outside the spot counts too
+        halo = spot.copy()
+        for side, other in ((0, 1), (1, 0)):
+            rim = area[edges[:, side]] & ~area[edges[:, other]]
+            halo[edges[rim, other]] = spot[edges[rim, side]]
+        old = np.bincount(halo[bad], minlength=len(start))
+        new = np.bincount(halo[still], minlength=len(start))
+        good = area & (new[spot] <= 0.3 * old[spot])
+        if body and good.any():
+            where = np.flatnonzero(good)
+            deep, deeper = np.zeros(len(start)), np.zeros(len(start))
+            for depth, shift in ((deep, move), (deeper, trial)):
+                np.maximum.at(depth, spot[where],
+                              -body.signed(start[where] + shift[where])[0])
+            good &= deeper[spot] <= np.maximum(deep[spot], 0.006)
+        move[good] = trial[good]
+        changed |= good
+        bad = crumpled(start, start + move, faces)
+    if not changed.any():
+        return moved, 0
+    result = moved.copy()
+    touched = changed[inverse]
+    result[touched] = rest[touched] + move[inverse][touched]
+    return result, int(changed.sum())
+
+
+def connected(count, edges):
+    """Label per vertex: the lowest vertex number it is connected to."""
+    label = np.arange(count)
+    while len(edges):
+        low = np.minimum(label[edges[:, 0]], label[edges[:, 1]])
+        before = label.copy()
+        np.minimum.at(label, edges[:, 0], low)
+        np.minimum.at(label, edges[:, 1], low)
+        label = label[label]
+        if (label == before).all():
+            break
+    return label
+
+
+def fill_smooth(values, edges, area, rounds=600):
+    """Replace the values inside an area by a smooth transition between its borders."""
+    inner = edges[area[edges].any(1)]
+    nodes, local = np.unique(inner, return_inverse=True)
+    local = local.reshape(-1, 2)
+    i = np.concatenate([local[:, 0], local[:, 1]])
+    j = np.concatenate([local[:, 1], local[:, 0]])
+    free = area[nodes]
+    if free.all():  # no border left: use the average movement
+        out = values.copy()
+        out[nodes] = np.median(values[nodes], axis=0)
+        return out
+    degree = np.bincount(i, minlength=len(nodes))[:, None]
+    now = values[nodes].copy()
+    now[free] = np.median(now[~free], axis=0)
+    previous = now.copy()
+    for number in range(rounds):
+        mean = np.stack([np.bincount(i, now[j, k], minlength=len(nodes))
+                         for k in range(3)], axis=1) / degree
+        pace = min(0.97, number / (number + 3))  # momentum: converges in far fewer rounds
+        after = now.copy()
+        after[free] = (mean + pace * (now - previous) * 0.9)[free]
+        previous, now = now, after
+        if np.abs(now - previous).max() < 1e-6:
+            break
+    out = values.copy()
+    out[nodes] = now
+    return out
+
+
 def push_out(co, tris, body, gap, rounds=10, depth=0.02):
     """Move clothing that pokes slightly through the skin out again (up to depth)."""
     first, inverse = weld(co)
@@ -1384,7 +1508,13 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
         short = np.where(distance > -depth, np.maximum(gap - distance, 0), 0)
         if short.max(initial=0) < 1e-5:
             break
-        push = samples.to_vertices(normal * short[:, None], short)
+        # Between two skin surfaces that face each other, such as the buttocks, the skin
+        # normals fight. Their average points out of the gap.
+        steady = unit(smooth(normal[:len(start)], edges, 8))
+        steady = np.concatenate([steady, unit(steady[edges].mean(1)), unit(steady[faces].mean(1))])
+        along = (steady * normal).sum(1)
+        away = steady * (short / np.maximum(along, 0.5))[:, None]
+        push = samples.to_vertices(away, short)
         if n < rounds - 2:
             spread = smooth(push, edges, 2)
             longer = np.linalg.norm(spread, axis=1) > np.linalg.norm(push, axis=1)
@@ -1673,6 +1803,7 @@ def convert_garments(objects, body_collection, settings):
     left = 0
     if settings["push"]:
         pushed, left = push_out(co, tris, body, settings["gap"])
+        pushed, _changed = calm(co, pushed, tris, body)
         move_garment(parts_made, parts, pushed - co)
         co = pushed
     set_weights(parts_made, parts,
@@ -1965,7 +2096,11 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
     after = count(delta)
     if sum(after.values()) >= sum(before.values()):
         return before, before, 0.0
-    move_garment(objects, parts, delta[inverse])
+    settled, changed = calm(co, co + delta[inverse], tris, skin.surface)
+    if changed:
+        delta = settled[first] - start
+        after = count(delta)
+    move_garment(objects, parts, settled - co)
     return before, after, float(np.linalg.norm(delta, axis=1).max())
 
 
@@ -2432,14 +2567,18 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oShape && oShape.inherits("DzFacetShape") ? oObject : null;
     }
 
-    function writeVertices(oFile, oGeom) {
+    function vertexText(oGeom) {
         var i, v, aLines = [];
         var nCount = oGeom.getNumVertices();
         for (i = 0; i < nCount; i++) {
             v = oGeom.getVertex(i);
             aLines.push(v.x + "," + v.y + "," + v.z);
         }
-        oFile.writeLine("\"vertices\":[" + aLines.join(",\n") + "]");
+        return "[" + aLines.join(",\n") + "]";
+    }
+
+    function writeVertices(oFile, oGeom) {
+        oFile.writeLine("\"vertices\":" + vertexText(oGeom));
     }
 
     function baseGeometry(oNode, oObject) {
@@ -2483,7 +2622,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             sColor + "}" + sEnd);
     }
 
-    function writeItem(oFile, oNode, sEnd) {
+    function writeItem(oFile, oNode, sBase, sEnd) {
         var i, uv, f, bQuad;
         var oObject = meshOf(oNode);
         var oGeom = baseGeometry(oNode, oObject);
@@ -2509,6 +2648,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 [f.uvwIdx1, f.uvwIdx2, f.uvwIdx3].join(",") + (bQuad ? "," + f.uvwIdx4 : "") + "]");
         }
         oFile.writeLine("\"faces\":[" + aFaces.join(",\n") + "],");
+        oFile.writeLine("\"base\":" + sBase + ",");
         writeVertices(oFile, oGeom);
         oFile.writeLine("}" + sEnd);
     }
@@ -2540,7 +2680,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     function send(aRestore) {
         var i, oNode, oObject, oFigure = null, oMorph = null;
-        var aAll = [], aPicked = [], aItems, aPose = [], lBones, sJob, oFile, oStart;
+        var aAll = [], aPicked = [], aBase = [], aItems, aPose = [], lBones, sJob, oFile, oStart;
 
         function setFor(oControl, nValue) {
             if (oControl && Math.abs(oControl.getValue() - nValue) > 0.0001) {
@@ -2607,6 +2747,11 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             setFor(aPose[i].getZPosControl(), 0);
         }
         setFor(oFigure.getScaleControl(), 1);
+        // The clothing as it looks on plain Genesis: the reference to repair creases with.
+        setFor(oMorph.getValueChannel(), 0);
+        for (i = 0; i < aItems.length; i++) {
+            aBase.push(vertexText(baseGeometry(aItems[i], meshOf(aItems[i]))));
+        }
         setFor(oMorph.getValueChannel(), 1);
 
         // ---- write the job
@@ -2622,7 +2767,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         writeVertices(oFile, baseGeometry(oFigure, oObject));
         oFile.writeLine("},\"items\":[");
         for (i = 0; i < aItems.length; i++) {
-            writeItem(oFile, aItems[i], i < aItems.length - 1 ? "," : "");
+            writeItem(oFile, aItems[i], aBase[i], i < aItems.length - 1 ? "," : "");
         }
         oFile.writeLine("]}");
         oFile.close();
@@ -2949,7 +3094,7 @@ def decode(value):
     return unquote(value)
 
 
-def build_item(item, fix):
+def build_item(item, fix, body=None):
     """Blender object from one garment sent by DAZ, facing -Y."""
     label = decode(item["label"])
     mesh = bpy.data.meshes.new(label)
@@ -2965,7 +3110,13 @@ def build_item(item, fix):
         corners += face[1 + size:]
     if not faces:
         raise ValueError(f"{label}: has no surface.")
-    mesh.from_pydata(fix(co).tolist(), [], faces)
+    co = fix(co)
+    base = np.array(item.get("base", ()), dtype=float).reshape(-1, 3)
+    if len(base) == len(co):
+        tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
+        co, repaired = calm(daz_to_blender(base), co, tris, body)
+        mesh["cp77_repaired"] = repaired
+    mesh.from_pydata(co.tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
     layer = mesh.uv_layers.new(name="UVMap")
     if len(uvs):
@@ -3501,8 +3652,10 @@ def install_mod(project):
 
 def open_item(item, fix, body, key, options):
     """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
-    obj = build_item(item, fix)
-    name = safe_name(obj.name)
+    turn = facing_turn(cyberpunk_joints(body))
+    skin, tris = body_geometry(body)
+    obj = build_item(item, fix, Surface(skin @ turn.T, tris))
+    name, repaired = safe_name(obj.name), obj.data.get("cp77_repaired")
     garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
     garment["cp77_auto"] = True
@@ -3513,6 +3666,11 @@ def open_item(item, fix, body, key, options):
     lines = [f"  {info['parts']} submeshes, {info['after']} vertices, "
              f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
              f"(was {sum(before.values())})"]
+    if repaired:
+        lines.append(f"  {repaired} vertices were crumpled by the morph and have been smoothed")
+    elif repaired is None:
+        lines.append("  Sent with an older script: creases cannot be repaired. "
+                     "Send it again from DAZ Studio")
     return garment, lines
 
 
