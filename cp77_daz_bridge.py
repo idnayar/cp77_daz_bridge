@@ -10,7 +10,8 @@ Panel:   3D Viewport > press N > "CP77 DAZ" tab.
 2. Open    Dress Genesis in DAZ Studio and run that script. Blender opens with the
            clothing already fitted and weighted to V's body.
 3. Tweak   Edit the shape, paint weights, test poses, add cloth bones.
-4. Export  Weights, GarmentSupport and textures are finished and saved with the .glb.
+4. Export  Weights, GarmentSupport and textures are finished and saved with the .glb,
+           or as a complete WolvenKit project with .mesh and .xbm files.
 
 Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 """
@@ -18,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 2, 0),
+    "version": (4, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -42,6 +43,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote, unquote
+from xml.sax.saxutils import escape
 
 import bmesh
 import bpy
@@ -71,7 +73,7 @@ DEFAULTS = {
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
-          "repo", "auto_check")
+          "repo", "auto_check", "mod_name", "author", "appearance", "projects")
 HOME = Path.home()
 
 
@@ -2052,19 +2054,64 @@ def socket_channel(link):
     return None
 
 
+def picture_behind(socket):
+    """The image that feeds a socket, as (image, channel or None, inverted)."""
+    todo, seen = [(socket, None, False)], set()
+    while todo:
+        current, part, flip = todo.pop(0)
+        for link in current.links:
+            node = link.from_node
+            if node in seen:
+                continue
+            seen.add(node)
+            if node.type == "TEX_IMAGE":
+                if node.image:
+                    return node.image, 3 if link.from_socket.name == "Alpha" else part, flip
+                continue
+            if node.type in {"SEPARATE_COLOR", "SEPRGB"} and link.from_socket.name[0] in "RGB":
+                part = "RGB".index(link.from_socket.name[0])
+            # colour inputs first, so a Mix node gives its picture and not its mask
+            todo += [(s, part, flip != (node.type == "INVERT"))
+                     for s in sorted(node.inputs, key=lambda s: s.type != "RGBA")]
+    return None
+
+
+def principled(material):
+    nodes = material.node_tree.nodes if getattr(material, "node_tree", None) else ()
+    found = [n for n in nodes if n.type == "BSDF_PRINCIPLED"]
+    return next((n for n in found if n.outputs[0].links), found[0] if found else None)
+
+
 def material_textures(material):
-    """Channel -> image. Follow the node links first, then guess from file names."""
+    """Channel -> (image, colour channel, inverted), read from the Principled BSDF."""
+    found, shader = {}, principled(material)
+    if shader:
+        for channel, socket in (("BaseColor", "Base Color"), ("Roughness", "Roughness"),
+                                ("Metalness", "Metallic"), ("Opacity", "Alpha")):
+            found[channel] = picture_behind(shader.inputs[socket])
+        links = shader.inputs["Normal"].links
+        while links:
+            node = links[0].from_node
+            links = ()
+            if node.type == "BUMP":
+                found["Bump"] = picture_behind(node.inputs["Height"])
+                links = node.inputs["Normal"].links
+            elif node.type == "NORMAL_MAP":
+                found["Normal"] = picture_behind(node.inputs["Color"])
+            elif node.type == "TEX_IMAGE" and node.image:
+                found["Normal"] = (node.image, None, False)
+        found = {channel: picture for channel, picture in found.items() if picture}
+    return found or {c: (image, None, False) for c, image in guessed_textures(material).items()}
+
+
+def guessed_textures(material):
+    """For materials without a Principled BSDF: follow the links, then guess from file names."""
     found, unsure = {}, []
     for channel, path in json.loads(material.get("cp77_maps", "{}")).items():
         if Path(path).is_file():
-            image = bpy.data.images.load(path, check_existing=True)
-            if channel != "BaseColor":
-                image.colorspace_settings.name = "Non-Color"
-            found[channel] = image
-    if found:
-        return found
+            found[channel] = load_picture(path, channel)
     tree = getattr(material, "node_tree", None)
-    if not tree:
+    if found or not tree:
         return found
     for node in tree.nodes:
         if node.type != "TEX_IMAGE" or not node.image:
@@ -2094,37 +2141,106 @@ def material_textures(material):
     return found
 
 
-def save_texture(image, path, size, flip_green):
+def load_picture(path, channel):
+    image = bpy.data.images.load(path, check_existing=True)
+    if channel != "BaseColor":
+        image.colorspace_settings.name = "Non-Color"
+    return image
+
+
+def show_textures(material, maps, color=None):
+    """Connect the DAZ textures to a Principled BSDF, where they can be seen and replaced."""
+    material.use_nodes = True
+    tree, shader = material.node_tree, principled(material)
+
+    def add(kind, height, target=None, output=0):
+        node = tree.nodes.new(kind)
+        node.location = (shader.location.x - (600 if kind == "ShaderNodeTexImage" else 250), height)
+        if target:
+            tree.links.new(node.outputs[output], target)
+        return node
+
+    inputs = shader.inputs
+    if color:
+        inputs["Base Color"].default_value = (*(linear(c) for c in color), 1)
+    normal = inputs["Normal"]
+    for row, channel in enumerate(("BaseColor", "Metalness", "Roughness", "Opacity",
+                                   "Bump", "Normal")):
+        if channel not in maps or not Path(maps[channel]).is_file():
+            continue
+        height = 300 - 280 * row
+        if channel == "Bump":
+            node = add("ShaderNodeBump", height, normal)
+            node.inputs["Strength"].default_value = 0.2
+            target, normal = node.inputs["Height"], node.inputs["Normal"]
+        elif channel == "Normal":
+            target = add("ShaderNodeNormalMap", height, normal).inputs["Color"]
+        else:
+            target = inputs[{"BaseColor": "Base Color", "Metalness": "Metallic",
+                             "Opacity": "Alpha"}.get(channel, channel)]
+        add("ShaderNodeTexImage", height, target).image = load_picture(maps[channel], channel)
+
+
+def linear(value):
+    return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+
+def srgb(value):
+    value = np.clip(value, 0, 1)
+    return np.where(value <= 0.0031308, value * 12.92, 1.055 * value ** (1 / 2.4) - 0.055)
+
+
+def read_picture(picture, size=2048, exact=None, color=False):
+    """Pixels (height, width, 4) of one picture from material_textures, or None."""
+    image, part, flip = picture
     copy = image.copy()
     try:
-        width, height = copy.size
-        if not width or not height:
-            return False
+        if not copy.size[0] or not copy.size[1]:
+            return None
         # WolvenKit rejects odd sizes; powers of two work with every compression.
-        wanted = [min(size, 2 ** round(np.log2(side))) for side in (width, height)]
-        if wanted != [width, height]:
+        wanted = exact or [min(size, 2 ** round(np.log2(side))) for side in copy.size]
+        if list(wanted) != list(copy.size):
             copy.scale(*wanted)
-        width, height = copy.size
-        pixels = np.empty(width * height * 4, dtype=np.float32)
+        pixels = np.empty(copy.size[0] * copy.size[1] * 4, dtype=np.float32)
         copy.pixels.foreach_get(pixels)
-        if flip_green:
-            pixels[1::4] = 1 - pixels[1::4]
-        out = bpy.data.images.new("cp77_tex", width, height, alpha=True)
-        try:
-            out.colorspace_settings.name = copy.colorspace_settings.name
-            out.pixels.foreach_set(pixels)
-            out.file_format = "PNG"
-            out.filepath_raw = str(path)
-            out.save()
-        finally:
-            bpy.data.images.remove(out)
-        return True
+        pixels = pixels.reshape(copy.size[1], copy.size[0], 4)
+        if color and copy.is_float:
+            pixels[..., :3] = srgb(pixels[..., :3])
     finally:
         bpy.data.images.remove(copy)
+    if part is not None:
+        pixels[..., :3] = pixels[..., part, None]
+        pixels[..., 3] = 1
+    if flip:
+        pixels[..., :3] = 1 - pixels[..., :3]
+    return pixels
+
+
+def write_picture(pixels, path, color=False):
+    height, width = pixels.shape[:2]
+    out = bpy.data.images.new("cp77_tex", width, height, alpha=True)
+    try:
+        out.colorspace_settings.name = "sRGB" if color else "Non-Color"
+        out.pixels.foreach_set(np.ascontiguousarray(pixels, dtype=np.float32).ravel())
+        out.file_format = "PNG"
+        out.filepath_raw = str(path)
+        out.save()
+    finally:
+        bpy.data.images.remove(out)
+
+
+def save_texture(picture, path, size, channel):
+    pixels = read_picture(picture, size, color=channel == "BaseColor")
+    if pixels is None:
+        return False
+    if channel == "Normal":
+        pixels[..., 1] = 1 - pixels[..., 1]  # Cyberpunk uses DirectX normals, DAZ OpenGL
+    write_picture(pixels, path, channel == "BaseColor")
+    return True
 
 
 def export_textures(objects, folder, size):
-    """Save the textures of each material. Cyberpunk uses DirectX normals, DAZ OpenGL."""
+    """Save the textures of each material."""
     folder.mkdir(parents=True, exist_ok=True)
     lines, done, saved = [], set(), 0
     for obj in objects:
@@ -2136,13 +2252,13 @@ def export_textures(objects, folder, size):
             label = material.get("cp77_name", material.name)
             name = safe_name(label)
             lines.append(f"[{label}]")
-            for channel, image in sorted(textures.items()):
+            for channel, picture in sorted(textures.items()):
                 path = folder / f"{name}_{channel}.png"
-                if save_texture(image, path, size, channel == "Normal"):
+                if save_texture(picture, path, size, channel):
                     saved += 1
                     lines.append(f"  {channel}: {path.name}")
                 else:
-                    lines.append(f"  {channel}: COULD NOT BE READ ({image.name})")
+                    lines.append(f"  {channel}: COULD NOT BE READ ({picture[0].name})")
             missing = [c for c in ("BaseColor", "Normal", "Roughness") if c not in textures]
             if missing:
                 lines.append(f"  missing: {', '.join(missing)}")
@@ -2339,7 +2455,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function writeMaterial(oFile, oShape, sName, sEnd) {
-        var i, oProperty, oTexture, aMaps = [];
+        var i, oProperty, oTexture, oColor, sColor = "", aMaps = [];
         var oMaterial = oShape.findMaterial(sName);
         for (i = 0; oMaterial && i < oMaterial.getNumProperties(); i++) {
             oProperty = oMaterial.getProperty(i);
@@ -2349,11 +2465,21 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             } else if (oProperty.inherits("DzNumericProperty") && oProperty.isMapped()) {
                 oTexture = oProperty.getMapValue();
             }
+            if (!sColor && /^(diffuse|base) color$/i.test(oProperty.getLabel())) {
+                try {
+                    oColor = oProperty.getColorValue();
+                    sColor = ",\"color\":[" + [oColor.red, oColor.green, oColor.blue].join(",") + "]";
+                    sColor = /^[^a-z]*color[^a-z]*$/.test(sColor) ? sColor : "";
+                } catch (oError) {
+                    sColor = "";
+                }
+            }
             if (oTexture && oTexture.getFilename()) {
                 aMaps.push(text(oProperty.getLabel()) + ":" + text(oTexture.getFilename()));
             }
         }
-        oFile.writeLine("{\"name\":" + text(sName) + ",\"maps\":{" + aMaps.join(",") + "}}" + sEnd);
+        oFile.writeLine("{\"name\":" + text(sName) + ",\"maps\":{" + aMaps.join(",") + "}" +
+            sColor + "}" + sEnd);
     }
 
     function writeItem(oFile, oNode, sEnd) {
@@ -2851,7 +2977,7 @@ def build_item(item, fix):
             match = next((v for word in words for k, v in maps.items() if word in k), None)
             if match:
                 chosen[channel] = match
-        material["cp77_maps"] = json.dumps(chosen)
+        show_textures(material, chosen, [c / 255 for c in entry.get("color", ())])
         material["cp77_name"] = decode(entry["name"])  # without Blender's .001 suffix
         mesh.materials.append(material)
     if mesh.materials:
@@ -2904,14 +3030,245 @@ def import_mesh(config, template, glb):
     mesh = glb.with_suffix(".mesh")
     shutil.copy2(template, mesh)
     before = mesh.read_bytes()
-    run = subprocess.run(
-        [str(cli), "import", str(glb), "-o", str(glb.parent), "--keep"],
-        capture_output=True, text=True, errors="replace", check=False)
-    if run.returncode or mesh.read_bytes() == before:
+    failed, said = run_cli(cli, "import", glb, "-o", glb.parent, "--keep")
+    if failed or mesh.read_bytes() == before:
         mesh.unlink()
-        tail = (run.stdout + run.stderr).strip().splitlines()[-1:] or ["no message"]
-        return f"  .mesh was not created automatically: {tail[0][:200]}"
+        return f"  .mesh was not created automatically: {said}"
     return f"  {mesh.name}"
+
+
+def run_cli(cli, *arguments, **settings):
+    """Run WolvenKit.CLI. Returns (failed, last message)."""
+    run = subprocess.run(
+        [str(cli), *map(str, arguments)], capture_output=True, text=True, errors="replace",
+        check=False, env={**os.environ, **settings},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    said = [line.strip() for line in (run.stdout + run.stderr).splitlines() if line.strip()]
+    wrong = [line for line in said if "error" in line.lower() or "failed" in line.lower()]
+    return run.returncode != 0, (wrong or said[-1:] or ["no message"])[0][:200]
+
+
+# ------------------------------------------------------------ WolvenKit project
+
+SHADER = "engine\\materials\\metal_base.remt"
+MOD_TEXTURES = {  # channel -> (file suffix, texture group, raw format, compression, sRGB)
+    "BaseColor": ("d", "TEXG_Generic_Color", "TRF_TrueColor", "TCM_QualityColor", "true"),
+    "Normal": ("n", "TEXG_Generic_Normal", "TRF_TrueColor", "TCM_Normalmap", "false"),
+    "Roughness": ("r", "TEXG_Generic_Grayscale", "TRF_Grayscale", "TCM_QualityR", "false"),
+    "Metalness": ("m", "TEXG_Generic_Grayscale", "TRF_Grayscale", "TCM_QualityR", "false"),
+}
+
+
+def projects_folder(config):
+    return Path(config["settings"].get("projects") or output_folder(config) / "WolvenKit projects")
+
+
+def open_project(config):
+    """Create the project folders, or add to a project that already exists."""
+    saved = config["settings"]
+    name, author = saved.get("mod_name", "").strip(), saved.get("author", "").strip()
+    if not re.search("[A-Za-z0-9]", name):
+        raise ValueError("Type a mod name first (letters and digits).")
+    root = projects_folder(config) / safe_name(name)
+    for part in ("archive", "raw", "resources"):
+        (root / "source" / part).mkdir(parents=True, exist_ok=True)
+    if not any(root.glob("*.cpmodproj")):
+        tags = {"Name": safe_name(name), "ModName": safe_name(name), "Author": author,
+                "Version": "1.0.0"}
+        body = "".join(f"  <{tag}>{escape(text)}</{tag}>\n" for tag, text in tags.items())
+        (root / f"{safe_name(name)}.cpmodproj").write_text(
+            f'<?xml version="1.0" encoding="utf-8"?>\n<CP77Mod>\n{body}</CP77Mod>\n',
+            encoding="utf-8")
+    parts = [safe_name(p).lower() for p in (author, name) if re.search("[A-Za-z0-9]", p)]
+    cli, problem = wolvenkit_cli(saved.get("cli", ""))
+    return {"root": root, "parts": parts, "cli": cli, "problem": problem,
+            "appearance": saved.get("appearance", "").strip() or "default", "meshes": []}
+
+
+def in_project(project, kind, *more):
+    return project["root"].joinpath("source", kind, *project["parts"], *more)
+
+
+def game_path(project, path):
+    """Path as the game writes it, e.g. author\\mod\\top\\top_angel.mesh"""
+    return "\\".join(path.relative_to(project["root"] / "source" / "archive").parts)
+
+
+def mod_materials(project, item, objects, size):
+    """Textures of every submesh. Returns (materials, material name per submesh, report)."""
+    raw, made, chunks, lines = in_project(project, "raw", item, "textures"), {}, [], []
+    raw.mkdir(parents=True, exist_ok=True)
+    for obj in objects:
+        material = next(iter(obj.data.materials), None)
+        key = material.name if material else ""
+        if key not in made:
+            label = material.get("cp77_name", re.sub(r"\.\d+$", "", key)) if material else "plain"
+            base = name = safe_name(label).lower()
+            number = 2
+            while name in [m["name"] for m in made.values()]:
+                name, number = f"{base}_{number}", number + 1
+            made[key] = {"name": name, **bake_material(material, raw, name, size, lines)}
+        chunks.append(made[key]["name"])
+    return list(made.values()), chunks, lines
+
+
+def bake_material(material, folder, name, size, lines):
+    """Write the .png files of one material. Values without a picture become a plain colour."""
+    pictures = material_textures(material) if material else {}
+    shader = principled(material) if material else None
+    files, masked = {}, False
+    for channel, (suffix, *_rest) in MOD_TEXTURES.items():
+        path = folder / f"{name}_{suffix}.png"
+        color = channel == "BaseColor"
+        pixels = read_picture(pictures[channel], size, color=color) if channel in pictures else None
+        if channel in pictures and pixels is None:
+            lines.append(f"  Warning: {name}: the {channel} picture could not be read "
+                         f"({pictures[channel][0].name})")
+        if pixels is None:
+            if channel == "Normal":
+                path.unlink(missing_ok=True)
+                continue
+            value = {"BaseColor": (0.8, 0.8, 0.8), "Roughness": 0.5, "Metalness": 0}[channel]
+            if shader:
+                value = shader.inputs[{"BaseColor": "Base Color", "Metalness": "Metallic"}
+                                      .get(channel, channel)].default_value
+            value = srgb(np.array(value[:3])) if color else value
+            pixels = np.ones((64, 64, 4), dtype=np.float32)
+            pixels[..., :3] = value
+        if channel == "Normal":
+            pixels[..., 1] = 1 - pixels[..., 1]  # DirectX normals
+        pixels[..., 3] = 1
+        if color and "Opacity" in pictures:
+            cut = read_picture(pictures["Opacity"], exact=(pixels.shape[1], pixels.shape[0]))
+            if cut is not None and cut[..., 0].min() < 0.99:
+                pixels[..., 3] = cut[..., 0]
+                masked = True
+        write_picture(pixels, path, color)
+        files[channel] = path
+    if "Bump" in pictures and "Normal" not in pictures:
+        lines.append(f"  {name}: the bump map was not used; Cyberpunk needs a normal map")
+    lines.append(f"  material {name}: {', '.join(p.name for p in files.values())}"
+                 + (" (with transparency)" if masked else ""))
+    return {"files": files, "masked": masked}
+
+
+def import_textures(project, item, materials):
+    """.png -> .xbm with the settings that WolvenKit itself picks for each kind of texture."""
+    target, lines = in_project(project, "archive", item, "textures"), []
+    target.mkdir(parents=True, exist_ok=True)
+    groups = {}
+    for material in materials:
+        for channel, path in material["files"].items():
+            groups.setdefault(MOD_TEXTURES[channel][1:], []).append(path)
+    with tempfile.TemporaryDirectory(prefix="cp77_xbm_") as work:
+        for (group, form, packing, gamma), paths in groups.items():
+            _failed, said = run_cli(
+                project["cli"], "import", *paths, "-o", work, XbmImportArgs__TextureGroup=group,
+                XbmImportArgs__RawFormat=form, XbmImportArgs__Compression=packing,
+                XbmImportArgs__IsGamma=gamma)
+            for path in paths:
+                made = Path(work) / f"{path.stem}.xbm"
+                if not made.is_file():
+                    raise ValueError(f"{made.name} was not created: {said}")
+                # WolvenKit stores the names of the settings inside the file.
+                if group != "TEXG_Generic_Color" and group.encode() not in made.read_bytes():
+                    lines.append(f"  Warning: {made.name} was not imported as {group}. "
+                                 "Import it again in WolvenKit.")
+                shutil.copy2(made, target / made.name)
+    lines.append(f"  {sum(map(len, groups.values()))} .xbm files")
+    return lines
+
+
+def cname(text):
+    return {"$type": "CName", "$storage": "string", "$value": text}
+
+
+def resource(path):
+    return {"DepotPath": {"$type": "ResourcePath", "$storage": "string", "$value": path},
+            "Flags": "Default"}
+
+
+def handle_ids(data):
+    if isinstance(data, dict):
+        if str(data.get("HandleId", "")).isdigit():
+            yield int(data["HandleId"])
+        data = data.values()
+    elif not isinstance(data, list):
+        return
+    for value in data:
+        yield from handle_ids(value)
+
+
+def dress_mesh(data, materials, chunks, appearance):
+    """Replace the materials in a .mesh that WolvenKit saved as JSON."""
+    mesh = data["Data"]["RootChunk"]
+    if mesh.get("$type") != "CMesh":
+        raise ValueError("WolvenKit.CLI wrote the .mesh in an unknown format.")
+    for name in ("externalMaterials", "localMaterialInstances", "preloadExternalMaterials",
+                 "preloadLocalMaterialInstances", "appearances"):
+        mesh[name] = []
+    mesh["materialEntries"] = [
+        {"$type": "CMeshMaterialEntry", "index": number, "isLocalInstance": 1,
+         "name": cname(material["name"])} for number, material in enumerate(materials)]
+    mesh["localMaterialBuffer"] = {"$type": "meshMeshMaterialBuffer", "materials": [
+        {"$type": "CMaterialInstance", "baseMaterial": resource(SHADER),
+         "enableMask": int(material["masked"]), "resourceVersion": 4,
+         "values": [{"$type": "rRef:ITexture", channel: resource(path)}
+                    for channel, path in material["paths"].items()]}
+        for material in materials]}
+    mesh["appearances"] = [
+        {"HandleId": str(max(handle_ids(data), default=-1) + 1),
+         "Data": {"$type": "meshMeshAppearance", "chunkMaterials": [cname(c) for c in chunks],
+                  "name": cname(appearance)}}]
+
+
+def mesh_textures(data):
+    """Textures per material in a .mesh saved as JSON; used to check the result."""
+    mesh = data["Data"]["RootChunk"]
+    return [{key: value["DepotPath"]["$value"] for entry in material["values"]
+             for key, value in entry.items() if key != "$type"}
+            for material in mesh["localMaterialBuffer"]["materials"]]
+
+
+def project_mesh(project, item, glb, container, materials, chunks):
+    """.glb -> .mesh with its materials already connected."""
+    cli, target = project["cli"], in_project(project, "archive", item, f"{glb.stem}.mesh")
+    if not container or not Path(container).is_file():
+        container = target if target.is_file() else None
+    if not container:
+        raise ValueError(f"No .mesh to import into. Put one at {target} and build again "
+                         "(for moving cloth: the .mesh of the cloth rig).")
+    for material in materials:
+        folder = in_project(project, "archive", item, "textures")
+        material["paths"] = {c: game_path(project, folder / f"{p.stem}.xbm")
+                             for c, p in material["files"].items()}
+    with tempfile.TemporaryDirectory(prefix="cp77_mesh_") as work:
+        work = Path(work)
+        mesh, text = work / target.name, work / f"{target.name}.json"
+        shutil.copy2(container, mesh)
+        shutil.copy2(glb, work / glb.name)
+        before = mesh.read_bytes()
+        failed, said = run_cli(cli, "import", work / glb.name, "-o", work, "--keep")
+        if failed or mesh.read_bytes() == before:
+            raise ValueError(f"{mesh.name} was not imported: {said}")
+
+        def as_json():
+            text.unlink(missing_ok=True)
+            _failed, said = run_cli(cli, "convert", "serialize", mesh, "-o", work)
+            if not text.is_file():
+                raise ValueError(f"{mesh.name} could not be read back: {said}")
+            return json.loads(text.read_text(encoding="utf-8-sig"))
+
+        data = as_json()
+        dress_mesh(data, materials, chunks, project["appearance"])
+        text.write_text(json.dumps(data), encoding="utf-8")
+        _failed, said = run_cli(cli, "convert", "deserialize", text, "-o", work)
+        if mesh_textures(as_json()) != [m["paths"] for m in materials]:
+            raise ValueError(f"The materials were not saved in {mesh.name}: {said}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mesh, target)
+    project["meshes"].append(game_path(project, target))
+    return [f"  {target.name}, appearance '{project['appearance']}'"]
 
 
 def open_item(item, fix, body, key, options):
@@ -2931,12 +3288,14 @@ def open_item(item, fix, body, key, options):
     return garment, lines
 
 
-def finish_item(garment, body, config, folder):
+def finish_item(garment, body, config, folder, project=None):
     """Finish weights, GarmentSupport and textures, then export. Returns (report, ok)."""
     options = options_of(config)
     key = garment["cp77_body_key"]
     profile = body_profile(config, key)
     name = garment.get("cp77_item") or re.sub("_CP77.*$", "", garment.name)
+    if project:
+        name = name.lower()  # the game only knows lower-case paths
     target = folder / name
     target.mkdir(parents=True, exist_ok=True)
     objects = body_meshes(garment)
@@ -2950,7 +3309,13 @@ def finish_item(garment, body, config, folder):
         slots = part.data.materials
         material = slots[0].get("cp77_name", slots[0].name) if slots and slots[0] else "-"
         lines.append(f"  submesh_{number:02d} = material {material}")
-    if options["textures"]:
+    if project:
+        materials, chunks, notes = mod_materials(
+            project, name, objects, int(options["texture_size"]))
+        lines += notes
+        if project["cli"]:
+            lines += import_textures(project, name, materials)
+    elif options["textures"]:
         saved, notes = export_textures(objects, target / "textures", int(options["texture_size"]))
         lines.append(f"  {saved} textures")
         lines += [f"  {line}" for line in notes if "missing" in line or "transparency" in line]
@@ -2973,16 +3338,26 @@ def finish_item(garment, body, config, folder):
             lines += [f"  ERROR ({code}): {e}" for e in errors]
             continue
         path = target / f"{name}_{code}.glb"
+        if project:
+            path.unlink(missing_ok=True)  # made again on every build, so no backup is needed
         export_garment(bpy.context, collection, path)
         lines.append(f"  {path.name}")
+        if collection is not garment:
+            collection.hide_viewport = True
+        if project:
+            if project["cli"]:
+                spare = [b["template"] for b in config["bodies"].values()]  # same skeleton
+                container = next((t for t in (template, *spare) if t and Path(t).is_file()), "")
+                lines += project_mesh(
+                    project, name, path, "" if garment.get("cp77_drape") else container,
+                    materials, chunks)
+            continue
         if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
             lines.append("  uses a cloth rig: import it into a copy of that rig's .mesh")
             continue
         result = import_mesh(config, template, path)
         if result:
             lines.append(result)
-        if collection is not garment:
-            collection.hide_viewport = True
     return lines, good
 
 
@@ -3059,12 +3434,13 @@ def write_report(folder, lines, done, failed):
     print(text, flush=True)
 
 
-def finish_all(garments, body, config):
-    folder, lines, done, failed = result_folder(config), [], 0, 0
+def finish_all(garments, body, config, project=None):
+    folder = in_project(project, "raw") if project else result_folder(config)
+    lines, done, failed = [], 0, 0
     for garment in garments:
         lines.append(garment.get("cp77_item", garment.name))
         try:
-            notes, good = finish_item(garment, body, config, folder)
+            notes, good = finish_item(garment, body, config, folder, project)
             lines += notes
             done, failed = done + good, failed + (not good)
         except Exception as error:
@@ -3329,6 +3705,17 @@ def saved_props():
         "output": StringProperty(
             name="Output folder", subtype="DIR_PATH",
             description="Empty = Documents/CP77 Clothing"),
+        "mod_name": StringProperty(
+            name="Mod name", description="Name of the WolvenKit project and of its folder"),
+        "author": StringProperty(
+            name="Author", description="First folder inside the mod, so mods never overlap"),
+        "appearance": StringProperty(
+            name="Appearance", default="default",
+            description="Appearance name in the .mesh; must match the one in your item files"),
+        "projects": StringProperty(
+            name="Projects folder", subtype="DIR_PATH",
+            description="Where WolvenKit projects are stored. "
+                        "Empty = 'WolvenKit projects' in the output folder"),
         "cli": StringProperty(
             name="WolvenKit.CLI.exe", subtype="FILE_PATH",
             description="Optional. Reads and writes .mesh files without opening WolvenKit"),
@@ -3586,14 +3973,10 @@ class BodyFiles(BridgeOperator):
                 f"You picked '{path.name}', a .mesh file. Pick its .glb instead, usually in "
                 f"source/raw of the WolvenKit project. Or: {problem}")
         out = Path(tempfile.mkdtemp(prefix="cp77_bridge_"))
-        run = subprocess.run(
-            [str(cli), "export", str(path), "-o", str(out),
-             "-gp", str(game)],
-            capture_output=True, text=True, errors="replace", check=False)
+        _failed, said = run_cli(cli, "export", path, "-o", out, "-gp", game)
         found = sorted(out.rglob("*.glb"))
         if not found:
-            lines = (run.stdout + run.stderr).strip().splitlines() or ["no message"]
-            raise ValueError(f"WolvenKit.CLI failed: {lines[-1][:200]}")
+            raise ValueError(f"WolvenKit.CLI failed: {said}")
         return found[0]
 
 
@@ -3674,13 +4057,8 @@ class CP77_OT_bridge_split(BridgeOperator, bpy.types.Operator):
                 "Each gets its own .glb.")
 
 
-class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
-    bl_idname = "cp77bridge.finish"
-    bl_label = "Finish and export"
-    bl_description = "Finish weights, GarmentSupport and textures, then save the .glb files"
-
-    def work(self, _context, settings):
-        config = read_config()
+class ExportOperator(BridgeOperator):
+    def garments(self, settings):
         settings.need_body()
         garments = [c for c in bpy.data.collections if c.get("cp77_auto")
                     and not c.hide_viewport and body_meshes(c)]
@@ -3689,6 +4067,16 @@ class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
         settings.pose = "rest"
         for garment in garments:
             garment["cp77_body_key"] = garment.get("cp77_body_key") or safe_name(settings.label)
+        return garments
+
+
+class CP77_OT_bridge_finish(ExportOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.finish"
+    bl_label = "Finish and export"
+    bl_description = "Finish weights, GarmentSupport and textures, then save the .glb files"
+
+    def work(self, _context, settings):
+        garments, config = self.garments(settings), read_config()
         folder, lines, done, failed = finish_all(garments, settings.body, config)
         write_report(folder, lines, done, failed)
         show_report("Export", lines)
@@ -3697,6 +4085,36 @@ class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
         if failed:
             raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
         return f"{done} garments saved in {folder}"
+
+
+class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.build"
+    bl_label = "Build mod project"
+    bl_description = ("Make a WolvenKit project with the .mesh and .xbm files of every visible "
+                      "garment. Textures come from the Principled BSDF. Building again updates "
+                      "those files and leaves the rest of the project alone")
+
+    def work(self, _context, settings):
+        garments, config = self.garments(settings), read_config()
+        project = open_project(config)
+        _raw, lines, done, failed = finish_all(garments, settings.body, config, project)
+        if project["cli"]:
+            lines += ["", "Mesh paths for your item files:",
+                      *[f"  {path}" for path in project["meshes"]]]
+        else:
+            lines += ["", f"No .mesh and .xbm files were made: {project['problem']}"]
+        folder = project["root"] / "blender"  # outside 'source', so it is never packed
+        folder.mkdir(exist_ok=True)
+        write_report(folder, lines, done, failed)
+        show_report("Mod project", lines)
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
+        open_folder(project["root"])
+        if failed:
+            raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
+        if not project["cli"]:
+            raise ValueError("Folders, .glb and .png are ready, but not the .mesh and .xbm files: "
+                             + project["problem"])
+        return f"{done} garments are in the project {project['root']}"
 
 
 class WeightOperator(BridgeOperator):
@@ -3965,6 +4383,22 @@ class CP77_PT_bridge_export(BridgePanel, bpy.types.Panel):
         row = layout.row()
         row.scale_y = 1.5
         row.operator("cp77bridge.finish", icon="EXPORT")
+
+
+class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
+    bl_label = "5. Mod project"
+    bl_idname = "CP77_PT_bridge_project"
+
+    def draw(self, context):
+        s, layout = context.scene.cp77_bridge, self.layout
+        for name in ("mod_name", "author", "appearance", "projects"):
+            layout.prop(s, name)
+        if not wolvenkit_cli(s.cli)[0]:
+            layout.label(text="Needed for .mesh and .xbm files:", icon="ERROR")
+            layout.prop(s, "cli")
+        row = layout.row()
+        row.scale_y = 1.5
+        row.operator("cp77bridge.build", icon="PACKAGE")
         draw_credits(layout)
 
 

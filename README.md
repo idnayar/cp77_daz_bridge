@@ -6,6 +6,7 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 - Sends dressed Genesis figures from DAZ Studio to Blender, already fitted and weighted
 - Weight painting, pose tests and cloth bones for skirts and dresses
 - Exports `.glb` files for WolvenKit with GarmentSupport and textures
+- Builds a WolvenKit project with `.mesh` and `.xbm` files, textures already connected
 
 Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
 
@@ -22,7 +23,10 @@ Later versions can be installed with the update button in that tab.
 1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. Two sliders appear in **Parameters > Actor > CP77**: **CP77 _body_** for body and head with flat feet, and **CP77 _body_ Heels** to raise the heels.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
 3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
-4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit.
+4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit. Or let step 5 do that.
+5. **Mod project:** type a mod name and author, set `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and click **Build mod project**. The textures are read from the Principled BSDF of each material. Open the `.cpmodproj` in WolvenKit and add the item files (`.yaml`, `.xl`, `.ent`, `.app`) with the ArchiveXL wizard. Building again only updates the files made by the add-on.
+
+   This step follows WolvenKit's source code and has not been tested with the real program yet.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.
 
