@@ -21,7 +21,7 @@ Later versions can be installed with the update button in that tab.
 
 1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. Two sliders appear in **Parameters > Actor > CP77**: **CP77 _body_** for body and head with flat feet, and **CP77 _body_ Heels** to raise the heels.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
-3. **Tweak and weights:** edit the shape, test poses and paint weights.
+3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
 4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.

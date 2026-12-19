@@ -18,7 +18,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 1, 0),
+    "version": (4, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1304,6 +1304,57 @@ def split_by_material(mesh):
         parts.append(part)
     bpy.data.meshes.remove(mesh)
     return parts
+
+
+def keep_faces(mesh, keep):
+    """Remove every face that is not marked in keep; weights and shape keys stay."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if not keep[f.index]], context="FACES")
+    bm.to_mesh(mesh)
+    bm.free()
+
+
+def split_garment(garment, chosen, name, rest_name):
+    """Move the chosen faces ({object: flags}) to a garment of their own."""
+    if not any(flags.any() for flags in chosen.values()):
+        raise ValueError("Nothing is selected. In Edit Mode, select the faces of one part "
+                         "(L selects connected faces).")
+    if all(flags.all() for flags in chosen.values()):
+        raise ValueError("Everything is selected. Select only the part to split off.")
+    if safe_name(name).lower() == safe_name(rest_name).lower():
+        raise ValueError("Give the two parts different names.")
+    other = bpy.data.collections.new(f"{safe_name(name)}_CP77")
+    bpy.context.scene.collection.children.link(other)
+    for key in garment.keys():
+        if key.startswith("cp77_"):
+            other[key] = garment[key]
+    rig = armature_of(garment)
+    new_rig = rig.copy()
+    new_rig.data = rig.data.copy()
+    other.objects.link(new_rig)
+    for obj, flags in chosen.items():
+        if flags.any():
+            part = obj.copy()
+            part.data = obj.data.copy()
+            other.objects.link(part)
+            part.parent = new_rig
+            part.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+            for modifier in part.modifiers:
+                if modifier.type == "ARMATURE":
+                    modifier.object = new_rig
+            keep_faces(part.data, flags)
+        if flags.all():
+            bpy.data.objects.remove(obj)
+        else:
+            keep_faces(obj.data, ~flags)
+    for collection, title in ((garment, rest_name), (other, name)):
+        collection["cp77_item"] = safe_name(title)
+        collection.name = f"{safe_name(title)}_CP77"
+        for number, obj in enumerate(body_meshes(collection)):
+            obj.name = f"submesh_{number:02d}_LOD_1"
+    bpy.context.view_layer.update()
+    return other
 
 
 def clean_layers(mesh):
@@ -3592,6 +3643,37 @@ class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
         return f"{len(garments)} garments ready to tweak" + (f", {failed} failed." if failed else ".")
 
 
+class CP77_OT_bridge_split(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.split"
+    bl_label = "Split off selected part"
+    bl_description = ("Make a separate garment, with its own .glb, from the faces selected in "
+                      "Edit Mode or the submeshes selected in Object Mode")
+
+    part: StringProperty(name="Selected part", default="bottom")
+    rest: StringProperty(name="What remains", default="top")
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        self.by_face = context.mode == "EDIT_MESH"
+        return super().execute(context)
+
+    def work(self, context, settings):
+        garment, objects = settings.active_garment()
+        chosen = {}
+        for obj in objects:
+            flags = np.zeros(len(obj.data.polygons), dtype=bool)
+            if self.by_face:
+                obj.data.polygons.foreach_get("select", flags)
+            else:
+                flags[:] = obj.select_get()
+            chosen[obj] = flags
+        other = split_garment(garment, chosen, self.part, self.rest)
+        return (f"'{garment['cp77_item']}' and '{other['cp77_item']}' are now separate garments. "
+                "Each gets its own .glb.")
+
+
 class CP77_OT_bridge_finish(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.finish"
     bl_label = "Finish and export"
@@ -3812,6 +3894,7 @@ class CP77_PT_bridge_open(BridgePanel, bpy.types.Panel):
         layout.operator("cp77bridge.open_job", icon="IMPORT")
         layout.prop(s, "body")
         layout.prop(s, "garment")
+        layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
 
 
 class CP77_PT_bridge_shape(BridgePanel, bpy.types.Panel):
