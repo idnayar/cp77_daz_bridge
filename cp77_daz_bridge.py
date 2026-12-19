@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 5, 0),
+    "version": (4, 5, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2248,8 +2248,11 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
         return before, before, 0.0
     settled, changed = calm(co, co + delta[inverse], tris, skin.surface)
     if changed:
-        delta = settled[first] - start
-        after = count(delta)
+        calmer = count(settled[first] - start)
+        if sum(calmer.values()) <= max(sum(after.values()) * 1.2, 20):
+            delta, after = settled[first] - start, calmer
+        else:
+            settled = co + delta[inverse]
     move_garment(objects, parts, settled - co)
     return before, after, float(np.linalg.norm(delta, axis=1).max())
 
@@ -2897,13 +2900,32 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             setFor(aPose[i].getZPosControl(), 0);
         }
         setFor(oFigure.getScaleControl(), 1);
-        // The clothing as it looks on plain Genesis: the reference to repair creases with.
+        // Clothing follows a moment later than Genesis, so ask for an update each time.
+        function refresh() {
+            var k, aNodes = [oFigure].concat(aItems);
+            for (k = 0; k < aNodes.length; k++) {
+                try {
+                    aNodes[k].update();
+                    aNodes[k].finalize();
+                } catch (oError) {}
+            }
+            try {
+                Scene.update();
+            } catch (oError) {}
+            try {
+                processEvents();
+            } catch (oError) {}
+        }
+
+        // The clothing as it looks on plain Genesis; Blender fits it to V from here.
         setFor(oMorph.getValueChannel(), 0);
+        refresh();
         sFigure = vertexText(baseGeometry(oFigure, oObject));
         for (i = 0; i < aItems.length; i++) {
             aBase.push(vertexText(baseGeometry(aItems[i], meshOf(aItems[i]))));
         }
         setFor(oMorph.getValueChannel(), 1);
+        refresh();
 
         // ---- write the job
         sJob = sJobs + "/" + (new Date()).getTime();
@@ -3245,7 +3267,12 @@ def decode(value):
     return unquote(value)
 
 
-def build_item(item, fix, body=None, shapes=None):
+def sunk(co, surface):
+    """Average depth of the vertices below a surface, in metres."""
+    return float(np.clip(-surface.signed(co)[0], 0, None).mean())
+
+
+def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
     """Blender object from one garment sent by DAZ, facing -Y."""
     label = decode(item["label"])
     mesh = bpy.data.meshes.new(label)
@@ -3261,16 +3288,32 @@ def build_item(item, fix, body=None, shapes=None):
         corners += face[1 + size:]
     if not faces:
         raise ValueError(f"{label}: has no surface.")
-    co, repaired = fix(co), None
-    base = np.array(item.get("base", ()), dtype=float).reshape(-1, 3)
-    if len(base) == len(co):
+    co = fix(co)
+    base = np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3)
+    if shapes or item.get("base"):
         tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
         base = daz_to_blender(base)
         if shapes:
-            co, repaired = refit(base, tris, *shapes), 0
+            rest = base if method == "BLENDER" else co
+            plain, ready = (sunk(rest, Surface(shape, shapes[2])) for shape in shapes[:2])
+            # DAZ Studio does not always update clothing while a script runs, so look at
+            # where the clothing really is instead of trusting that it followed the morph.
+            if plain < ready or (method == "BLENDER" and item.get("base") and plain < 0.002):
+                co = refit(rest, tris, *shapes)
+                mesh["cp77_fit"] = "fitted from Genesis to V's body in Blender"
+            else:
+                co = rest
+                mesh["cp77_fit"] = "already had the shape of V's body"
+            if min(plain, ready) > 0.006:
+                mesh["cp77_fit"] += (
+                    f". Warning: it was {min(plain, ready) * 1000:.0f} mm inside Genesis. Set "
+                    "the CP77 sliders to 0 in DAZ Studio, check the clothing and send it again")
         else:
-            co, repaired = calm(base, co, tris, body)
-        mesh["cp77_repaired"] = repaired
+            co, _changed = calm(base, co, tris, body)
+            if body and (body.signed(co)[0] < -0.01).mean() > 0.1:
+                raise ValueError(f"{label} was not updated by DAZ Studio and does not fit V's "
+                                 "body. Send it again with the newest script.")
+            mesh["cp77_fit"] = "shape made by DAZ Studio"
     mesh.from_pydata(co.tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
     layer = mesh.uv_layers.new(name="UVMap")
@@ -3296,7 +3339,17 @@ def build_item(item, fix, body=None, shapes=None):
     return obj
 
 
-def shape_correction(figure, shapes, method="DAZ"):
+def plain_genesis(name, roots):
+    """Genesis without morphs, from the DAZ library."""
+    for root in dict.fromkeys([*map(str, roots), *map(str, daz_libraries())]):
+        for inside, _label in FIGURES:
+            path = Path(root) / "data" / "DAZ 3D" / inside
+            if path.stem == name and path.is_file():
+                return Genesis(path).co
+    return None
+
+
+def shape_correction(figure, shapes, method="DAZ", roots=()):
     """Compare the Genesis that was sent with the V shape it should have.
 
     Small differences (a character morph is still on) are corrected on the garment too.
@@ -3313,6 +3366,9 @@ def shape_correction(figure, shapes, method="DAZ"):
     shapes = None
     if figure.get("base"):
         base = daz_to_blender(np.array(figure["base"], dtype=float).reshape(-1, 3))
+    else:  # sent with an older script
+        base = plain_genesis(best, roots)
+    if base is not None and len(base) == len(wanted):
         shapes = (base, wanted, tris)
     off = wanted - actual
     size = np.linalg.norm(off, axis=1)
@@ -3595,6 +3651,7 @@ SLOTS = {  # id: (label, TweakDB base, EquipmentEx slot, component prefix, game 
 }
 ROOT_ENTITY = "player_underwear_item.ent"
 APP_FILE = "player_underwear_item_appearances.app"
+BODY_MESH = "t0_000_pwa_base__full.mesh"  # has all the bones that clothing needs
 
 
 def guess_slot(objects):
@@ -3606,7 +3663,7 @@ def guess_slot(objects):
         return "LEGS"
     if low > 1.45:
         return "HEAD"
-    return "OUTER" if low < 0.75 else "INNER"
+    return "OUTER" if low < 0.82 else "INNER"
 
 
 def game_files(project, names):
@@ -3620,7 +3677,7 @@ def game_files(project, names):
     if not all(find().values()):
         if not project["game"]:
             raise FileNotFoundError("Set the game folder, so the item files can be made.")
-        wanted = [ROOT_ENTITY, APP_FILE, *(slot[4] for slot in SLOTS.values())]
+        wanted = [ROOT_ENTITY, APP_FILE, BODY_MESH, *(slot[4] for slot in SLOTS.values())]
         _failed, said = run_cli(
             project["cli"], "unbundle", project["game"] / "archive" / "pc" / "content",
             "-o", folder, "-r", rf"[\\/]({'|'.join(map(re.escape, wanted))})$")
@@ -3813,8 +3870,9 @@ def open_item(item, fix, body, key, options, shapes=None):
     """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
     turn = facing_turn(cyberpunk_joints(body))
     skin, tris = body_geometry(body)
-    obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes)
-    name, repaired = safe_name(obj.name), obj.data.get("cp77_repaired")
+    obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes,
+                     options["shape"])
+    name, fitted = safe_name(obj.name), obj.data.get("cp77_fit")
     garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
     garment["cp77_auto"] = True
@@ -3825,11 +3883,8 @@ def open_item(item, fix, body, key, options, shapes=None):
     lines = [f"  {info['parts']} submeshes, {info['after']} vertices, "
              f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
              f"(was {sum(before.values())})"]
-    if repaired:
-        lines.append(f"  {repaired} vertices were crumpled by the morph and have been smoothed")
-    elif repaired is None:
-        lines.append("  Sent with an older script, so DAZ's own fit was used. Send it again from "
-                     "DAZ Studio for the better fit")
+    if fitted:
+        lines.append(f"  {fitted}")
     return garment, lines
 
 
@@ -3897,6 +3952,8 @@ def finish_item(garment, body, config, folder, project=None):
             if project["cli"]:
                 spare = [b["template"] for b in config["bodies"].values()]  # same skeleton
                 container = next((t for t in (template, *spare) if t and Path(t).is_file()), "")
+                if not container and project["game"] and not garment.get("cp77_drape"):
+                    container = game_files(project, (BODY_MESH,))[0]
                 lines += project_mesh(
                     project, name, path, "" if garment.get("cp77_drape") else container,
                     materials, chunks)
@@ -3961,9 +4018,8 @@ def open_job(job):
     for old in bpy.data.collections:
         if old.get("cp77_auto") or old.get("cp77_body"):
             old.hide_viewport = True  # hidden, not deleted
-    fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"])
-    if options["shape"] == "DAZ":
-        shapes = None
+    fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
+                                         profile.get("roots", ()))
     lines, garments, failed = [note] if note else [], [], 0
     body = load_body(profile["body"])
     body.hide_viewport = False
