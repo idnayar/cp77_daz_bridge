@@ -15,7 +15,7 @@ Tidak ada file DAZ asli yang diubah. Untuk menghapus morph, hapus file .dsf-nya.
 
 bl_info = {
     "name": "CP77 DAZ Bridge",
-    "version": (3, 2, 0),
+    "version": (3, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Jadikan badan Cyberpunk sebagai morph Genesis, lalu bawa bajunya kembali",
@@ -54,6 +54,7 @@ MAX_VERTICES = 65535  # batas per submesh
 MAX_BUFFER = 1_400_000  # byte; WolvenKit 9.1.1 bisa salah menulis mesh yang lebih besar
 MAX_INFLUENCES = 8  # batas bobot per vertex di WolvenKit
 VENDOR = "CP77 Bridge"
+SEND = "_Kirim"  # akhiran nama morph tersembunyi yang dipakai script kirim
 HOME = Path.home()
 
 
@@ -341,13 +342,19 @@ class Genesis:
             corner = poly[2:]
             tris += [(corner[0], corner[k], corner[k + 1]) for k in range(1, len(corner) - 1)]
         self.tris = np.array(tris, dtype=np.int64)
-        self.joints, self.parents = {}, {}
+        self.joints, self.parents, self.ends, self.ids = {}, {}, {}, {}
+        tops = [n for n in nodes if n.get("type") == "figure"] + [
+            n for n in nodes if not n.get("parent")] + nodes
+        self.figure_id = tops[0]["id"]
         self.node_names = [(n["id"], n.get("name", ""), n.get("label", "")) for n in nodes]
         alias = standard_names(nodes)
         for node in nodes:
             name = alias.get(node["id"], node["id"])
             if "center_point" in node:
                 self.joints[name] = daz_to_blender(point(node["center_point"]))
+                self.ids[name] = node["id"]
+                if "end_point" in node:
+                    self.ends[name] = daz_to_blender(point(node["end_point"]))
             if node.get("parent"):
                 parent = fragment(node["parent"])
                 self.parents[name] = alias.get(parent, parent)
@@ -471,21 +478,51 @@ def pose_genesis(genesis, target_joints):
 
     total = np.zeros(len(genesis.co))
     moved = np.zeros_like(genesis.co)
+    linear = np.zeros((len(genesis.co), 3, 3))
     for bone, values in genesis.weights.items():
-        # Tulang tanpa pasangan (twist, wajah, dada) ikut induk terdekat yang punya.
-        node = bone
-        while node and node not in segment_of:
-            node = genesis.parents.get(node)
-        matrix, p, q = transforms[segment_of.get(node, "torso")]
+        matrix, p, q = transforms[segment_for(genesis, bone, segment_of)]
         values = np.asarray(values, dtype=float)
         index, weight = values[:, 0].astype(np.int64), values[:, 1]
         moved[index] += ((genesis.co[index] - p) @ matrix.T + q) * weight[:, None]
+        linear[index] += matrix * weight[:, None, None]
         total[index] += weight
     matrix, p, q = transforms["torso"]
     loose = total < 1e-6
     moved[loose] = (genesis.co[loose] - p) @ matrix.T + q
+    linear[loose] = matrix
     moved[~loose] /= total[~loose, None]
-    return moved
+    linear[~loose] /= total[~loose, None, None]
+
+    def move(bone, at):
+        matrix, p, q = transforms[segment_for(genesis, bone, segment_of)]
+        return matrix @ (at - p) + q
+    return moved, linear, move
+
+
+def segment_for(genesis, bone, segment_of):
+    """Ruas sebuah tulang; tulang twist, wajah, dan dada ikut induk terdekat yang punya ruas."""
+    while bone and bone not in segment_of:
+        bone = genesis.parents.get(bone)
+    return segment_of.get(bone, "torso")
+
+
+def own_pose(genesis, target):
+    """Sendi dengan proporsi badan V, tetapi arah lengan, kaki, dan jari tetap milik Genesis."""
+    source = named_joints(1 if "l_upperarm" in genesis.joints else 0, genesis.joints)
+    _hip, axes_a, _size = body_frame(source)
+    _hip, axes_b, _size = body_frame(target)
+    turn = axes_b @ axes_a.T
+    out = {}
+    for name, (_g8, _g9, _cp, parent) in SEGMENTS.items():
+        if name not in source or name not in target:
+            continue
+        if parent == "torso" or parent not in out:
+            out[name] = target[name]
+            continue
+        way = source[name] - source[parent]
+        length = np.linalg.norm(target[name] - target[parent])
+        out[name] = out[parent] + turn @ way * (length / max(np.linalg.norm(way), 1e-6))
+    return out
 
 
 # ---------------------------------------------------- bungkus ke permukaan V
@@ -616,16 +653,31 @@ def facing_turn(joints):
 
 
 def build_morph(genesis, collection, rounds=24):
-    """Delta (frame Blender-DAZ, meter) yang mengubah Genesis menjadi badan V."""
+    """Bentuk badan V untuk Genesis (frame Blender-DAZ, meter).
+
+    Balikan: delta di pose V (untuk mengirim baju), delta di pose Genesis sendiri (untuk
+    slider), pergeseran sendi untuk slider, titik yang cocok, dan selisihnya.
+    """
     joints = cyberpunk_joints(collection)
     turn = facing_turn(joints)
     co, tris = body_geometry(collection)
     target = Surface(co @ turn.T, tris)
     check_arms(target, joints, turn)
-    posed = pose_genesis(genesis, {n: turn @ p for n, p in joints.items()})
+    wanted = {n: turn @ p for n, p in joints.items()}
+    posed, bend, _move = pose_genesis(genesis, wanted)
     final, matched = wrap(posed, genesis.tris, target, rounds)
     gap = np.linalg.norm(target.closest(final[matched])[0] - final[matched], axis=1)
-    return final - genesis.co, matched, gap
+    # Bentuk yang sama, dikembalikan ke pose asli Genesis.
+    rest, plain, move = pose_genesis(genesis, own_pose(genesis, wanted))
+    back = plain @ np.linalg.inv(bend)
+    rest = rest + np.einsum("nij,nj->ni", back, final - posed)
+    shifts = {}
+    for bone, at in genesis.joints.items():
+        if bone in genesis.parents:  # node figure sendiri tidak digeser
+            end = genesis.ends.get(bone)
+            shifts[genesis.ids[bone]] = (
+                move(bone, at) - at, None if end is None else move(bone, end) - end)
+    return final - genesis.co, rest - genesis.co, shifts, matched, gap
 
 
 # ------------------------------------------------------------- tulis ke DAZ
@@ -642,11 +694,32 @@ def library_root(path):
     raise ValueError("File figure harus berada di dalam folder 'data' pada library DAZ.")
 
 
-def write_morph(figure_path, genesis, delta, label):
+def joint_formulas(genesis, figure, name, shifts):
+    """Rumus DSON: geser sendi mengikuti nilai slider, supaya tetap bisa dipose."""
+    formulas = []
+    for bone, (center, end) in shifts.items():
+        for channel, shift in (("center_point", center), ("end_point", end)):
+            if shift is None:
+                continue
+            for axis, value in zip("xyz", blender_to_daz(shift)):
+                if abs(value) < 1e-3:
+                    continue
+                formulas.append({
+                    "output": f"{quote(bone)}:{figure}#{quote(bone)}?{channel}/{axis}",
+                    "operations": [
+                        {"op": "push", "url": f"{quote(genesis.figure_id)}:#{name}?value"},
+                        {"op": "push", "val": round(float(value), 5)},
+                        {"op": "mult"}]})
+    return formulas
+
+
+def write_morph(figure_path, genesis, delta, label, shifts=None):
+    """shifts diisi: slider untuk dipakai sendiri. Kosong: morph tersembunyi untuk mengirim."""
     figure_path = Path(figure_path)
     root = library_root(figure_path)
-    name = f"CP77_{safe_name(label)}"
-    title = f"CP77 {label}"
+    sending = shifts is None
+    name = f"CP77_{safe_name(label)}" + (SEND if sending else "")
+    title = f"CP77 {label}" + (" (untuk kirim baju)" if sending else "")
     path = figure_path.parent / "Morphs" / VENDOR / "Body" / f"{name}.dsf"
     asset = "/" + quote(path.relative_to(root).as_posix())
     figure = genesis.url or "/" + quote(figure_path.relative_to(root).as_posix())
@@ -654,6 +727,7 @@ def write_morph(figure_path, genesis, delta, label):
     used = np.flatnonzero(np.abs(cm).max(1) > 1e-4)
     values = [[int(i), *(round(float(v), 5) for v in cm[i])] for i in used]
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    formulas = {} if sending else {"formulas": joint_formulas(genesis, figure, name, shifts)}
     document = {
         "file_version": "0.6.0.0",
         "asset_info": {
@@ -670,7 +744,7 @@ def write_morph(figure_path, genesis, delta, label):
             },
             "channel": {
                 "id": "value", "type": "float", "name": name, "label": title,
-                "auto_follow": True, "value": 0, "min": 0, "max": 1, "clamped": True,
+                "visible": not sending, "auto_follow": True, "value": 0, "min": 0, "max": 1, "clamped": True,
                 "display_as_percent": True, "step_size": 0.01,
             },
             "region": "Actor", "group": "/CP77",
@@ -678,18 +752,21 @@ def write_morph(figure_path, genesis, delta, label):
                 "vertex_count": len(genesis.co),
                 "deltas": {"count": len(values), "values": values},
             },
+            **formulas,
         }],
         "scene": {"modifiers": [{"id": f"{name}-1", "url": f"#{name}"}]},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
+    if sending:
+        return path
 
     script = root / "Scripts" / "CP77" / f"{name}.dsa"
     script.parent.mkdir(parents=True, exist_ok=True)
     for target, value in ((script, "1"), (script.with_name(f"{name}_Lepas.dsa"), "0")):
         target.write_text(DAZ_SCRIPT.replace("%NAME%", name).replace("%TITLE%", title)
                           .replace("%VALUE%", value), encoding="utf-8")
-    return path, script
+    return path
 
 
 DAZ_SCRIPT = """// DAZ Studio version 4.x filetype DAZ Script
@@ -2143,8 +2220,10 @@ def prepare(settings, paths, cli):
     key = safe_name(settings.label)
     for path in figures:
         genesis = Genesis(path)
-        delta, matched, gap = build_morph(genesis, settings.body)
+        delta, own, shifts, matched, gap = build_morph(genesis, settings.body)
         write_morph(path, genesis, delta, settings.label)
+        slider = write_morph(path, genesis, own, settings.label, shifts)
+        lines.append(f"Slider 'CP77 {settings.label}': {slider}")
         shapes[path.stem] = (genesis.co + delta).astype(np.float32)
         shapes[path.stem + "_tris"] = genesis.tris.astype(np.int32)
         root = library_root(path)
@@ -2169,24 +2248,24 @@ def prepare(settings, paths, cli):
         "label": settings.label, "code": safe_name(settings.code).lower(),
         "body": save_body(settings.body, f"badan_{key}"),
         "genesis": str(folder / f"genesis_{key}.npz"), "template": str(template) if twin else "",
-        "roots": [str(root) for root in roots],
+        "roots": [str(root) for root in roots], "morph": f"CP77_{key}{SEND}",
     }
     config["script_version"] = list(bl_info["version"])
     config.update({"jobs": str(jobs), "cli": cli})
     write_config(config)
     Path(config["output"]).mkdir(parents=True, exist_ok=True)
-    lines += [f"Script DAZ: {p}" for p in write_send_scripts(key, settings.label, jobs, roots)]
+    lines += [f"Script DAZ: {p}" for p in write_send_scripts(key, config["bodies"][key], jobs, roots)]
     lines.append(f"Badan yang siap: {', '.join(config['bodies'])}")
     return lines
 
 
-def write_send_scripts(key, label, jobs, roots):
+def write_send_scripts(key, body, jobs, roots):
     """Tulis script CP77 Kirim untuk satu badan ke setiap library DAZ."""
     written = []
     for tweak in (True, False):
         values = {"BLENDER": Path(bpy.app.binary_path).as_posix(),
                   "ADDON": Path(__file__).resolve().as_posix(), "JOBS": Path(jobs).as_posix(),
-                  "MORPH": f"CP77_{key}", "LABEL": label, "TWEAK": tweak,
+                  "MORPH": body.get("morph", f"CP77_{key}"), "LABEL": body["label"], "TWEAK": tweak,
                   "LAUNCHER": write_launcher(Path(jobs), tweak) if os.name == "nt" else ""}
         text = SEND_SCRIPT
         for name, value in values.items():
@@ -2208,7 +2287,7 @@ def refresh_scripts():
             return
         for key, body in config.get("bodies", {}).items():
             roots = [r for r in body.get("roots", []) if Path(r).is_dir()]
-            write_send_scripts(key, body["label"], config["jobs"], roots)
+            write_send_scripts(key, body, config["jobs"], roots)
         config["script_version"] = list(bl_info["version"])
         write_config(config)
     except (ValueError, OSError, KeyError) as error:
@@ -2443,6 +2522,8 @@ def open_job(job):
     config = read_config()
     data = json.loads((Path(job) / "scene.json").read_text(encoding="utf-8"))
     key = re.sub("^CP77_", "", decode(data["morph"]))
+    if key not in config.get("bodies", {}):
+        key = key.removesuffix(SEND)
     profile = body_profile(config, key)
     options = {**DEFAULTS, **config["options"]}
     for old in bpy.data.collections:
@@ -2719,7 +2800,8 @@ class CP77BridgePreferences(bpy.types.AddonPreferences):
     library: StringProperty(
         name="Library DAZ", subtype="DIR_PATH", description="Dipakai otomatis di file baru")
     repo: StringProperty(
-        name="Repo GitHub", description="Repo publik berisi cp77_daz_bridge.py, misalnya nama/repo")
+        name="Repo GitHub", default="idnayar/cp77_daz_bridge",
+        description="Repo publik berisi cp77_daz_bridge.py, misalnya nama/repo")
     auto_check: BoolProperty(
         name="Cek update saat Blender dibuka", default=True,
         description="Hanya memberi tahu. Update baru dipasang setelah tombolnya diklik")
@@ -3036,8 +3118,8 @@ class CP77_OT_bridge_prepare(BodyFiles, bpy.types.Operator):
         cli = str(wolvenkit_cli(preferences.cli if preferences else "")[0] or "")
         lines = prepare(settings, paths, cli)
         show_report("Persiapan selesai", lines)
-        return (f"Morph {settings.label} siap. Mulai ulang DAZ, pakaikan baju, jalankan "
-                f"Scripts > CP77 > CP77 Kirim {safe_name(settings.label)}.")
+        return (f"Slider 'CP77 {settings.label}' siap. Mulai ulang DAZ, pilih Genesis, lalu buka "
+                "Parameters > Actor > CP77.")
 
 
 class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
