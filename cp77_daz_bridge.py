@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 5, 1),
+    "version": (4, 5, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -70,7 +70,7 @@ REPORT = "CP77 Report"
 DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
-    "repair": True, "repair_limit": 0.01, "shape": "BLENDER", "textures": True, "texture_size": "2048",
+    "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
@@ -1406,8 +1406,7 @@ def calm(rest, moved, tris, body=None):
     """
     first, inverse = weld(rest)
     faces = inverse[tris]
-    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
-                  & (faces[:, 2] != faces[:, 0])]
+    faces = proper(faces)
     edges = unique_edges(faces)
     if not len(edges):
         return moved, 0
@@ -1699,8 +1698,7 @@ def settle_weights(co, tris, weights, names, body_collection, skin):
                 heads.setdefault(bone.name, np.array(obj.matrix_world @ bone.head_local))
     first, inverse = weld(co)
     start, faces = co[first], inverse[tris]
-    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
-                  & (faces[:, 2] != faces[:, 0])]
+    faces = proper(faces)
     edges, now = unique_edges(faces), weights[first].copy()
     if not len(edges):
         return weights, 0
@@ -1934,6 +1932,7 @@ def convert_garments(objects, body_collection, settings):
     if settings["push"]:
         pushed, left = push_out(co, tris, body, settings["gap"])
         pushed, _changed = calm(co, pushed, tris, body)
+        pushed = cover_tips(pushed, tris, body, settings["gap"])
         move_garment(parts_made, parts, pushed - co)
         co = pushed
     weights = garment_weights(co, tris, skin, settings["weight_smooth"],
@@ -2170,7 +2169,7 @@ def garment_weight_table(objects, parts, count):
     return table, list(names)
 
 
-def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
+def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
     """Count points that poke through in each pose; loosen the garment there if asked."""
     joints = cyberpunk_joints(body_collection)
     turn = facing_turn(joints)
@@ -2211,50 +2210,110 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
     before = count(delta)
     if not repair or not any(before.values()):
         return before, before, 0.0
+    # Only let the fabric out, evenly and by a few millimetres. Following every point that
+    # pokes through in a deep squat would ruin the shape at rest.
+    _away, _hit, outward = skin.surface.signed(start)
+    outward = unit(smooth(outward, edges, 10))
+    near = neighbours(start, 0.02)
+    amount = np.zeros(len(start))
     for _ in range(rounds):
-        best, size = np.zeros_like(start), np.zeros(len(start))
+        need = np.zeros(len(start))
         for _label, posed, matrices in scenes:
-            away, _hit, normal = posed.signed(samples.at(transform(matrices, start + delta)))
-            short = np.where(outside & (away > -0.03), np.maximum(0.0005 - away, 0), 0)
-            push = samples.to_vertices(normal * short[:, None], short)
-            push = np.linalg.solve(matrices[:, :3, :3], push[:, :, None])[:, :, 0]
-            length = np.linalg.norm(push, axis=1)
-            larger = length > size
-            best[larger], size[larger] = push[larger], length[larger]
-        delta = delta + smooth(best, edges, 2, 0.35)
-        length = np.linalg.norm(delta, axis=1, keepdims=True)
-        delta *= np.minimum(1, limit / np.maximum(length, 1e-9))
-    def hidden(delta):  # vertices near skin that pokes through, summed over the poses
-        bad = np.zeros(len(start))
-        for _label, posed, matrices in scenes:
-            away = posed.signed(samples.at(transform(matrices, start + delta)))[0]
-            under = (outside & (away < -0.0005) & (away > -0.03)).astype(float)
-            bad += samples.to_vertices(np.repeat(under[:, None], 3, axis=1), under)[:, 0]
-        return bad
-
-    was, share = hidden(delta * 0), np.ones((len(start), 1))
-    best_delta, after = delta * 0, before
-    for _ in range(5):
-        now = count(delta * share)
-        if sum(now.values()) < sum(after.values()):
-            best_delta, after = delta * share, now
-        worse = hidden(delta * share) > was
-        if not worse.any():
+            away = posed.signed(samples.at(
+                transform(matrices, start + outward * amount[:, None])))[0]
+            short = np.where(outside & (away > -0.03), np.clip(-away, 0, limit), 0)
+            part = samples.to_vertices(np.repeat(short[:, None], 3, axis=1), short)[:, 0]
+            need = np.maximum(need, part)
+        amount = np.minimum(blur(amount + need, near), limit)
+    best, after = np.zeros_like(start), before
+    for share in (1, 0.5, 0.25):
+        delta = outward * (amount * share)[:, None]
+        now = count(delta)
+        if sum(now.values()) < sum(after.values()) and not (
+                crumpled(start, start + delta, proper(faces)).any()):
+            best, after = delta, now
             break
-        share[worse] = 0
-        share = np.minimum(share, smooth(share, edges, 3))
-    delta = best_delta
-    if sum(after.values()) >= sum(before.values()):
+    if after is before:
         return before, before, 0.0
-    settled, changed = calm(co, co + delta[inverse], tris, skin.surface)
-    if changed:
-        calmer = count(settled[first] - start)
-        if sum(calmer.values()) <= max(sum(after.values()) * 1.2, 20):
-            delta, after = settled[first] - start, calmer
-        else:
-            settled = co + delta[inverse]
-    move_garment(objects, parts, settled - co)
-    return before, after, float(np.linalg.norm(delta, axis=1).max())
+    move_garment(objects, parts, best[inverse])
+    return before, after, float(np.linalg.norm(best, axis=1).max())
+
+
+def cover_tips(co, tris, body, gap, depth=0.01):
+    """Let the fabric out where a small part of the body sticks through a face.
+
+    The other checks test points of the fabric; this one tests the points of the body.
+    """
+    first, inverse = weld(co)
+    start, faces = co[first].copy(), proper(inverse[tris])
+    normals = body.normals
+    broad = unit(smooth(normals, body.edges, 12))
+    inside = ((body.co > start.min(0) - 0.01) & (body.co < start.max(0) + 0.01)).all(1)
+    tips = np.unique(np.flatnonzero(inside)[weld(body.co[inside])[0]]) if inside.any() else ()
+    # Skin folds face each other and are not meant to carry the fabric.
+    tips = [tip for tip in tips if normals[tip] @ broad[tip] > 0.6 and body.tree.ray_cast(
+        Vector(body.co[tip] + broad[tip] * 0.0005), Vector(broad[tip]), 0.04)[2] is None]
+    original = start.copy()
+    near = None
+    for _ in range(4):
+        tree = BVHTree.FromPolygons(start.tolist(), faces.tolist())
+        need, way = np.zeros(len(start)), np.zeros((len(start), 3))
+        for tip in tips:
+            _hit, _normal, face, away = tree.ray_cast(
+                Vector(body.co[tip]), Vector(-broad[tip]), depth)
+            if face is None:
+                continue
+            for corner in faces[face]:
+                if away + gap > need[corner]:
+                    need[corner], way[corner] = away + gap, broad[tip]
+        if not need.any():
+            break
+        near = near or neighbours(start, 0.015)
+        a, b, share = near
+        amount = np.zeros(len(start))
+        np.maximum.at(amount, a, need[b] * share)
+        total = np.stack([np.bincount(a, (need[b] * share) * way[b, k], minlength=len(start))
+                          for k in range(3)], axis=1)
+        start += unit(total) * amount[:, None]
+    for _ in range(6):  # rather a little skin than a crease
+        bad = crumpled(original, start, faces)
+        if near is None or not bad.any():
+            break
+        back = np.zeros(len(start))
+        np.maximum.at(back, near[0], bad[near[1]].astype(float))
+        start = start + (original - start) * back[:, None]
+    return start[inverse]
+
+
+def proper(faces):
+    """Faces with three different corners."""
+    return faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
+                 & (faces[:, 2] != faces[:, 0])]
+
+
+def neighbours(co, reach):
+    """Pairs of vertices closer than reach, with a weight that fades with the distance.
+
+    Works through space, so the inner and outer layer of thick fabric stay together.
+    """
+    tree = KDTree(len(co))
+    for number, place in enumerate(co):
+        tree.insert(Vector(place), number)
+    tree.balance()
+    a, b, w = [], [], []
+    for number, place in enumerate(co):
+        for _co, other, distance in tree.find_n(Vector(place), 60):
+            if distance < reach:
+                a.append(number)
+                b.append(other)
+                w.append((1 - (distance / reach) ** 2) ** 2)
+    return np.array(a), np.array(b), np.array(w)
+
+
+def blur(values, near):
+    a, b, w = near
+    size = len(values)
+    return np.bincount(a, w * values[b], minlength=size) / np.bincount(a, w, minlength=size)
 
 
 # -------------------------------------------------------------- other bodies
@@ -3298,7 +3357,9 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
             plain, ready = (sunk(rest, Surface(shape, shapes[2])) for shape in shapes[:2])
             # DAZ Studio does not always update clothing while a script runs, so look at
             # where the clothing really is instead of trusting that it followed the morph.
-            if plain < ready or (method == "BLENDER" and item.get("base") and plain < 0.002):
+            far = [np.clip(np.abs(Surface(shape, shapes[2]).signed(rest)[0]), 0, 0.05).mean()
+                   for shape in shapes[:2]]
+            if 3 * plain + far[0] < 3 * ready + far[1]:
                 co = refit(rest, tris, *shapes)
                 mesh["cp77_fit"] = "fitted from Genesis to V's body in Blender"
             else:
@@ -3879,7 +3940,7 @@ def open_item(item, fix, body, key, options, shapes=None):
     garment["cp77_item"] = name
     garment["cp77_body_key"] = key
     before, after, _moved = pose_test(
-        body_meshes(garment), body, options["repair"], options["repair_limit"])
+        body_meshes(garment), body, options["repair"], options["loosen"])
     lines = [f"  {info['parts']} submeshes, {info['after']} vertices, "
              f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
              f"(was {sum(before.values())})"]
@@ -4362,7 +4423,7 @@ def saved_props():
         "repair": BoolProperty(
             name="Fix clipping in motion",
             description="Loosen the garment where skin pokes through in five test poses"),
-        "repair_limit": FloatProperty(
+        "loosen": FloatProperty(
             name="Max loosening", min=0.001, max=0.05, precision=4, subtype="DISTANCE"),
         "weights": EnumProperty(name="Fit", items=[
             ("AUTO", "Automatic", "Follows the body; loose parts are smoothed like a skirt"),
@@ -4913,7 +4974,7 @@ class CP77_OT_bridge_pose(BridgeOperator, bpy.types.Operator):
         settings.need_body()
         _collection, objects = settings.active_garment()
         before, after, moved = pose_test(
-            objects, settings.body, self.repair, settings.repair_limit)
+            objects, settings.body, self.repair, settings.loosen)
         lines = [f"{label}: {before[label]}" + (f" to {after[label]}" if self.repair else "")
                  for label in before]
         show_report("Points poking through per pose", lines)
@@ -4965,7 +5026,7 @@ class CP77_PT_bridge_shape(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("shape", "budget", "split", "push", "gap", "repair", "repair_limit"):
+        for name in ("shape", "budget", "split", "push", "gap", "repair", "loosen"):
             layout.prop(s, name)
         layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
