@@ -15,7 +15,7 @@ Tidak ada file DAZ asli yang diubah. Untuk menghapus morph, hapus file .dsf-nya.
 
 bl_info = {
     "name": "CP77 DAZ Bridge",
-    "version": (3, 3, 0),
+    "version": (3, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Jadikan badan Cyberpunk sebagai morph Genesis, lalu bawa bajunya kembali",
@@ -337,11 +337,14 @@ class Genesis:
         self.geometry_id = shape["id"]
         self.url = data.get("asset_info", {}).get("id", "")
         self.co = daz_to_blender(shape["vertices"]["values"])
-        tris = []
+        tris, kinds = [], []
         for poly in shape["polylist"]["values"]:
             corner = poly[2:]
             tris += [(corner[0], corner[k], corner[k + 1]) for k in range(1, len(corner) - 1)]
+            kinds += [poly[1]] * (len(corner) - 2)
         self.tris = np.array(tris, dtype=np.int64)
+        self.surfaces = shape.get("polygon_material_groups", {}).get("values", [])
+        self.tri_surface = np.array(kinds, dtype=np.int64)
         self.joints, self.parents, self.ends, self.ids = {}, {}, {}, {}
         tops = [n for n in nodes if n.get("type") == "figure"] + [
             n for n in nodes if not n.get("parent")] + nodes
@@ -537,10 +540,11 @@ def open_border(surface):
     return border
 
 
-def wrap(co, tris, target, rounds=24, reach=0.06):
+def wrap(co, tris, target, rounds=24, reach=0.06, skip=None, stiff=20, least=1):
     """Tarik mesh ke permukaan tujuan sambil menjaga kehalusannya.
 
     Bagian tanpa pasangan (kepala, mata, gigi) ikut bergeser bersama tetangganya.
+    skip menandai titik yang tidak boleh menempel, misalnya bagian dalam mulut.
     """
     first, inverse = weld(co)
     start = co[first]
@@ -561,6 +565,8 @@ def wrap(co, tris, target, rounds=24, reach=0.06):
         distance = np.linalg.norm(hit - now, axis=1)
         trust = agree * (edge_share < 0.01) * (distance < reach)
         good = trust > 0.5
+        if skip is not None:
+            good &= ~skip[first]
         if not good.any():
             raise ValueError("Badan V dan Genesis tidak bertemu. Cek apakah badannya benar.")
         step = np.where(good[:, None], hit - now, 0)
@@ -571,7 +577,7 @@ def wrap(co, tris, target, rounds=24, reach=0.06):
         # Arah sebaliknya: lekuk badan V yang belum tersentuh menarik Genesis ke sana.
         step = step + reverse_pull(now + step, faces, probes, probe_normals, reach)
         shift = shift + step
-        shift = smooth(shift, edges, int(round(20 * (1 - progress) ** 2)) + 1)
+        shift = smooth(shift, edges, int(round(stiff * (1 - progress) ** 2)) + least)
     final = start + shift
     return final[inverse], good[inverse]
 
@@ -652,11 +658,321 @@ def facing_turn(joints):
     return turn
 
 
+# ----------------------------------------------------------------- kepala V
+
+JAW = "mid_J_jaw_JNT"  # tulang yang hanya ada di mesh kepala
+NOT_SKIN = ("Mouth", "Teeth", "EyeSocket", "Pupils", "Irises", "Sclera", "Cornea",
+            "EyeMoisture", "EyeReflection", "Tear", "Lacrimals", "InnerMouth", "Gums", "Tongue")
+EYES = ("Pupils", "Irises", "Sclera", "Cornea", "EyeMoisture", "EyeReflection")
+TEETH = ("Teeth", "Gums")
+
+
+def is_head(obj):
+    if obj.type == "ARMATURE":
+        return JAW in obj.data.bones
+    return obj.type == "MESH" and JAW in obj.vertex_groups
+
+
+def head_of(collection):
+    """Koleksi kepala yang diimpor bersama badan ini, kalau ada."""
+    folder = bpy.data.collections.get(collection.get("cp77_head", ""))
+    return folder if folder and body_meshes(folder) else None
+
+
+def outer_skin(co, tris):
+    """Hanya permukaan yang terlihat dari luar: tanpa rongga mata, mulut, dan hidung."""
+    surface = Surface(co, tris)
+    middle = surface.co[surface.tris].mean(1)
+    a, b, c = (surface.co[surface.tris[:, k]] for k in range(3))
+    normal = unit(np.cross(b - a, c - a))
+    n = np.arange(60) + 0.5
+    turn, lift = np.pi * (1 + 5 ** 0.5) * n, 1 - 2 * n / 60
+    around = np.stack([np.cos(turn) * np.sqrt(1 - lift ** 2),
+                       np.sin(turn) * np.sqrt(1 - lift ** 2), lift], axis=1)
+    seen = np.zeros(len(middle), dtype=bool)
+    for i, (at, out) in enumerate(zip(middle, normal)):
+        facing = around @ out
+        start = Vector(at + out * 1e-4)
+        free = 0
+        for k in np.argsort(-facing)[:18]:
+            if surface.tree.ray_cast(start, Vector(around[k]), 0.5)[0] is None:
+                free += 1
+                if free == 4:
+                    seen[i] = True
+                    break
+    return surface.co, surface.tris[seen]
+
+
+def face_profile(tree, heights, side=0.0):
+    """Kedalaman muka (y) di tiap ketinggian, dilihat dari depan. Kosong = nan."""
+    out = np.full(len(heights), np.nan)
+    for i, z in enumerate(heights):
+        hit = tree.ray_cast(Vector((side, -2, z)), Vector((0, 1, 0)))[0]
+        if hit is not None:
+            out[i] = hit.y
+    return out
+
+
+def deepest(depth, heights, low, high):
+    """Titik profil paling masuk dibanding garis lurus antara dua ketinggian."""
+    inside = np.flatnonzero((heights > low) & (heights < high) & np.isfinite(depth))
+    if len(inside) < 3:
+        return None
+    z, y = heights[inside], depth[inside]
+    line = y[0] + (y[-1] - y[0]) * (z - z[0]) / (z[-1] - z[0])
+    k = (y - line).argmax()
+    return np.array([0, y[k], z[k]])
+
+
+def shared_marks(tree, eye, lip_top, lip_bottom):
+    """Titik wajah yang dicari dengan cara sama di kedua kepala (menghadap -Y)."""
+    marks = {}
+    z = np.arange(lip_bottom - 0.06, eye + 0.07, 0.0005)
+    y = face_profile(tree, z)
+    nose = np.flatnonzero((z > lip_top + 0.006) & (z < eye - 0.004) & np.isfinite(y))
+    if not len(nose):
+        raise ValueError("hidung tidak terbaca")
+    tip = nose[y[nose].argmin()]
+    marks["ujung hidung"] = np.array([0, y[tip], z[tip]])
+    marks["bawah hidung"] = deepest(y, z, lip_top, z[tip])
+    marks["pangkal hidung"] = deepest(y, z, z[tip], eye + 0.035)
+    chin = np.flatnonzero((z < lip_bottom - 0.01) & (z > lip_bottom - 0.035) & np.isfinite(y))
+    if len(chin):
+        k = chin[y[chin].argmin()]
+        marks["dagu"] = np.array([0, y[k], z[k]])
+        marks["bawah bibir"] = deepest(y, z, z[k], lip_bottom)
+        under = tree.ray_cast(Vector((0, y[k] + 0.015, lip_bottom - 0.12)), Vector((0, 0, 1)))[0]
+        if under is not None and under.z > lip_bottom - 0.06:
+            marks["bawah dagu"] = np.array(under)
+    # sayap hidung: tempat kedalaman melompat paling tajam ke samping
+    if marks["bawah hidung"] is not None:
+        level = (marks["bawah hidung"][2] * 2 + z[tip]) / 3
+        x = np.arange(0.006, 0.03, 0.0005)
+        for sign in (1, -1):
+            row = np.array([face_profile(tree, [level], sign * v)[0] for v in x])
+            jump = np.diff(row)
+            if np.isfinite(jump).any():
+                k = int(np.nanargmax(jump))
+                marks[f"sayap hidung {sign}"] = np.array([sign * x[k], row[k], level])
+    for name, at, way in (
+            ("ubun", (0, marks["ujung hidung"][1] + 0.10, eye + 0.4), (0, 0, -1)),
+            ("belakang", (0, 2, eye + 0.02), (0, -1, 0)),
+            ("dahi", (0, -2, eye + 0.05), (0, 1, 0)),
+            ("pelipis 1", (2, marks["ujung hidung"][1] + 0.07, eye + 0.04), (-1, 0, 0)),
+            ("pelipis -1", (-2, marks["ujung hidung"][1] + 0.07, eye + 0.04), (1, 0, 0))):
+        hit = tree.ray_cast(Vector(at), Vector(way))[0]
+        if hit is not None:
+            marks[name] = np.array(hit)
+    return {k: v for k, v in marks.items() if v is not None}
+
+
+def cyberpunk_face(folder, turn, surface):
+    """Titik acuan wajah V dari tulang wajahnya. Kiri = sisi +x setelah diputar."""
+    bones = {}
+    for obj in folder.all_objects:
+        if obj.type == "ARMATURE":
+            for bone in obj.data.bones:
+                bones[bone.name] = turn @ np.array(obj.matrix_world @ bone.head_local)
+
+    def mean(*names):
+        return np.mean([bones[n] for n in names], axis=0)
+
+    marks = {}
+    try:
+        for side, sign in (("l", 1), ("r", -1)):
+            p = f"{side}_J_"
+            marks[f"mata dalam {sign}"] = bones[p + "eye_lid_corner_inside_0_JNT"]
+            marks[f"mata luar {sign}"] = mean(p + "eye_lid_up_rowA_3_JNT", p + "eye_lid_dn_rowA_3_JNT")
+            marks[f"mata atas {sign}"] = mean(p + "eye_lid_up_rowA_1_JNT", p + "eye_lid_up_rowA_2_JNT")
+            marks[f"mata bawah {sign}"] = mean(p + "eye_lid_dn_rowA_1_JNT", p + "eye_lid_dn_rowA_2_JNT")
+            marks[f"sudut bibir {sign}"] = mean(p + "mug_mouth_rowA_3_JNT", p + "mug_mouth_rowA_4_JNT")
+        marks["bibir atas"] = mean("l_J_mug_mouth_rowA_0_JNT", "r_J_mug_mouth_rowA_0_JNT")
+        marks["bibir bawah"] = mean("l_J_mug_mouth_rowA_6_JNT", "r_J_mug_mouth_rowA_6_JNT")
+        head = bones["Head"]
+    except KeyError as error:
+        raise ValueError(f"tulang wajah {error} tidak ada") from None
+    for sign in (1, -1):  # telinga tidak punya tulang; posisinya tetap terhadap tulang Head
+        for name, x, y, z in EARS:
+            marks[f"telinga {name} {sign}"] = head + [sign * x, y, z]
+    names = list(marks)
+    found = surface.closest(np.array([marks[n] for n in names]))[0]
+    return dict(zip(names, found))
+
+
+def genesis_face(genesis, co):
+    """Titik acuan wajah Genesis dari batas material: kelopak mata, bibir, dan telinga."""
+    index = {name.lower(): n for n, name in enumerate(genesis.surfaces)}
+    missing = [n for n in ("Lips", "Ears", "EyeSocket", "Face") if n.lower() not in index]
+    if missing:
+        raise ValueError("figure ini tidak punya material " + ", ".join(missing))
+
+    def points(name):
+        return np.unique(genesis.tris[genesis.tri_surface == index[name.lower()]])
+
+    marks, rims = {}, {}
+    rim = np.intersect1d(points("EyeSocket"), points("Face"))
+    for sign in (1, -1):
+        edge = rim[co[rim, 0] * sign > 0]
+        ear = points("Ears")
+        ear = ear[co[ear, 0] * sign > 0]
+        if len(edge) < 6 or len(ear) < 6:
+            raise ValueError("batas kelopak mata atau telinga tidak terbaca")
+        rims[sign] = edge
+        inner, outer = edge[(co[edge, 0] * sign).argmin()], edge[(co[edge, 0] * sign).argmax()]
+        marks[f"mata dalam {sign}"], marks[f"mata luar {sign}"] = co[inner], co[outer]
+        middle = np.abs(co[edge, 0] - (co[inner, 0] + co[outer, 0]) / 2)
+        near = edge[middle < 0.25 * abs(co[outer, 0] - co[inner, 0])]
+        half = np.median(co[near, 2])
+        marks[f"mata atas {sign}"] = co[near[co[near, 2] >= half]].mean(0)
+        marks[f"mata bawah {sign}"] = co[near[co[near, 2] < half]].mean(0)
+        marks[f"telinga atas {sign}"] = co[ear[co[ear, 2].argmax()]]
+        marks[f"telinga bawah {sign}"] = co[ear[co[ear, 2].argmin()]]
+        marks[f"telinga belakang {sign}"] = co[ear[co[ear, 1].argmax()]]
+    lips = points("Lips")
+    marks["sudut bibir 1"] = co[lips[co[lips, 0].argmax()]]
+    marks["sudut bibir -1"] = co[lips[co[lips, 0].argmin()]]
+    centre = lips[np.abs(co[lips, 0]) < 0.004]
+    if not len(centre):
+        raise ValueError("bibir tidak terbaca")
+    marks["bibir atas"] = co[centre[co[centre, 2].argmax()]] * [0, 1, 1]
+    marks["bibir bawah"] = co[centre[co[centre, 2].argmin()]] * [0, 1, 1]
+    return marks, rims
+
+
+def ease_up(z, low, high):
+    """0 di bawah low, 1 di atas high, peralihan halus di antaranya."""
+    t = np.clip((z - low) / max(high - low, 1e-3), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def bend_space(source, target, ease=1e-4):
+    """Thin-plate spline 3D: fungsi halus yang membawa titik source ke target."""
+    n = len(source)
+    distance = np.linalg.norm(source[:, None] - source[None], axis=2)
+    side = np.c_[np.ones(n), source]
+    matrix = np.zeros((n + 4, n + 4))
+    matrix[:n, :n] = -distance + ease * np.eye(n)
+    matrix[:n, n:], matrix[n:, :n] = side, side.T
+    solved = np.linalg.lstsq(matrix, np.r_[target, np.zeros((4, 3))], rcond=None)[0]
+
+    def move(points):
+        out = np.empty((len(points), 3))
+        for start in range(0, len(points), 4000):
+            p = points[start:start + 4000]
+            d = np.linalg.norm(p[:, None] - source[None], axis=2)
+            out[start:start + 4000] = -d @ solved[:n] + np.c_[np.ones(len(p)), p] @ solved[n:]
+        return out
+    return move
+
+
+def similarity(a, b):
+    """Geser, putar, dan skala seragam terbaik dari titik a ke b."""
+    ca, cb = a.mean(0), b.mean(0)
+    u, d, vt = np.linalg.svd((b - cb).T @ (a - ca))
+    flip = np.diag([1, 1, np.sign(np.linalg.det(u @ vt))])
+    turn = u @ flip @ vt
+    scale = (d * np.diag(flip)).sum() / max(((a - ca) ** 2).sum(), 1e-12)
+    return lambda p: scale * (p - ca) @ turn.T + cb
+
+
+def pieces(tris, chosen):
+    """Bagian-bagian terpisah di antara segitiga terpilih."""
+    part = tris[chosen]
+    if not len(part):
+        return []
+    points, local = np.unique(part, return_inverse=True)
+    local = local.reshape(-1, 3)
+    label = np.arange(len(points))
+    while True:
+        low = label[local].min(1)
+        fresh = label.copy()
+        for k in range(3):
+            np.minimum.at(fresh, local[:, k], low)
+        fresh = fresh[fresh]
+        if (fresh == label).all():
+            return [points[label == n] for n in np.unique(label)]
+        label = fresh
+
+
+def fit_head(genesis, posed, body_shape, folder, turn, body_surface, neck):
+    """Bentuk kepala V pada mesh Genesis. Balikan posisi semua vertex (badan tidak berubah)."""
+    co, tris = body_geometry(folder)
+    outer_co, outer_tris = outer_skin(co @ turn.T, tris)
+    surface = Surface(outer_co, outer_tris)
+    v_marks = cyberpunk_face(folder, turn, surface)
+    v_marks.update(shared_marks(surface.tree, v_marks["mata atas 1"][2],
+                                v_marks["bibir atas"][2], v_marks["bibir bawah"][2]))
+    g_marks, rims = genesis_face(genesis, posed)
+    kinds = [str(name).lower() for name in genesis.surfaces]
+    inner = np.isin(genesis.tri_surface,
+                    [n for n, k in enumerate(kinds) if k in {x.lower() for x in NOT_SKIN}])
+    skin = Surface(posed, genesis.tris[~inner])
+    g_marks.update(shared_marks(skin.tree, g_marks["mata atas 1"][2],
+                                g_marks["bibir atas"][2], g_marks["bibir bawah"][2]))
+    names = [n for n in g_marks if n in v_marks]
+    a = np.array([g_marks[n] for n in names])
+    b = np.array([v_marks[n] for n in names])
+    # Leher bawah sudah pas dari tahap badan, jadi menjadi jangkar.
+    low, high = neck
+    ring = np.flatnonzero((body_shape[:, 2] > low - 0.05) & (body_shape[:, 2] < low)
+                          & (np.abs(body_shape[:, 0]) < 0.12))
+    ring = ring[:: max(1, len(ring) // 40)]
+    move = bend_space(np.r_[a, posed[ring]], np.r_[b, body_shape[ring]])
+    part = ease_up(posed[:, 2], low, high)[:, None]
+    region = np.flatnonzero(part[:, 0] > 0)
+    start = body_shape.copy()
+    start[region] += part[region] * (move(posed[region]) - body_shape[region])
+
+    every = Surface(np.r_[body_surface.co, surface.co],
+                    np.r_[body_surface.tris, surface.tris + len(body_surface.co)])
+    skip = np.zeros(len(posed), dtype=bool)
+    skip[np.unique(genesis.tris[inner])] = True
+    shape, good = wrap(start, genesis.tris, every, 14, 0.012, skip, 12, 2)
+    shape = start + part * (shape - start)
+    balls = []
+    # Bola mata dan gigi tidak boleh penyok: pindahkan utuh.
+    for group in (EYES, TEETH):
+        ids = [n for n, k in enumerate(kinds) if k in {x.lower() for x in group}]
+        for piece in pieces(genesis.tris, np.isin(genesis.tri_surface, ids)):
+            if group is EYES:
+                edge = rims[1 if posed[piece, 0].mean() > 0 else -1]
+                shape[piece] = similarity(posed[edge], shape[edge])(posed[piece])
+                balls.append(piece)
+            else:
+                shape[piece] = similarity(posed[piece], start[piece])(posed[piece])
+    keep_lids_out(genesis, posed, shape, balls)
+    face = part[:, 0] > 0.99
+    gap = np.linalg.norm(every.closest(shape[face & good])[0] - shape[face & good], axis=1)
+    note = f"kepala selisih {gap.mean() * 1000:.1f} mm, {len(names)} titik acuan"
+    return shape, note
+
+
+def keep_lids_out(genesis, before, shape, balls):
+    """Kelopak dan rongga mata tetap di luar bola mata, sejauh jarak aslinya."""
+    for sign in (1, -1):
+        mine = [p for p in balls if before[p, 0].mean() * sign > 0]
+        if not mine:
+            continue
+        ball = max(mine, key=lambda p: np.ptp(before[p], axis=0).prod())
+        old, new = (np.ptp(c[ball], axis=0) / 2 + c[ball].min(0) for c in (before, shape))
+        size = np.linalg.norm(before[ball] - old, axis=1).max()
+        grown = np.linalg.norm(shape[ball] - new, axis=1).max() / size
+        skin = np.setdiff1d(np.arange(len(shape)), np.concatenate(balls))
+        far = np.linalg.norm(before[skin] - old, axis=1)
+        skin, far = skin[far < 1.5 * size], far[far < 1.5 * size]
+        away = shape[skin] - new
+        now = np.linalg.norm(away, axis=1)
+        least = np.minimum(far, 1.02 * size) * grown
+        low = now < least
+        shape[skin[low]] = new + away[low] * (least[low] / np.maximum(now[low], 1e-9))[:, None]
+
+
 def build_morph(genesis, collection, rounds=24):
     """Bentuk badan V untuk Genesis (frame Blender-DAZ, meter).
 
     Balikan: delta di pose V (untuk mengirim baju), delta di pose Genesis sendiri (untuk
-    slider), pergeseran sendi untuk slider, titik yang cocok, dan selisihnya.
+    slider), pergeseran sendi untuk slider, titik yang cocok, selisihnya, (delta, sendi)
+    slider kepala atau None, dan catatan.
     """
     joints = cyberpunk_joints(collection)
     turn = facing_turn(joints)
@@ -666,18 +982,62 @@ def build_morph(genesis, collection, rounds=24):
     wanted = {n: turn @ p for n, p in joints.items()}
     posed, bend, _move = pose_genesis(genesis, wanted)
     final, matched = wrap(posed, genesis.tris, target, rounds)
+    matched &= posed[:, 2] < target.co[:, 2].max()
+    # Badan V berakhir di leher. Di atasnya wajah Genesis dibiarkan utuh, hanya ikut bergeser.
+    top = target.co[:, 2].max()
+    neck = (top - 0.03, top + 0.03)
+    ring = matched & (posed[:, 2] > top - 0.05) & (posed[:, 2] < top) & (np.abs(posed[:, 0]) < 0.1)
+    lift = (final[ring] - posed[ring]).mean(0) if ring.any() else np.zeros(3)
+    part = ease_up(posed[:, 2], *neck)[:, None]
+    final = final * (1 - part) + (posed + lift) * part
     gap = np.linalg.norm(target.closest(final[matched])[0] - final[matched], axis=1)
     # Bentuk yang sama, dikembalikan ke pose asli Genesis.
     rest, plain, move = pose_genesis(genesis, own_pose(genesis, wanted))
     back = plain @ np.linalg.inv(bend)
     rest = rest + np.einsum("nij,nj->ni", back, final - posed)
+
+    def joint(bone, at):
+        there = move(bone, at)
+        return there + lift * ease_up(there[2], *neck) - at
+
     shifts = {}
     for bone, at in genesis.joints.items():
         if bone in genesis.parents:  # node figure sendiri tidak digeser
             end = genesis.ends.get(bone)
             shifts[genesis.ids[bone]] = (
-                move(bone, at) - at, None if end is None else move(bone, end) - end)
-    return final - genesis.co, rest - genesis.co, shifts, matched, gap
+                joint(bone, at), None if end is None else joint(bone, end))
+    head, note, folder = None, "", head_of(collection)
+    if folder:
+        try:
+            shape, note = fit_head(genesis, posed, final, folder, turn, target, neck)
+            change = np.einsum("nij,nj->ni", back, shape - final)
+            head = change, face_shifts(genesis, change)
+            final = shape
+        except ValueError as error:
+            note = f"slider kepala dilewati, {error}"
+    return final - genesis.co, rest - genesis.co, shifts, matched, gap, head, note
+
+
+def face_shifts(genesis, change):
+    """Sendi wajah (mata, rahang, bibir) ikut bagian wajah yang digerakkannya."""
+    root = next((b for b in genesis.joints if b.lower() == "head"), None)
+    shifts = {}
+    for bone in genesis.joints:
+        above = genesis.parents.get(bone)
+        while above and above != root:
+            above = genesis.parents.get(above)
+        values = np.asarray(genesis.weights.get(bone, ()), dtype=float)
+        if not above or not len(values):
+            continue
+        index, weight = values[:, 0].astype(np.int64), values[:, 1] ** 2
+        shift = (change[index] * weight[:, None]).sum(0) / max(weight.sum(), 1e-9)
+        shifts[genesis.ids[bone]] = (shift, shift if bone in genesis.ends else None)
+    return shifts
+
+
+# telinga V terhadap tulang Head, meter: (nama, ke samping, ke belakang, ke atas)
+EARS = (("atas", 0.0753, -0.0071, 0.0628), ("bawah", 0.0666, -0.0183, 0.0074),
+        ("belakang", 0.0809, 0.0133, 0.0404))
 
 
 # ------------------------------------------------------------- tulis ke DAZ
@@ -713,13 +1073,13 @@ def joint_formulas(genesis, figure, name, shifts):
     return formulas
 
 
-def write_morph(figure_path, genesis, delta, label, shifts=None):
+def write_morph(figure_path, genesis, delta, label, shifts=None, part=""):
     """shifts diisi: slider untuk dipakai sendiri. Kosong: morph tersembunyi untuk mengirim."""
     figure_path = Path(figure_path)
     root = library_root(figure_path)
     sending = shifts is None
-    name = f"CP77_{safe_name(label)}" + (SEND if sending else "")
-    title = f"CP77 {label}" + (" (untuk kirim baju)" if sending else "")
+    name = f"CP77_{safe_name(label)}" + (SEND if sending else part and f"_{part}")
+    title = f"CP77 {label}" + (" (untuk kirim baju)" if sending else part and f" {part}")
     path = figure_path.parent / "Morphs" / VENDOR / "Body" / f"{name}.dsf"
     asset = "/" + quote(path.relative_to(root).as_posix())
     figure = genesis.url or "/" + quote(figure_path.relative_to(root).as_posix())
@@ -2220,10 +2580,15 @@ def prepare(settings, paths, cli):
     key = safe_name(settings.label)
     for path in figures:
         genesis = Genesis(path)
-        delta, own, shifts, matched, gap = build_morph(genesis, settings.body)
+        delta, own, shifts, matched, gap, head, note = build_morph(genesis, settings.body)
         write_morph(path, genesis, delta, settings.label)
         slider = write_morph(path, genesis, own, settings.label, shifts)
         lines.append(f"Slider 'CP77 {settings.label}': {slider}")
+        if head:
+            slider = write_morph(path, genesis, head[0], settings.label, head[1], "Kepala")
+            lines.append(f"Slider 'CP77 {settings.label} Kepala': {slider}")
+        if note:
+            lines.append(f"{path.stem}: {note}")
         shapes[path.stem] = (genesis.co + delta).astype(np.float32)
         shapes[path.stem + "_tris"] = genesis.tris.astype(np.int32)
         root = library_root(path)
@@ -3035,6 +3400,7 @@ class BodyFiles(BridgeOperator):
         paths = list(dict.fromkeys(paths))  # .mesh dan .glb yang sama tidak dobel
         before = set(bpy.data.objects)
         folders = set(bpy.data.collections)
+        source = {}
         # Material tidak dipakai; kalau aktif, IO Suite memperingatkan tekstur yang hilang.
         suite = getattr(context.scene, "cp77_panel_props", None)
         materials = getattr(suite, "with_materials", None)
@@ -3042,10 +3408,12 @@ class BodyFiles(BridgeOperator):
             suite.with_materials = False
         try:
             for path in paths:
+                known = set(bpy.data.objects)
                 if hasattr(bpy.types, "IO_SCENE_GLTF_OT_cp77"):
                     bpy.ops.io_scene_gltf.cp77(filepath=str(path))
                 else:
                     bpy.ops.import_scene.gltf(filepath=str(path))
+                source.update({o: path for o in bpy.data.objects if o not in known})
         finally:
             if materials:
                 suite.with_materials = True
@@ -3054,20 +3422,37 @@ class BodyFiles(BridgeOperator):
                 if o.type == "ARMATURE" or (o.type == "MESH" and o.vertex_groups)]
         if not any(o.type == "MESH" for o in keep):
             raise ValueError("Tidak ada mesh ber-weight di file itu.")
-        main = next((p for p in paths if "base__full" in p.stem), paths[0])
+        heads = [o for o in keep if is_head(o)]
+        # Penutup sambungan menumpuk di atas badan; bentuknya sudah ada di badan dan kepala.
+        covers = [o for o in keep if source.get(o) and "seamfix" in source[o].stem.lower()]
+        rest = [p for p in paths if "seamfix" not in p.stem.lower()
+                and not any(source.get(o) == p for o in heads)]
+        if not rest:
+            for obj in added:
+                bpy.data.objects.remove(obj)
+            raise ValueError("Ini hanya kepala. Pilih juga .glb badan dan kedua lengannya.")
+        main = next((p for p in rest if "base__full" in p.stem), rest[0])
         collection = bpy.data.collections.new(f"BADAN_{main.stem}")
         context.scene.collection.children.link(collection)
+        if heads:  # terpisah, supaya baju tetap memakai rangka dan weight badan
+            folder = bpy.data.collections.new(f"KEPALA_{main.stem}")
+            context.scene.collection.children.link(folder)
+            collection["cp77_head"] = folder.name
         for obj in added:
             if obj not in keep:
                 bpy.data.objects.remove(obj)
                 continue
+            if obj in covers:
+                bpy.data.objects.remove(obj)
+                continue
             for old in list(obj.users_collection):
                 old.objects.unlink(obj)
-            collection.objects.link(obj)
-        for folder in [c for c in bpy.data.collections if c not in folders and c != collection]:
-            if not folder.all_objects:
-                bpy.data.collections.remove(folder)
-        return chosen, collection, sum(o.type == "MESH" for o in keep)
+            (folder if obj in heads else collection).objects.link(obj)
+        for empty in [c for c in bpy.data.collections if c not in folders and c != collection]:
+            if not empty.all_objects:
+                bpy.data.collections.remove(empty)
+        return chosen, collection, len(body_meshes(collection)) + sum(
+            o.type == "MESH" for o in heads)
 
     def to_glb(self, context, path):
         twin = exported_glb(path)
@@ -3109,7 +3494,7 @@ class CP77_OT_bridge_import_body(BodyFiles, bpy.types.Operator):
 class CP77_OT_bridge_prepare(BodyFiles, bpy.types.Operator):
     bl_idname = "cp77bridge.prepare"
     bl_label = "Buat morph dari .glb badan"
-    bl_description = "Pilih .glb badan dan kedua lengan sekaligus; sekali untuk tiap badan"
+    bl_description = "Pilih .glb badan, kedua lengan, dan kepala (opsional) sekaligus; sekali untuk tiap badan"
 
     def work(self, context, settings):
         paths, collection, _parts = self.import_files(context)
