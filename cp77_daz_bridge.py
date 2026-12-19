@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 6, 0),
+    "version": (4, 6, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ import numpy as np
 from bpy.props import (
     BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty,
 )
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
@@ -2785,6 +2786,69 @@ def show_report(title, lines):
 
 # -------------------------------------------------------------------- export
 
+BONE_AXES = {  # glTF rotation (x, y, z, w) of some bones in the meshes that WolvenKit exports
+    "Hips": (0.70407, 0.70408, 0.06544, -0.06544),
+    "Spine": (0.70404, 0.70404, -0.06577, 0.06577),
+    "LeftUpLeg": (-0.003, -0.01776, -0.73753, 0.67507),
+    "RightUpLeg": (0.67507, 0.73753, -0.01776, 0.003),
+    "LeftLeg": (-0.01832, -0.03178, -0.73731, 0.67456),
+    "LeftFoot": (-0.34139, -0.31717, -0.61109, 0.63986),
+}
+
+
+def restore_bone_axes(path):
+    """Give the bones in a .glb the axes of the game. Returns False when it has no rig.
+
+    WolvenKit copies the bone rotations into the .mesh, but importers such as the WolvenKit
+    add-on turn the axes of every bone to suit Blender. A wrong axis twists the clothing.
+    """
+    data = path.read_bytes()
+    size = struct.unpack("<I", data[12:16])[0]
+    scene, binary = json.loads(data[20:20 + size]), bytearray(data[20 + size:])
+    if not scene.get("skins"):
+        return False
+    nodes = scene["nodes"]
+    joints = {index for skin in scene["skins"] for index in skin["joints"]}
+
+    def turn(values):
+        return Quaternion((values[3], *values[:3]))
+
+    # The same turn D for every bone: rotation in the file = game rotation * D
+    turns = [turn(BONE_AXES[nodes[i]["name"]]).inverted()
+             @ turn(nodes[i].get("rotation", (0, 0, 0, 1)))
+             for i in joints if nodes[i].get("name") in BONE_AXES]
+    if not turns or turns[0].angle < 0.02 or turns[0].angle > 6.26:
+        return True
+    extra = turns[0]
+    if any(extra.rotation_difference(other).angle % 6.2832 > 0.02
+           and extra.rotation_difference(other).angle < 6.26 for other in turns):
+        return True  # not a change of axes but another skeleton or pose
+    back = extra.inverted()
+    parents = {child: i for i, node in enumerate(nodes) for child in node.get("children", ())}
+    for index in joints:
+        node = nodes[index]
+        rotation = turn(node.get("rotation", (0, 0, 0, 1))) @ back
+        if parents.get(index) in joints:
+            rotation = extra @ rotation
+            node["translation"] = list(extra @ Vector(node.get("translation", (0, 0, 0))))
+        node["rotation"] = [rotation.x, rotation.y, rotation.z, rotation.w]
+    matrix = extra.to_matrix().to_4x4()
+    for skin in scene["skins"]:
+        accessor = scene["accessors"][skin["inverseBindMatrices"]]
+        view = scene["bufferViews"][accessor["bufferView"]]
+        start = 8 + view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        for number in range(accessor["count"]):
+            place = start + 64 * number
+            inverse = Matrix([struct.unpack_from("<4f", binary, place + 16 * k) for k in range(4)])
+            inverse = (matrix @ inverse.transposed()).transposed()  # stored column by column
+            struct.pack_into("<16f", binary, place, *(v for row in inverse for v in row))
+    text = json.dumps(scene, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    path.write_bytes(struct.pack("<4sII", b"glTF", 2, 20 + len(text) + len(binary))
+                     + struct.pack("<I4s", len(text), b"JSON") + text + binary)
+    return True
+
+
 def export_garment(context, collection, path):
     meshes = [o for o in collection.all_objects if o.type == "MESH"]
     rig = armature_of(collection)
@@ -2805,7 +2869,10 @@ def export_garment(context, collection, path):
     selected, active = list(context.selected_objects), context.view_layer.objects.active
     for obj in selected:
         obj.select_set(False)
+    # Blender leaves hidden objects out, and without the rig the clothing would not move.
+    hidden = [(obj, obj.hide_viewport, obj.hide_get()) for obj in [*meshes, rig]]
     for obj in [*meshes, rig]:
+        obj.hide_viewport = False
         obj.hide_set(False)
         obj.select_set(True)
     context.view_layer.objects.active = meshes[0]
@@ -2826,13 +2893,18 @@ def export_garment(context, collection, path):
             obj.name = own
             if other:
                 other.name = wanted
-        for obj in [*meshes, rig]:
+        for obj, viewport, eye in hidden:
             obj.select_set(False)
+            obj.hide_set(eye)
+            obj.hide_viewport = viewport
         for obj in selected:
             obj.select_set(True)
         context.view_layer.objects.active = active
     if "FINISHED" not in result or not path.is_file():
         raise ValueError("Export failed. See the System Console.")
+    if not restore_bone_axes(path):
+        raise ValueError("The rig is missing in the .glb, so the clothing would not move. Make "
+                         f"'{rig.name}' visible in the Outliner and export again.")
     return tool
 
 
