@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 4, 1),
+    "version": (4, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -54,6 +54,7 @@ from bpy.props import (
 )
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
 WELD = 1e-5  # metres; vertices this close count as one (UV seams)
 GS_KEY = "GarmentSupport"
@@ -69,7 +70,7 @@ REPORT = "CP77 Report"
 DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
-    "repair": True, "repair_limit": 0.01, "textures": True, "texture_size": "2048",
+    "repair": True, "repair_limit": 0.01, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
@@ -1451,6 +1452,63 @@ def calm(rest, moved, tris, body=None):
     return result, int(changed.sum())
 
 
+def turns(before, after, tris):
+    """How far the skin around each vertex rotated between two shapes."""
+    edges = unique_edges(tris)
+    a, b = np.concatenate([edges, edges[:, ::-1]]).T
+    old, new = before[b] - before[a], after[b] - after[a]
+    spread = np.stack([np.bincount(a, old[:, i] * new[:, j], minlength=len(before))
+                       for i in range(3) for j in range(3)], axis=1)
+    spread = smooth(spread, edges, 2).reshape(-1, 3, 3)
+    u, _size, vt = np.linalg.svd(spread)
+    flip = np.ones((len(before), 3))
+    flip[:, 2] = np.sign(np.linalg.det(np.einsum("nji,nkj->nik", vt, u)))
+    return np.einsum("nji,nj,nkj->nik", vt, flip, u)
+
+
+def refit(rest, tris, figure, target, figure_tris):
+    """Move clothing from one body shape to another with the same vertices.
+
+    Every point follows all the skin around it instead of only the nearest point, so
+    neighbours can not be sent to opposite sides of a gap.
+    """
+    first, inverse = weld(rest)
+    start, faces = rest[first], inverse[tris]
+    edges = unique_edges(faces)
+    keep, back = weld(figure)
+    old, new, skin_tris = figure[keep], target[keep], back[figure_tris]
+    used = np.unique(skin_tris)
+    tree = KDTree(len(used))
+    for number, index in enumerate(used):
+        tree.insert(Vector(old[index]), int(index))
+    tree.balance()
+    turned = turns(old, new, skin_tris)
+    skin_normal, normal = vertex_normals(old, skin_tris), vertex_normals(start, faces)
+    count = min(24, len(used))
+    near = np.empty((len(start), count), dtype=np.int64)
+    away = np.empty((len(start), count))
+    for number, place in enumerate(start):
+        for slot, (_co, index, distance) in enumerate(tree.find_n(Vector(place), count)):
+            near[number, slot], away[number, slot] = index, distance
+    reach = 0.006 + 0.5 * away[:, :1]
+    facing = np.einsum("nki,ni->nk", skin_normal[near], normal)
+    share = np.exp(-(away ** 2 - away[:, :1] ** 2) / (2 * reach ** 2)) * (0.05 + facing ** 2)
+    share /= share.sum(1, keepdims=True)
+    moved = new[near] + np.einsum("nkij,nkj->nki", turned[near], start[:, None] - old[near])
+    move = (moved * share[:, :, None]).sum(1) - start
+
+    was, is_now = Surface(old, skin_tris), Surface(new, skin_tris)
+    gap = was.signed(start)[0]
+    loose = np.clip((np.abs(gap) - 0.02) / 0.05, 0, 1)[:, None]
+    move = move * (1 - loose) + smooth(move, edges, 60) * loose
+    for _ in range(2):  # keep the distance to the skin
+        distance, _hit, outward = is_now.signed(start + move)
+        lost = np.clip(gap - distance, -0.015, 0.015)[:, None] * (1 - loose)
+        outward = unit(smooth(outward, edges, 6))
+        move = move + smooth(outward * lost, edges, 3)
+    return calm(start, start + move, faces, is_now)[0][inverse]
+
+
 def connected(count, edges):
     """Label per vertex: the lowest vertex number it is connected to."""
     label = np.arange(count)
@@ -1483,7 +1541,7 @@ def fill_smooth(values, edges, area, rounds=600):
     previous = now.copy()
     for number in range(rounds):
         mean = np.stack([np.bincount(i, now[j, k], minlength=len(nodes))
-                         for k in range(3)], axis=1) / degree
+                         for k in range(now.shape[1])], axis=1) / degree
         pace = min(0.97, number / (number + 3))  # momentum: converges in far fewer rounds
         after = now.copy()
         after[free] = (mean + pace * (now - previous) * 0.9)[free]
@@ -1614,7 +1672,9 @@ def garment_weights(co, tris, source, rounds, loose_rounds=0, drape=None):
     w, doubt = source.at(start, vertex_normals(start, faces))
     if doubt.any() and not doubt.all():
         w = spread_into(w, edges, doubt)
-    w = smooth(w, edges, rounds)
+    # Dense meshes need more rounds for the same distance; 8 mm is a usual edge length.
+    step = np.median(np.linalg.norm(start[edges[:, 0]] - start[edges[:, 1]], axis=1))
+    w = smooth(w, edges, int(min(rounds * max(1, (0.008 / max(step, 1e-4)) ** 2), 150)))
     if loose_rounds or drape:
         away = np.linalg.norm(source.surface.closest(start)[0] - start, axis=1)
         share = np.clip((away - 0.015) / 0.045, 0, 1)[:, None]
@@ -1622,6 +1682,76 @@ def garment_weights(co, tris, source, rounds, loose_rounds=0, drape=None):
         other = drape.at(start)[0] if drape else smooth(w, edges, loose_rounds)
         w = w * (1 - share) + other * share
     return limit_weights(w)[inverse]
+
+
+def settle_weights(co, tris, weights, names, body_collection, skin):
+    """Smooth the weights where the fabric creases in the test poses.
+
+    Typical spots are the gap between the buttocks and the crotch, where neighbouring
+    vertices would otherwise follow different legs. A spot is only changed when that does not
+    let more skin through. Returns (weights, vertices changed).
+    """
+    joints = cyberpunk_joints(body_collection)
+    turn, heads = facing_turn(joints), {}
+    for obj in body_collection.all_objects:
+        if obj.type == "ARMATURE":
+            for bone in obj.data.bones:
+                heads.setdefault(bone.name, np.array(obj.matrix_world @ bone.head_local))
+    first, inverse = weld(co)
+    start, faces = co[first], inverse[tris]
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
+                  & (faces[:, 2] != faces[:, 0])]
+    edges, now = unique_edges(faces), weights[first].copy()
+    if not len(edges):
+        return weights, 0
+    bones = [pose_matrices(names, heads, pose, turn) for pose in POSES.values()]
+    bodies = []
+
+    def creased(table):
+        bad = np.zeros(len(start), dtype=int)
+        for matrices in bones:
+            bad += crumpled(start, transform(skin_matrices(table, matrices), start), faces)
+        return bad
+
+    def covered(table, where):
+        """Vertices per pose that end up below the skin."""
+        if not bodies:
+            for pose in POSES.values():
+                posed = Surface.__new__(Surface)
+                posed.co = transform(skin_matrices(skin.weights, pose_matrices(
+                    skin.names, heads, pose, turn)), skin.surface.co)
+                posed.tris = skin.surface.tris
+                posed.refresh()
+                bodies.append(posed)
+        count = np.zeros(len(start), dtype=int)
+        for matrices, posed in zip(bones, bodies):
+            away = posed.signed(transform(skin_matrices(table[where], matrices), start[where]))[0]
+            count[where] += (away < -0.0005) & (away > -0.03)
+        return count
+
+    step = np.median(np.linalg.norm(start[edges[:, 0]] - start[edges[:, 1]], axis=1))
+    changed, bad = np.zeros(len(start), dtype=bool), creased(now)
+    for reach in (0.004, 0.008, 0.015, 0.025):
+        if not bad.any():
+            break
+        area = bad > 0
+        for _ in range(int(np.clip(reach / max(step, 1e-4), 1, 50))):
+            area[edges[area[edges].any(1)].ravel()] = True
+        spot = connected(len(start), edges[area[edges].all(1)])
+        trial = limit_weights(fill_smooth(now, edges, area))
+        still = creased(trial)
+        where = np.flatnonzero(area)
+        old, new = (np.bincount(spot, (3 * creases + covered(table, where)) * area,
+                                minlength=len(start))
+                    for creases, table in ((bad, now), (still, trial)))
+        good = area & (new[spot] < 0.95 * old[spot])
+        now[good] = trial[good]
+        changed |= good
+        bad = creased(now)
+    out = weights.copy()
+    touched = changed[inverse]
+    out[touched] = now[inverse][touched]
+    return out, int(changed.sum())
 
 
 def spread_into(values, edges, holes, rounds=200):
@@ -1806,9 +1936,10 @@ def convert_garments(objects, body_collection, settings):
         pushed, _changed = calm(co, pushed, tris, body)
         move_garment(parts_made, parts, pushed - co)
         co = pushed
-    set_weights(parts_made, parts,
-                garment_weights(co, tris, skin, settings["weight_smooth"],
-                                80 if settings["weights"] == "AUTO" else 0), skin.names)
+    weights = garment_weights(co, tris, skin, settings["weight_smooth"],
+                              80 if settings["weights"] == "AUTO" else 0)
+    weights, _changed = settle_weights(co, tris, weights, skin.names, body_collection, skin)
+    set_weights(parts_made, parts, weights, skin.names)
     return collection, {"before": total, "after": len(co),
                         "parts": len(meshes), "inside": left}
 
@@ -2093,7 +2224,26 @@ def pose_test(objects, body_collection, repair, limit=0.01, rounds=4):
         delta = delta + smooth(best, edges, 2, 0.35)
         length = np.linalg.norm(delta, axis=1, keepdims=True)
         delta *= np.minimum(1, limit / np.maximum(length, 1e-9))
-    after = count(delta)
+    def hidden(delta):  # vertices near skin that pokes through, summed over the poses
+        bad = np.zeros(len(start))
+        for _label, posed, matrices in scenes:
+            away = posed.signed(samples.at(transform(matrices, start + delta)))[0]
+            under = (outside & (away < -0.0005) & (away > -0.03)).astype(float)
+            bad += samples.to_vertices(np.repeat(under[:, None], 3, axis=1), under)[:, 0]
+        return bad
+
+    was, share = hidden(delta * 0), np.ones((len(start), 1))
+    best_delta, after = delta * 0, before
+    for _ in range(5):
+        now = count(delta * share)
+        if sum(now.values()) < sum(after.values()):
+            best_delta, after = delta * share, now
+        worse = hidden(delta * share) > was
+        if not worse.any():
+            break
+        share[worse] = 0
+        share = np.minimum(share, smooth(share, edges, 3))
+    delta = best_delta
     if sum(after.values()) >= sum(before.values()):
         return before, before, 0.0
     settled, changed = calm(co, co + delta[inverse], tris, skin.surface)
@@ -2680,7 +2830,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     function send(aRestore) {
         var i, oNode, oObject, oFigure = null, oMorph = null;
-        var aAll = [], aPicked = [], aBase = [], aItems, aPose = [], lBones, sJob, oFile, oStart;
+        var aAll = [], aPicked = [], aBase = [], sFigure, aItems, aPose = [], lBones, sJob, oFile, oStart;
 
         function setFor(oControl, nValue) {
             if (oControl && Math.abs(oControl.getValue() - nValue) > 0.0001) {
@@ -2749,6 +2899,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         setFor(oFigure.getScaleControl(), 1);
         // The clothing as it looks on plain Genesis: the reference to repair creases with.
         setFor(oMorph.getValueChannel(), 0);
+        sFigure = vertexText(baseGeometry(oFigure, oObject));
         for (i = 0; i < aItems.length; i++) {
             aBase.push(vertexText(baseGeometry(aItems[i], meshOf(aItems[i]))));
         }
@@ -2763,7 +2914,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             return;
         }
         oFile.writeLine("{\"format\":1,\"morph\":" + text(sMorph) + ",\"figure\":{\"label\":" +
-            text(oFigure.getLabel()) + ",");
+            text(oFigure.getLabel()) + ",\"base\":" + sFigure + ",");
         writeVertices(oFile, baseGeometry(oFigure, oObject));
         oFile.writeLine("},\"items\":[");
         for (i = 0; i < aItems.length; i++) {
@@ -3094,7 +3245,7 @@ def decode(value):
     return unquote(value)
 
 
-def build_item(item, fix, body=None):
+def build_item(item, fix, body=None, shapes=None):
     """Blender object from one garment sent by DAZ, facing -Y."""
     label = decode(item["label"])
     mesh = bpy.data.meshes.new(label)
@@ -3110,11 +3261,15 @@ def build_item(item, fix, body=None):
         corners += face[1 + size:]
     if not faces:
         raise ValueError(f"{label}: has no surface.")
-    co = fix(co)
+    co, repaired = fix(co), None
     base = np.array(item.get("base", ()), dtype=float).reshape(-1, 3)
     if len(base) == len(co):
         tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
-        co, repaired = calm(daz_to_blender(base), co, tris, body)
+        base = daz_to_blender(base)
+        if shapes:
+            co, repaired = refit(base, tris, *shapes), 0
+        else:
+            co, repaired = calm(base, co, tris, body)
         mesh["cp77_repaired"] = repaired
     mesh.from_pydata(co.tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
@@ -3141,7 +3296,7 @@ def build_item(item, fix, body=None):
     return obj
 
 
-def shape_correction(figure, shapes):
+def shape_correction(figure, shapes, method="DAZ"):
     """Compare the Genesis that was sent with the V shape it should have.
 
     Small differences (a character morph is still on) are corrected on the garment too.
@@ -3155,14 +3310,18 @@ def shape_correction(figure, shapes):
                              "Resolution. Repeat step 1 if you use another figure.")
         best = min(options, key=lambda k: np.linalg.norm(data[k] - actual, axis=1).mean())
         wanted, tris = data[best].astype(float), data[best + "_tris"].astype(np.int64)
+    shapes = None
+    if figure.get("base"):
+        base = daz_to_blender(np.array(figure["base"], dtype=float).reshape(-1, 3))
+        shapes = (base, wanted, tris)
     off = wanted - actual
     size = np.linalg.norm(off, axis=1)
     far = float(np.percentile(size, 95))
-    if far > 0.08:
+    if far > 0.08 and not (shapes and method == "BLENDER"):
         raise ValueError(f"Genesis is off by {far * 100:.0f} cm from V's body. Remove poses "
                          "and character morphs (Zero Figure), then send again.")
     if far < 0.0005:
-        return (lambda co: co), None
+        return (lambda co: co), None, shapes
     surface = Surface(actual, tris)
     off = off[weld(actual)[0]]
 
@@ -3171,7 +3330,7 @@ def shape_correction(figure, shapes):
         return co + (off[corner] * bary[:, :, None]).sum(1)
 
     return fix, (f"Genesis uses other morphs (up to {far * 1000:.0f} mm off); "
-                 "the clothing was corrected for that.")
+                 "the clothing was corrected for that."), shapes
 
 
 def import_mesh(config, template, glb):
@@ -3650,11 +3809,11 @@ def install_mod(project):
     return [path.relative_to(packed).as_posix() for path in files]
 
 
-def open_item(item, fix, body, key, options):
+def open_item(item, fix, body, key, options, shapes=None):
     """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
     turn = facing_turn(cyberpunk_joints(body))
     skin, tris = body_geometry(body)
-    obj = build_item(item, fix, Surface(skin @ turn.T, tris))
+    obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes)
     name, repaired = safe_name(obj.name), obj.data.get("cp77_repaired")
     garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
@@ -3669,8 +3828,8 @@ def open_item(item, fix, body, key, options):
     if repaired:
         lines.append(f"  {repaired} vertices were crumpled by the morph and have been smoothed")
     elif repaired is None:
-        lines.append("  Sent with an older script: creases cannot be repaired. "
-                     "Send it again from DAZ Studio")
+        lines.append("  Sent with an older script, so DAZ's own fit was used. Send it again from "
+                     "DAZ Studio for the better fit")
     return garment, lines
 
 
@@ -3802,7 +3961,9 @@ def open_job(job):
     for old in bpy.data.collections:
         if old.get("cp77_auto") or old.get("cp77_body"):
             old.hide_viewport = True  # hidden, not deleted
-    fix, note = shape_correction(data["figure"], profile["genesis"])
+    fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"])
+    if options["shape"] == "DAZ":
+        shapes = None
     lines, garments, failed = [note] if note else [], [], 0
     body = load_body(profile["body"])
     body.hide_viewport = False
@@ -3811,7 +3972,7 @@ def open_job(job):
         print(f"[CP77] {number}/{len(data['items'])} {label} ...", flush=True)
         lines.append(label)
         try:
-            garment, notes = open_item(item, fix, body, key, options)
+            garment, notes = open_item(item, fix, body, key, options, shapes)
             garments.append(garment)
             lines += notes
         except Exception as error:  # one failure does not stop the others
@@ -4139,6 +4300,9 @@ def saved_props():
         "push": BoolProperty(name="Push out of the skin"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "shape": EnumProperty(name="Fit to body", items=[
+            ("BLENDER", "In Blender", "Fit the original clothing straight to V's body"),
+            ("DAZ", "From DAZ", "Use the shape that DAZ Studio made with its morph")]),
         "repair": BoolProperty(
             name="Fix clipping in motion",
             description="Loosen the garment where skin pokes through in five test poses"),
@@ -4181,7 +4345,7 @@ class CP77BridgeSettings(bpy.types.PropertyGroup):
         description="Cyberpunk skirt or coat that already has physics bones")
     only_selected: BoolProperty(
         name="Selected vertices only",
-        description="Calculate and Smooth only change vertices selected in Edit Mode")
+        description="Transfer and Smooth only change vertices selected in Edit Mode")
     pose: EnumProperty(
         name="Pose", update=change_pose,
         items=[("rest", "Rest", "")] + [(p, p.capitalize(), "") for p in POSES],
@@ -4550,8 +4714,9 @@ class WeightOperator(BridgeOperator):
 
 class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.weights"
-    bl_label = "Calculate from body"
-    bl_description = "Calculate weights from the nearest skin that faces the same way as the garment"
+    bl_label = "Transfer weights from body"
+    bl_description = ("Copy the weights of V's body to the garment and smooth them where the "
+                      "fabric would crease in motion")
 
     def work(self, _context, settings):
         collection, objects = settings.active_garment()
@@ -4561,6 +4726,7 @@ class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
         mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
         new = garment_weights(co, tris, skin, settings.weight_smooth,
                               80 if settings.weights == "AUTO" else 0)
+        new, _changed = settle_weights(co, tris, new, skin.names, source, skin)
         order = {n: k for k, n in enumerate(names)}
         for name in skin.names:
             order.setdefault(name, len(order))
@@ -4569,7 +4735,7 @@ class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
         full[mask] = 0
         full[np.ix_(mask, [order[n] for n in skin.names])] = new[mask]
         set_weights(objects, parts, full, list(order))
-        return f"Weights of {int(mask.sum())} vertices calculated from '{source.name}'."
+        return f"Weights of {int(mask.sum())} vertices transferred from '{source.name}'."
 
 
 class CP77_OT_bridge_smooth(WeightOperator, bpy.types.Operator):
@@ -4743,7 +4909,7 @@ class CP77_PT_bridge_shape(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("budget", "split", "push", "gap", "repair", "repair_limit"):
+        for name in ("shape", "budget", "split", "push", "gap", "repair", "repair_limit"):
             layout.prop(s, name)
         layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
