@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 1, 2),
+    "version": (5, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1859,23 +1859,17 @@ def opacity_of(obj):
     mesh.polygons.foreach_get("material_index", slot)
     slot = np.repeat(slot, [p.loop_total for p in mesh.polygons])
     for number, material in enumerate(mesh.materials):
-        shader = principled(material) if material else None
-        if not shader:
+        if not material or not principled(material):
             continue
-        alpha, here = shader.inputs["Alpha"], slot == number
-        value = np.full(here.sum(), alpha.default_value)
-        if alpha.links:
-            picture = material_textures(material).get("Opacity")
-            pixels = read_picture(picture, 512) if picture else None
-            if pixels is None:
-                value[:] = 0  # made with nodes: it is there to be see-through
-            else:
-                high, wide = pixels.shape[0] // count, pixels.shape[1] // count
-                if not high or not wide:
-                    value[:] = pixels[..., 0].mean()
-                else:
-                    mean = pixels[..., 0].reshape(count, high, count, wide).mean((1, 3))
-                    value = mean[row[here], column[here]]
+        here, alpha = slot == number, opacity_pixels(material, 512)
+        if alpha is None:
+            value = np.zeros(here.sum())  # made with nodes: it is there to be see-through
+        elif min(alpha.shape) < count:
+            value = np.full(here.sum(), alpha.mean())
+        else:
+            high, wide = alpha.shape[0] // count, alpha.shape[1] // count
+            mean = alpha.reshape(count, high, count, wide).mean((1, 3))
+            value = mean[row[here], column[here]]
         np.minimum.at(found, corner[here], value)
     return found
 
@@ -2497,6 +2491,51 @@ def picture_behind(socket):
     return None
 
 
+def opacity_source(material):
+    """(picture or None, strength) of the opacity; strength None when it is made with nodes."""
+    shader = principled(material) if material else None
+    if not shader:
+        return None, None
+    socket, strength = shader.inputs["Alpha"], 1.0
+    if not socket.links:
+        return None, float(socket.default_value)
+    node = socket.links[0].from_node
+    if node.type == "MATH" and node.operation == "MULTIPLY" and not node.inputs[1].links:
+        socket, strength = node.inputs[0], float(node.inputs[1].default_value)
+    picture = picture_behind(socket)
+    return picture, strength if picture else None
+
+
+def opacity_pixels(material, size, exact=None):
+    """Opacity (height, width), or None when it has to be baked."""
+    picture, strength = opacity_source(material)
+    if picture:
+        pixels = read_picture(picture, size, exact)
+        return None if pixels is None else pixels[..., 0] * strength
+    if strength is None:
+        return None
+    wide, high = exact or (64, 64)
+    return np.full((high, wide), strength, dtype=np.float32)
+
+
+def set_opacity(material, strength):
+    """Make the fabric thinner, on top of its opacity texture."""
+    shader = principled(material)
+    if not shader or strength > 0.99:
+        return
+    socket = shader.inputs["Alpha"]
+    if not socket.links:
+        socket.default_value = strength
+        return
+    tree, source = material.node_tree, socket.links[0].from_socket
+    node = tree.nodes.new("ShaderNodeMath")
+    node.operation, node.label = "MULTIPLY", "Opacity"
+    node.location = (shader.location.x - 200, shader.location.y - 500)
+    node.inputs[1].default_value = strength
+    tree.links.new(source, node.inputs[0])
+    tree.links.new(node.outputs[0], socket)
+
+
 def principled(material):
     nodes = material.node_tree.nodes if getattr(material, "node_tree", None) else ()
     found = [n for n in nodes if n.type == "BSDF_PRINCIPLED"]
@@ -2509,7 +2548,8 @@ def material_textures(material):
     if shader:
         for channel, socket in (("BaseColor", "Base Color"), ("Roughness", "Roughness"),
                                 ("Metalness", "Metallic"), ("Opacity", "Alpha")):
-            found[channel] = picture_behind(shader.inputs[socket])
+            found[channel] = (opacity_source(material)[0] if channel == "Opacity"
+                              else picture_behind(shader.inputs[socket]))
         links = shader.inputs["Normal"].links
         node = links[0].from_node if links else None
         if node and node.type == "NORMAL_MAP" and node.space == "TANGENT" and (
@@ -3026,7 +3066,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function writeMaterial(oFile, oShape, sName, sEnd) {
-        var i, oProperty, oTexture, oColor, sColor = "", aMaps = [];
+        var i, oProperty, oTexture, oColor, nOpacity, sColor = "", sOpacity = "", aMaps = [];
         var oMaterial = oShape.findMaterial(sName);
         for (i = 0; oMaterial && i < oMaterial.getNumProperties(); i++) {
             oProperty = oMaterial.getProperty(i);
@@ -3035,6 +3075,14 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 oTexture = oProperty.getValue();
             } else if (oProperty.inherits("DzNumericProperty") && oProperty.isMapped()) {
                 oTexture = oProperty.getMapValue();
+            }
+            if (!sOpacity && /^(cutout opacity|opacity strength)$/i.test(oProperty.getLabel())) {
+                try { // the number next to the picture; 1 is solid
+                    nOpacity = Number(oProperty.getValue());
+                    sOpacity = nOpacity >= 0 && nOpacity < 1 ? ",\"opacity\":" + nOpacity : "";
+                } catch (oError) {
+                    sOpacity = "";
+                }
             }
             if (!sColor && /^(diffuse|base) color$/i.test(oProperty.getLabel())) {
                 try {
@@ -3050,7 +3098,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
         oFile.writeLine("{\"name\":" + text(sName) + ",\"maps\":{" + aMaps.join(",") + "}" +
-            sColor + "}" + sEnd);
+            sColor + sOpacity + "}" + sEnd);
     }
 
     // The garment a loose part (bow, button, buckle) is attached to, or null.
@@ -3635,6 +3683,7 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
             if match:
                 chosen[channel] = match
         show_textures(material, chosen, [c / 255 for c in entry.get("color", ())])
+        set_opacity(material, float(entry.get("opacity", 1)))
         material["cp77_name"] = decode(entry["name"])  # without Blender's .001 suffix
         mesh.materials.append(material)
     if mesh.materials:
@@ -3777,6 +3826,8 @@ MOD_TEXTURES = {  # channel -> (file suffix, texture group, raw format, compress
     "Roughness": ("r", "TEXG_Generic_Grayscale", "TRF_Grayscale", "TCM_QualityR", "false"),
     "Metalness": ("m", "TEXG_Generic_Grayscale", "TRF_Grayscale", "TCM_QualityR", "false"),
 }
+DECAL_CHANNELS = {"DiffuseTexture": "BaseColor", "NormalTexture": "Normal",
+                  "RoughnessTexture": "Roughness", "MetalnessTexture": "Metalness"}
 
 
 def projects_folder(config):
@@ -4447,6 +4498,10 @@ def add_daz_colors(garments, extra_roots=()):
                             new[channel] = full
                         elif not entry["image"]:
                             new.pop(channel, None)
+                    if channel == "Opacity" and isinstance(entry.get("value"), (int, float)):
+                        before = opacity_source(slots[name][0].material)[1]
+                        if abs(entry["value"] - (1 if before is None else before)) > 0.01:
+                            new["Strength"] = float(entry["value"])
                     if channel == "BaseColor" and isinstance(entry.get("value"), list):
                         value = [float(v) for v in entry["value"][:3]]
                 made[name] = new, value
@@ -4498,8 +4553,10 @@ def preset_material(source, name, files, value):
         material.use_nodes = True
     show_textures(material, files)
     shader, old = principled(material), principled(source)
+    strength = files.get("Strength", opacity_source(source)[1])
+    set_opacity(material, 1 if strength is None else strength)
     if old:
-        for socket in ("Roughness", "Metallic", "Alpha"):
+        for socket in ("Roughness", "Metallic"):
             if not shader.inputs[socket].links and not old.inputs[socket].links:
                 shader.inputs[socket].default_value = old.inputs[socket].default_value
     if value and not files.get("BaseColor"):
@@ -4525,14 +4582,15 @@ def mod_materials(project, item, objects, size, looks):
     for look in looks:
         show_color(look["garment"], look["color"])
         look["chunks"] = look_materials(
-            project, item, objects, size, made, seen, lines, look["garment"].cp77_sheer != "OFF")
+            project, item, objects, size, made, seen, lines, thin_style(look["garment"]))
     return list(made.values()), lines
 
 
-def look_materials(project, item, objects, size, made, seen, lines, woven):
+def look_materials(project, item, objects, size, made, seen, lines, style):
     """Textures of the materials that the garment wears now. Returns a name per submesh."""
     raw, chunks = in_project(project, "raw", item, "textures"), []
     raw.mkdir(parents=True, exist_ok=True)
+    layered = {slot_of(obj) for obj in objects if obj.get("cp77_sheer")}
     for obj in objects:
         material = next(iter(obj.data.materials), None)
         key = material.name if material else ""
@@ -4544,7 +4602,13 @@ def look_materials(project, item, objects, size, made, seen, lines, woven):
                 name, number = f"{base}_{number}", number + 1
             made[key] = {"name": name, **bake_material(
                 project, material, [o for o in objects if material and material.name in o.data.materials],
-                raw, name, size, lines, seen, woven)}
+                raw, name, size, lines, seen,
+                style if style != "BLEND" or slot_of(obj) in layered else "WEAVE")}
+        if obj.get("cp77_sheer"):
+            soft = f"{key}|sheer"
+            if soft not in made:
+                made[soft] = sheer_material(made[key])
+            key = soft
         chunks.append(made[key]["name"])
     return chunks
 
@@ -4560,11 +4624,11 @@ def store_picture(project, pixels, path, color, seen):
     return seen[key]
 
 
-def bake_material(project, material, objects, folder, name, size, lines, seen, woven):
+def bake_material(project, material, objects, folder, name, size, lines, seen, style):
     """Write the .png files of one material. Values without a picture become a plain colour."""
     pictures = material_textures(material) if material else {}
     shader = principled(material) if material else None
-    files, masked, baked = {}, False, []
+    files, masked, baked, thin = {}, False, [], None
 
     tint = recolor_node(shader) if shader else None
     if tint:
@@ -4608,19 +4672,33 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, w
             pixels[..., 1] = 1 - pixels[..., 1]  # DirectX normals
         pixels[..., 3] = 1
         if color:
-            cut = read("Opacity", (pixels.shape[1], pixels.shape[0]))
-            if cut is not None and cut.shape != pixels.shape:  # baked, so square
-                rows = np.arange(pixels.shape[0]) * cut.shape[0] // pixels.shape[0]
-                cut = cut[rows]
-            if cut is not None and cut[..., 0].min() < 0.99:
-                pixels[..., 3] = weave(cut[..., 0]) if woven else cut[..., 0]
-                masked = True
+            cut = opacity_pixels(material, size, (pixels.shape[1], pixels.shape[0]))
+            if cut is None:
+                cut = read("Opacity", (pixels.shape[1], pixels.shape[0]))
+                cut = None if cut is None else cut[..., 0]
+            if cut is not None and cut.shape != pixels.shape[:2]:  # baked, so square
+                cut = cut[np.arange(pixels.shape[0]) * cut.shape[0] // pixels.shape[0]]
+            if cut is not None and cut.min() < 0.99:
+                alpha, masked = cut.copy(), True
+                area = soft_area(alpha)
+                if style == "WEAVE":
+                    alpha = weave(alpha, area)
+                elif style == "BLEND":  # the layer shows the thin part, this texture the rest
+                    pixels[..., 3] = np.where(area, alpha, 0)
+                    thin = store_picture(project, pixels, folder / f"{name}_sheer_d.png", True, seen)
+                    alpha[area] = 0
+                else:
+                    alpha[area] = 1
+                pixels[..., 3] = alpha
+            if style == "BLEND" and not thin:  # another colour is thin, this one is not
+                empty = np.zeros((64, 64, 4), dtype=np.float32)
+                thin = store_picture(project, empty, folder / f"{name}_sheer_d.png", True, seen)
         files[channel] = store_picture(project, pixels, path, color, seen)
     if baked:
         lines.append(f"  {name}: baked from the nodes: {', '.join(baked)}")
     lines.append(f"  material {name}: {', '.join(p.name for p in files.values())}"
                  + (" (with transparency)" if masked else ""))
-    return {"files": files, "masked": masked}
+    return {"files": files, "masked": masked, "thin": thin}
 
 
 def make_xbm(project, paths, kind, target, **more):
@@ -4653,7 +4731,7 @@ def import_textures(project, item, materials):
     groups = {}
     for material in materials:
         for channel, path in material["files"].items():
-            group = groups.setdefault(MOD_TEXTURES[channel][1:], [])
+            group = groups.setdefault(MOD_TEXTURES[DECAL_CHANNELS.get(channel, channel)][1:], [])
             if path not in group:  # colours share textures
                 group.append(path)
     for kind, paths in groups.items():
@@ -4685,26 +4763,100 @@ def handle_ids(data):
 
 # ------------------------------------------------------------------ see-through fabric
 
-def weave(alpha):
-    """Turn half see-through fabric into a fine weave of threads and holes.
+DECAL_SHADER = "base\\materials\\mesh_decal.mt"  # blends with what is behind it, like eyebrows
 
-    The normal shader of the game only knows holes and fabric, so thin lace or net would lose
-    whole parts. A glass layer keeps them but darkens the colour. From a distance the weave
-    blends into the colour of the fabric. Soft edges of holes stay as they are.
-    """
-    soft = (alpha > 0.04) & (alpha < 0.9)
-    if not soft.any():
-        return alpha
-    reach, total = 4, np.pad(soft.astype(np.float32), ((5, 4), (5, 4))).cumsum(0).cumsum(1)
-    side = 2 * reach + 1
-    share = (total[side:, side:] - total[:-side, side:] - total[side:, :-side]
-             + total[:-side, :-side]) / side ** 2
+
+def thin_style(garment):
+    return garment.cp77_thin_look if garment.cp77_thin else "OFF"
+
+
+def soft_area(alpha):
+    """Where the fabric itself is half see-through; the soft edges of solid fabric do not count."""
+    soft, solid = (alpha > 0.04) & (alpha < 0.9), alpha >= 0.9
+    if not soft.any() or not solid.any():
+        return soft
+    side = 9
+
+    def nearby(flags):
+        total = np.pad(np.pad(flags.astype(np.float32), 4, mode="edge"), ((1, 0), (1, 0)))
+        total = total.cumsum(0, dtype=np.float64).cumsum(1)
+        return (total[side:, side:] - total[:-side, side:] - total[side:, :-side]
+                + total[:-side, :-side])
+
+    # next to an edge there is solid fabric, inside thin fabric or net there is not
+    return soft & (nearby(soft) > 1.5 * nearby(solid))
+
+
+def weave(alpha, area):
+    """A fine weave of threads and holes, for a shader that only knows fabric and holes."""
     # at least this dense, or the smaller copies of the texture would be cut away completely
     density = np.maximum(alpha, 0.55)
     grid = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) + 0.5) / 16
     high, wide = alpha.shape
     threads = density > np.tile(grid, (high // 4 + 1, wide // 4 + 1))[:high, :wide]
-    return np.where(soft & (share > 0.6), threads, alpha).astype(np.float32)
+    return np.where(area, threads, alpha).astype(np.float32)
+
+
+def soft_faces(obj, count=128):
+    """Faces with half see-through fabric in the colour that is shown now."""
+    mesh = obj.data
+    flags = np.zeros(len(mesh.polygons), bool)
+    material = first_material(obj)
+    alpha = opacity_pixels(material, 1024) if material else None
+    if alpha is None or not mesh.uv_layers.active:
+        return flags
+    if min(alpha.shape) < count:
+        return flags | bool(soft_area(alpha).mean() > 0.02)
+    high, wide = alpha.shape[0] // count, alpha.shape[1] // count
+    share = soft_area(alpha[:high * count, :wide * count]).reshape(count, high, count, wide).mean((1, 3))
+    total = np.array([p.loop_total for p in mesh.polygons])
+    uv, face = np.zeros(len(mesh.loops) * 2, np.float32), np.repeat(np.arange(len(total)), total)
+    mesh.uv_layers.active.uv.foreach_get("vector", uv)
+    uv = uv.reshape(-1, 2)
+    middle = np.stack([np.bincount(face, uv[:, k]) for k in (0, 1)], 1) / total[:, None]
+    best = np.zeros(len(total))
+    for spots, owner in ((uv, face), (middle, np.arange(len(total))),
+                         ((uv + middle[face]) / 2, face)):
+        column, row = ((spots % 1) * count).astype(int).clip(0, count - 1).T
+        np.maximum.at(best, owner, share[row, column])
+    return best > 0.02
+
+
+def add_sheer(garment, objects, colors, lines):
+    """A layer that really blends, for the thin parts. Returns (all objects, new objects)."""
+    if thin_style(garment) != "BLEND":
+        return objects, []
+    flags = [np.zeros(len(obj.data.polygons), bool) for obj in objects]
+    for color in colors:  # all colours share the mesh
+        show_color(garment, color)
+        flags = [old | soft_faces(obj) for old, obj in zip(flags, objects)]
+    added = []
+    for obj, thin in zip(objects, flags):
+        if thin.any():
+            slot_of(obj)
+            part = obj.copy()
+            part.data = obj.data.copy()
+            part["cp77_sheer"] = True
+            garment.objects.link(part)
+            keep_faces(part.data, thin)
+            added.append(part)
+    for number, part in enumerate(added, len(objects)):
+        part.name = f"submesh_{number:02d}_LOD_1"
+        lines.append(f"  submesh_{number:02d} = see-through layer")
+    bpy.context.view_layer.update()
+    return body_meshes(garment) if added else objects, added
+
+
+def sheer_material(base):
+    """Material of the see-through layer, with the textures of the fabric it belongs to."""
+    files = {"DiffuseTexture": base["thin"], "RoughnessTexture": base["files"]["Roughness"],
+             "MetalnessTexture": base["files"]["Metalness"]}
+    if "Normal" in base["files"]:
+        files["NormalTexture"] = base["files"]["Normal"]
+    values = {"DiffuseAlpha": 1.0, "RoughnessMetalnessAlpha": 1.0, "DepthThreshold": 10.0,
+              "NormalAlpha": 1.0 if "Normal" in base["files"] else 0.0}
+    return {"name": f"{base['name']}_sheer", "files": files, "masked": True,
+            "shader": DECAL_SHADER, "values": values}
 
 
 # ------------------------------------------------------------------------ heels
@@ -4914,10 +5066,12 @@ def dress_mesh(data, materials, looks):
         {"$type": "CMeshMaterialEntry", "index": number, "isLocalInstance": 1,
          "name": cname(material["name"])} for number, material in enumerate(materials)]
     mesh["localMaterialBuffer"] = {"$type": "meshMeshMaterialBuffer", "materials": [
-        {"$type": "CMaterialInstance", "baseMaterial": resource(SHADER),
+        {"$type": "CMaterialInstance", "baseMaterial": resource(material.get("shader", SHADER)),
          "enableMask": int(material["masked"]), "resourceVersion": 4,
-         "values": [{"$type": "rRef:ITexture", channel: resource(path)}
-                    for channel, path in material["paths"].items()]}
+         "values": [*({"$type": "Float", name: value}
+                      for name, value in material.get("values", {}).items()),
+                    *({"$type": "rRef:ITexture", channel: resource(path)}
+                      for channel, path in material["paths"].items())]}
         for material in materials]}
     mesh["appearances"] = [
         {"HandleId": str(max(handle_ids(data), default=-1) + 1 + number),
@@ -5598,7 +5752,8 @@ def garment_icons(project, garment, objects, body, item, slot, looks):
             show_color(garment, look["color"])
             with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
                 picture = Path(work) / "icon.png"
-                render_icon(objects, body, picture, back=slot == "Back")
+                render_icon([o for o in objects if not o.get("cp77_sheer")], body, picture,
+                            back=slot == "Back")
                 pixels = fit_icon(picture, ICON)
         row, column = divmod(number, ICON_ROW)  # pixels start at the bottom
         row = high - 1 - row
@@ -6040,13 +6195,21 @@ def finish_item(garment, body, config, folder, project=None):
     if project:
         sync_colors(garment)
         visible = garment.cp77_color
+        colors = [c for c in garment.cp77_colors if c.use] or [garment.cp77_colors[visible]]
         slot = garment.cp77_outfit_slot
         slot = guess_slot(garment.cp77_title or name, objects) if slot == "AUTO" else slot
         try:
             undo, notes, tags = bend_feet(garment, objects, body, slot, project)
             with undo:
-                return finish_project(garment, body, config, target, project, name, objects,
-                                      lines + notes, slot, tags)
+                objects, extra = add_sheer(garment, objects, colors, lines)
+                try:
+                    return finish_project(garment, body, config, target, project, name, objects,
+                                          lines + notes, slot, tags, colors)
+                finally:
+                    for obj in extra:
+                        mesh = obj.data
+                        bpy.data.objects.remove(obj)
+                        bpy.data.meshes.remove(mesh)
         finally:
             if visible < len(garment.cp77_colors):
                 show_color(garment, garment.cp77_colors[visible])
@@ -6054,9 +6217,9 @@ def finish_item(garment, body, config, folder, project=None):
     return export_parts(garment, body, config, target, None, name, objects, lines, None, None, None, None)
 
 
-def finish_project(garment, body, config, target, project, name, objects, lines, slot, tags):
+def finish_project(garment, body, config, target, project, name, objects, lines, slot, tags,
+                   colors):
     """All colours of one garment -> textures, meshes and item files."""
-    colors = [c for c in garment.cp77_colors if c.use] or [garment.cp77_colors[garment.cp77_color]]
     looks = [{"garment": garment, "color": color, "suffix": suffix, "label": label,
               "appearance": suffix or project["appearance"]}
              for color, suffix, label in color_files(colors)]
@@ -6161,7 +6324,7 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
             "colors": [{"label": look["color"].label, "origin": look["color"].origin,
                         "chunks": look["chunks"]} for look in looks],
             "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
-            "sheer": garment.cp77_sheer, "feet": garment.cp77_feet, "angle": garment.cp77_heel,
+            "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
             "drape": bool(garment.get("cp77_drape"))}
     return lines, good
 
@@ -6700,7 +6863,7 @@ def adopt_project(root):
             garment["cp77_built"] = f"{root}|{old}"
 
 
-def material_from_files(material, folder, stem, shared=None):
+def material_from_files(material, folder, stem, shared=None, thin=None):
     """Principled BSDF from the .png files that the add-on made for this material."""
     files = {channel: folder / f"{stem}_{suffix}.png" for channel, suffix in (
         ("BaseColor", "d"), ("Normal", "n"), ("Roughness", "r"), ("Metalness", "m"))}
@@ -6713,6 +6876,16 @@ def material_from_files(material, folder, stem, shared=None):
         node = shader.inputs["Base Color"].links[0].from_node
         pixels = np.empty(node.image.size[0] * node.image.size[1] * 4, np.float32)
         node.image.pixels.foreach_get(pixels)
+        if thin and (folder / thin).is_file():  # the see-through layer has the rest of the fabric
+            layer = bpy.data.images.load(str(folder / thin))
+            if tuple(layer.size) == tuple(node.image.size):
+                more = np.empty_like(pixels)
+                layer.pixels.foreach_get(more)
+                pixels[3::4] = np.maximum(pixels[3::4], more[3::4])
+                node.image = node.image.copy()
+                node.image.pixels.foreach_set(pixels)
+                node.image.pack()
+            bpy.data.images.remove(layer)
         if pixels[3::4].min() < 0.99:
             material.node_tree.links.new(node.outputs["Alpha"], shader.inputs["Alpha"])
     if "Normal" in found:  # the game uses DirectX normals, Blender OpenGL
@@ -6788,12 +6961,14 @@ def garment_from_glb(path, body, key, item, info, names):
         if name not in materials:
             materials[name] = bpy.data.materials.new(name)
             if not material_from_files(materials[name], path.parent / "textures", name,
-                                       info.get("textures", {}).get(name)):
+                                       info.get("textures", {}).get(name),
+                                       info.get("textures", {}).get(f"{name}_sheer", {})
+                                       .get("DiffuseTexture")):
                 missing.append(name)
         return materials[name]
 
     for obj, name in zip(list(made), chunks):
-        if name.endswith("_sheer"):  # extra layer of versions before 5.1.2
+        if name.endswith("_sheer"):  # made again at every export
             made.remove(obj)
             bpy.data.objects.remove(obj)
         else:
@@ -6806,11 +6981,13 @@ def garment_from_glb(path, body, key, item, info, names):
         collection.cp77_outfit_slot = info["slot"]
     collection.cp77_price = int(info.get("price", collection.cp77_price))
     collection.cp77_icon = info.get("icon", "")
-    for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("sheer", ("AUTO", "OFF")),
-                          ("feet", ("AUTO", *FEET))):
+    for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("feet", ("AUTO", *FEET))):
         if info.get(name) in allowed:
             setattr(collection, f"cp77_{name}", info[name])
     collection.cp77_heel = float(info.get("angle", 0))
+    collection.cp77_thin = "OFF" not in (info.get("thin"), info.get("sheer"))
+    if info.get("thin") in ("BLEND", "WEAVE"):
+        collection.cp77_thin_look = info["thin"]
     slots = [slot_of(obj) for obj in made]
     for look in info.get("colors", ()):
         worn = [name for name in look["chunks"] if not name.endswith("_sheer")]
@@ -8218,6 +8395,9 @@ def draw_clothes(layout, s, _context):
 def draw_details(layout, s, _context):
     garment = s.garment
     fields(layout, garment, *(("cp77_title", "cp77_outfit_slot") if s.item_files else ("cp77_file",)))
+    layout.prop(garment, "cp77_thin")
+    if garment.cp77_thin:
+        layout.row().prop(garment, "cp77_thin_look", expand=True)
     if garment.cp77_outfit_slot == "Feet":
         fields(layout, garment, "cp77_feet", "cp77_heel")
 
@@ -8256,7 +8436,7 @@ def draw_garment_more(layout, s, _context):
     garment = s.garment
     if s.item_files:
         fields(layout, garment, "cp77_file", "cp77_icon", *(["cp77_price"] if s.atelier else []))
-    fields(layout, garment, *(["cp77_press"] if s.support else []), "cp77_sheer")
+    fields(layout, garment, *(["cp77_press"] if s.support else []))
     layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
 
 
@@ -8444,10 +8624,14 @@ def garment_props():
                 ("OFF", "Leave as it is", "For see-through or very open clothing")]),
         "cp77_colors": CollectionProperty(type=CP77Color),
         "cp77_color": IntProperty(update=change_color),
-        "cp77_sheer": EnumProperty(
-            name="Sheer", description="How half see-through fabric looks in the game", items=[
-                ("AUTO", "Fine weave", "Tiny threads and holes, for lace, net and other thin fabric"),
-                ("OFF", "Off", "Only solid fabric and holes; thin parts may disappear")]),
+        "cp77_thin": BoolProperty(
+            name="See-through", default=True,
+            description="Keep half see-through fabric, such as lace and net, see-through in the "
+                        "game. Off: thin fabric becomes solid, only real holes stay"),
+        "cp77_thin_look": EnumProperty(
+            name="Look", description="How see-through fabric is made", items=[
+                ("BLEND", "Blend", "Real transparency: skin shows through the colour"),
+                ("WEAVE", "Weave", "Tiny threads and holes. Use it when Blend looks wrong")]),
         "cp77_feet": EnumProperty(
             name="Feet", description="Feet that V gets with these shoes", items=[
                 ("AUTO", "Automatic", "Chosen from the name"),
