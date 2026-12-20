@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 1, 0),
+    "version": (5, 1, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -5052,13 +5052,9 @@ def project_mesh(project, item, glb, container, materials, looks):
     return [f"  {target.name}, appearances: {', '.join(look['appearance'] for look in looks)}"]
 
 
-AREAS = {  # game slot: (TweakDB base, game file to copy)
-    "HEAD": ("Head", "h2_011_pwa_helmet__riot.ent"),
-    "FACE": ("Face", "h1_015_pwa_specs__visor_holo.ent"),
-    "INNER": ("InnerChest", "t1_079_pwa_tshirt__casual.ent"),
-    "OUTER": ("OuterChest", "t2_002_pwa_vest__puffy.ent"),
-    "LEGS": ("Leg", "l1_070_pwa_pants__loose.ent"),
-    "FEET": ("Foot", "s1_063_pwa_shoe__mexican.ent"),
+AREAS = {  # game slot: TweakDB base
+    "HEAD": "Head", "FACE": "Face", "INNER": "InnerChest", "OUTER": "OuterChest", "LEGS": "Leg",
+    "FEET": "Foot",
 }
 # Every Equipment-EX slot, in the order and with the names of its wardrobe screen:
 # (slot, name, game slot without Equipment-EX, component prefix, use). One text is a heading.
@@ -5142,6 +5138,8 @@ SLOT_WORDS = (  # first match wins; whole words, also with a plural s
 )
 ROOT_ENTITY = "player_underwear_item.ent"
 APP_FILE = "player_underwear_item_appearances.app"
+# Only its garment component is kept, so it works for every slot. Helmets do not have one.
+MESH_ENTITY = "t1_079_pwa_tshirt__casual.ent"
 BODY_MESH = "t0_000_pwa_base__full.mesh"  # has all the bones that clothing needs
 
 
@@ -5182,7 +5180,7 @@ def game_files(project, names):
     if not all(find().values()):
         if not project["game"]:
             raise FileNotFoundError("Set the game folder, so the item files can be made.")
-        wanted = {ROOT_ENTITY, APP_FILE, BODY_MESH, *(area[1] for area in AREAS.values()), *names}
+        wanted = {ROOT_ENTITY, APP_FILE, BODY_MESH, MESH_ENTITY, *names}
         _failed, said = run_cli(
             project["cli"], "unbundle", project["game"] / "archive" / "pc" / "content",
             "-o", folder, "-r", rf"[\\/]({'|'.join(map(re.escape, wanted))})$")
@@ -5226,7 +5224,7 @@ def item_data(root, app, entity, paths, uid, looks, prefix, mesh, dynamic, appea
     parts = main.get("components") or []
     part = next((c for c in parts if c.get("$type") == "entGarmentSkinnedMeshComponent"), None)
     if not part:
-        raise ValueError("The game file for this slot has an unknown format.")
+        raise ValueError(f"{MESH_ENTITY} from the game has an unknown format.")
     part["name"] = cname(f"{prefix}_{uid}")
     part["id"] = str(int(hashlib.sha1(uid.encode()).hexdigest()[:15], 16))
     part["mesh"] = {**resource(mesh), "Flags": "Soft" if dynamic else "Default"}
@@ -5943,7 +5941,7 @@ def sweep(project, item, wanted=()):
 def make_item(project, item, title, slot, meshes, looks, tags):
     """Everything the game needs to know the garment as an item (ArchiveXL and TweakXL)."""
     label, area, prefix, _use = SLOTS[slot]
-    base, source = AREAS[area]
+    base = AREAS[area]
     folder = in_project(project, "archive", item)
     uid, yaml, xl = item_id(project, item)
     key_name, title = uid.lower(), with_prefix(project["saved"], title)
@@ -5969,7 +5967,7 @@ def make_item(project, item, title, slot, meshes, looks, tags):
     else:
         mesh = game_path(project, mesh)
 
-    sources = game_files(project, (ROOT_ENTITY, APP_FILE, source))
+    sources = game_files(project, (ROOT_ENTITY, APP_FILE, MESH_ENTITY))
     with tempfile.TemporaryDirectory(prefix="cp77_item_") as work:
         work = Path(work)
         _failed, said = run_cli(project["cli"], "convert", "serialize", *sources, "-o", work)
