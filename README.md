@@ -40,7 +40,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    **Colours:** the material presets of the product in your DAZ library become a list of colours. Click one to see it on the garment, untick the ones you do not want, or press **+** to make your own with a colour picker. Every ticked colour becomes an item with its own icon.
 
-   **See-through** keeps lace, net and other thin fabric see-through. **Fabric** makes fine threads with real holes, with **Thread** as the distance between them in millimetres; **Film** is a smooth layer, as latex or wet fabric. Switch it off for solid fabric. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
+   **See-through** keeps lace, net and other thin fabric see-through. **Soft** fades the fabric as its opacity texture says, **Cutout** is sharp, for lace with a clear pattern, and **Film** is a smooth layer, as latex or wet fabric. Switch it off for solid fabric. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
 
    **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**.
 
@@ -50,7 +50,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
-   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the colours and the store work there too. The two see-through looks and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
+   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the colours and the store work there too. The soft look and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
 
 5. **Mod > Share:** **Poster** renders a picture with all colours. **ZIP for Nexus** packs the last export and writes a draft of the description with the requirements.
 
