@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 2, 1),
+    "version": (5, 2, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3862,6 +3862,8 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
             if match:
                 chosen[channel] = match
         show_textures(material, chosen, [c / 255 for c in entry.get("color", ())])
+        if entry.get("color"):
+            set_tint(material, [linear(c / 255) for c in entry["color"]])
         set_opacity(material, float(entry.get("opacity", 1)))
         material["cp77_name"] = decode(entry["name"])  # without Blender's .001 suffix
         mesh.materials.append(material)
@@ -4247,28 +4249,13 @@ def average_color(material, size=64):
     shader = principled(material) if material else None
     if not shader:
         return np.array([0.5, 0.5, 0.5])
-    node, socket = recolor_node(shader), shader.inputs["Base Color"]
-    source, factor = node.inputs["Color"] if node else socket, None
-    before = source.links[0].from_node if source.links else None
-    if before and before.type == "MIX" and before.blend_type == "MULTIPLY":  # see preset_material
-        source, other = [s for s in before.inputs if s.type == "RGBA"][:2]
-        factor = np.array(other.default_value[:3])
-    picture, pixels = picture_behind(source), None
-    if picture:
-        pixels = read_picture(picture, size, color=True)
-    if pixels is None:
-        flat = np.array(source.default_value[:3])[None, None]
-        pixels = np.dstack([srgb(flat), np.ones((1, 1, 1))])
-    if factor is not None:
-        pixels[..., :3] *= srgb(factor)
-    if node:
-        pixels = recolor_pixels(pixels, node)
+    pixels = small_base(material, size)
     weight = np.ones(pixels.shape[:2])
-    opacity = material_textures(material).get("Opacity") if picture else None
-    if opacity:
-        cut = read_picture(opacity, size, (pixels.shape[1], pixels.shape[0]))
-        if cut is not None:
-            weight = cut[..., 0] + 1e-3
+    opacity = opacity_source(material)[0] if min(weight.shape) > 1 else None
+    cut = small_picture(opacity, size) if opacity else None
+    if cut is not None:
+        rows, columns = (np.arange(n) * have // n for n, have in zip(weight.shape, cut.shape))
+        weight = cut[rows][:, columns][..., 0] + 1e-3
     return (pixels[..., :3] * weight[..., None]).sum((0, 1)) / weight.sum()
 
 
@@ -4329,6 +4316,90 @@ def recolor_group():
     for number, node in enumerate(nodes):
         node.location = (number * 180, 0)
     return group
+
+
+def set_tint(material, value):
+    """DAZ multiplies the texture with the colour next to it (linear values)."""
+    tree, socket = material.node_tree, principled(material).inputs["Base Color"]
+    if not socket.links or min(value) >= 0.97:
+        return
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type, mix.blend_type = "RGBA", "MULTIPLY"
+    mix.inputs["Factor"].default_value = 1
+    colors = [s for s in mix.inputs if s.type == "RGBA"]
+    tree.links.new(socket.links[0].from_socket, colors[0])
+    colors[1].default_value = (*value, 1)
+    tree.links.new(next(s for s in mix.outputs if s.type == "RGBA"), socket)
+
+
+def base_source(shader):
+    """(socket with the texture or colour, DAZ's multiply colour or None, recolour node or None)"""
+    node, socket = recolor_node(shader), shader.inputs["Base Color"]
+    source = node.inputs["Color"] if node else socket
+    before = source.links[0].from_node if source.links else None
+    if before and before.type == "MIX" and before.data_type == "RGBA" and (
+            before.blend_type == "MULTIPLY"):
+        first, second = [s for s in before.inputs if s.type == "RGBA"][:2]
+        factor = before.inputs["Factor"]
+        if not second.links and not factor.links and factor.default_value == 1:
+            return first, np.array(second.default_value[:3]), node
+    return source, None, node
+
+
+def multiply(pixels, factor):
+    """Multiply sRGB pixels with a linear colour, as Blender and DAZ Studio do."""
+    if factor is not None:
+        color = np.clip(pixels[..., :3], 0, 1)
+        flat = np.where(color <= 0.04045, color / 12.92, ((color + 0.055) / 1.055) ** 2.4)
+        pixels[..., :3] = srgb(flat * factor)
+    return pixels
+
+
+def small_base(material, size=64):
+    """The base colour of a material as a small sRGB picture."""
+    shader = principled(material)
+    source, factor, node = base_source(shader)
+    picture = picture_behind(source)
+    pixels = small_picture(picture, size, True) if picture else None
+    if pixels is None:
+        flat = np.array(source.default_value[:3], dtype=np.float32)[None, None]
+        pixels = np.dstack([srgb(flat), np.ones((1, 1, 1))])
+    pixels = multiply(pixels, factor)
+    return recolor_pixels(pixels, node) if node else pixels
+
+
+SMALL = {"keep": False}  # small copies of textures, only while colours are compared
+
+
+def small_picture(picture, size, color=False):
+    if not SMALL["keep"]:
+        return read_picture(picture, size, color=color)
+    key = picture[0].name, *picture[1:], size, color
+    if key not in SMALL:
+        SMALL[key] = read_picture(picture, size, color=color)
+    return None if SMALL[key] is None else SMALL[key].copy()
+
+
+def small_look(material, size=32):
+    """(size, size, 4) sRGB and opacity; two colours with the same look are doubles."""
+    if not material or not principled(material):
+        return np.full((size, size, 4), 0.5)
+    look = np.ones((size, size, 4))
+
+    def fit(pixels):
+        rows, columns = (np.arange(size) * n // size for n in pixels.shape[:2])
+        return pixels[rows][:, columns]
+
+    look[..., :3] = fit(small_base(material, size))[..., :3]
+    picture, strength = opacity_source(material)
+    if picture:
+        pixels = small_picture(picture, size)
+        if pixels is not None:
+            look[..., 3] = fit(pixels)[..., 0] * strength
+    elif strength is not None:
+        look[..., 3] = strength
+    look[..., :3] *= look[..., 3:]
+    return look
 
 
 def recolor_node(shader):
@@ -4608,6 +4679,11 @@ def current_maps(garment):
             channel: bpy.path.abspath(image.filepath, library=image.library)
             for channel, (image, _part, _flip) in material_textures(part.material).items()
             if image.filepath}
+        shader = principled(part.material)
+        picture = picture_behind(base_source(shader)[0]) if shader else None
+        if picture and picture[0].filepath:
+            maps[name]["BaseColor"] = bpy.path.abspath(
+                picture[0].filepath, library=picture[0].library)
     return maps, slots
 
 
@@ -4645,73 +4721,153 @@ def add_daz_colors(garments, extra_roots=()):
                     None, Path(old).stem.lower(), Path(new).stem.lower()).ratio())
         return best
 
+    def words(text):
+        return {w.lower() for w in re.findall("[A-Za-z]{3,}", re.sub("([a-z])([A-Z])", r"\1 \2", text))}
+
+    called = {g: words(f"{g.cp77_title} {g.get('cp77_item', '')}") for g in garments}
+    shared = set.intersection(*called.values()) if len(called) > 1 else set()
+
+    def score(garment, path, materials):
+        """(how well a preset belongs to this garment, part of the garment, part of the preset)"""
+        own, names = set(info[garment][1]), {n for n, c in materials.items() if "BaseColor" in c}
+        hit = len(own & names)
+        if not hit:
+            return 0, 0, 0
+        place = words(" ".join(path.parts[-4:]))
+        named = len((called[garment] - shared) & place) > 0
+        return (hit / len(own) + hit / len(names) + named + closeness(garment, materials) / 2,
+                hit / len(own), hit / len(names))
+
+    chosen = {garment: [] for garment in garments}
+    for path, materials, root in presets:
+        marks = {garment: score(garment, path, materials) for garment in garments}
+        best = max(mark[0] for mark in marks.values())
+        # A preset for the whole outfit has materials of several garments.
+        outfit = not any(mark[2] == 1 for mark in marks.values())
+        for garment, (mark, own, _names) in marks.items():
+            if own and (mark >= best - 0.02 or (outfit and own > 0.6)):
+                chosen[garment].append((mark, own, path, materials, root))
+
     lines = []
+    SMALL["keep"] = True
     for garment in garments:
         maps, slots = info[garment]
-        looks = []
-        for path, materials, root in presets:
-            changes = {name: channels for name, channels in materials.items()
-                       if name in slots and "BaseColor" in channels}
-            if not changes:
-                continue
-            rivals = [closeness(other, materials) for other in garments if other != garment]
-            if closeness(garment, changes) < max(rivals, default=0):
-                continue  # belongs to another garment with the same material names
-            looks.append((path.stem, changes, root))
+        found = chosen[garment]
+        if any(own == 1 for _mark, own, *_rest in found):  # leave out presets for other products
+            top = max(mark for mark, *_rest in found)
+            found = [row for row in found if row[0] > top - 0.8]
+        looks = [(path.stem, {n: c for n, c in materials.items() if n in slots and "BaseColor" in c},
+                  root, path) for _mark, _own, path, materials, root in found]
         if not looks:
-            looks = [(name, changes, None) for name, changes in sibling_looks(maps)]
-        labels = color_labels([name for name, _changes, _root in looks], garment.cp77_title) if looks else []
-        # 'seen' finds doubles, and the preset of the colour that the garment has already
-        seen = {tuple(sorted((name, files.get("BaseColor", "").lower()) for name, files in maps.items())): None}
-        known = {color.label for color in garment.cp77_colors}
-        original = next((c for c in garment.cp77_colors if c.origin == "ORIGINAL"), None)
-        count = 0
-        for label, (_name, changes, root) in zip(labels, looks):
-            made, key = {}, {}
-            for name, files in maps.items():
-                new, value = dict(files), None
-                for channel, entry in changes.get(name, {}).items():
-                    if "image" in entry:
-                        full = locate(entry["image"], root) if entry["image"] and root else entry["image"]
-                        if full:
-                            new[channel] = full
-                        elif not entry["image"]:
-                            new.pop(channel, None)
-                    if channel == "Opacity" and isinstance(entry.get("value"), (int, float)):
-                        before = opacity_source(slots[name][0].material)[1]
-                        if abs(entry["value"] - (1 if before is None else before)) > 0.01:
-                            new["Strength"] = float(entry["value"])
-                    if channel == "BaseColor" and isinstance(entry.get("value"), list):
-                        value = [float(v) for v in entry["value"][:3]]
-                made[name] = new, value
-                white = not value or min(value) > 0.97
-                key[name] = new.get("BaseColor", "").lower() + ("" if white else str(value))
-            key = tuple(sorted(key.items()))
-            if key in seen:
-                if seen[key] is None and original and original.label == "Original":
-                    original.label = label
-                    known.add(label)
-                continue
-            if label in known or count >= MAX_COLORS:
-                continue
-            materials = {}
-            for name, (files, value) in made.items():
-                same = files == maps[name] and (not value or min(value) > 0.97)
-                source = slots[name][0].material
-                material = source if same else preset_material(source, f"{name} {label}", files, value)
-                for part in slots[name]:
-                    materials[part.slot] = material
-            color = add_color(garment, label, "DAZ", materials)
-            refresh_swatch(color)
-            seen[key] = label
-            known.add(label)
-            count += 1
-        if original:
-            refresh_swatch(original)
-        others = [c.label for c in garment.cp77_colors if c.origin == "DAZ"]
-        lines.append(f"  {garment.get('cp77_item', garment.name)}: " + (
-            f"{len(others) + 1} colours, also {', '.join(others)}" if others else "no other colours found"))
+            looks = [(name, changes, None, None) for name, changes in sibling_looks(maps)]
+        labels = color_labels([look[0] for look in looks], garment.cp77_title) if looks else []
+        lines += place_colors(garment, maps, slots, list(zip(labels, looks)), locate)
     return lines
+
+
+def plain_path(path):
+    return os.path.normcase(str(path or "")).replace(chr(92), "/").lower()
+
+
+def natural(label):
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in
+            re.findall(r"\d+|\D+", label.lower())]
+
+
+def place_colors(garment, maps, slots, looks, locate):
+    """Add the colours that were found, without doubles. Returns report lines."""
+    colors = garment.cp77_colors
+    shown = colors[min(garment.cp77_color, len(colors) - 1)].label
+    ticks = {color.label: color.use for color in colors}
+    if looks:  # searched again: start over, but keep colours that somebody made or changed
+        for number in reversed(range(len(colors))):
+            if colors[number].origin == "DAZ" and not any(p.recolor for p in colors[number].parts):
+                colors.remove(number)
+    for color in colors:
+        color.also = ""
+    known = {color.label.lower() for color in colors}
+    seen = [(color.label, {part.slot: small_look(part.material) for part in color.parts})
+            for color in colors]
+    notes, untinted = [], []
+    for label, (_name, changes, root, path) in looks:
+        if len(colors) > MAX_COLORS:
+            break
+        materials, fresh, same = {}, [], bool(maps)
+        for name, files in maps.items():
+            new, value, source = dict(files), None, slots[name][0].material
+            for channel, entry in changes.get(name, {}).items():
+                if "image" in entry:
+                    full = locate(entry["image"], root) if entry["image"] and root else entry["image"]
+                    if full:
+                        new[channel] = full
+                    elif not entry["image"]:
+                        new.pop(channel, None)
+                if channel == "Opacity" and isinstance(entry.get("value"), (int, float)):
+                    new["Strength"] = float(entry["value"])
+                if channel == "BaseColor" and isinstance(entry.get("value"), list):
+                    value = [float(v) for v in entry["value"][:3]]
+            same &= plain_path(new.get("BaseColor")) == plain_path(files.get("BaseColor"))
+            if name in changes:
+                if not value and principled(source):  # not in the preset: it stays as it was
+                    factor = base_source(principled(source))[1]
+                    value = None if factor is None else list(map(float, factor))
+                source = preset_material(source, f"{name} {label}", new, value)
+                fresh.append(source)
+            for part in slots[name]:
+                materials[part.slot] = source
+        look = {slot: small_look(material) for slot, material in materials.items()}
+        double = next((old for old, pictures in seen if pictures.keys() == look.keys() and all(
+            np.abs(pictures[slot] - look[slot]).mean() < 0.012 for slot in look)), None)
+        if double or label.lower() in known:
+            for material in fresh:
+                bpy.data.materials.remove(material)
+            twin = next((color for color in colors if color.label == double), None)
+            if twin and label.lower() not in known:
+                if twin.label == "Original":
+                    seen = [(label if old == "Original" else old, p) for old, p in seen]
+                    shown = label if shown == "Original" else shown
+                    twin.label = label
+                    ticks[label] = ticks.get("Original", True)
+                else:
+                    twin.also = f"{twin.also}|{label}".strip("|")
+                    notes.append(f"    {label} looks the same as {twin.label}")
+                known.add(label.lower())
+            continue
+        color = add_color(garment, label, "DAZ", materials)
+        color.use = ticks.get(label, True)
+        refresh_swatch(color)
+        seen.append((label, look))
+        if same and any(files.get("BaseColor") for files in maps.values()):
+            untinted.append(label)
+        known.add(label.lower())
+        if path and f"    from {'/'.join(path.parts[-3:-1])}" not in notes:
+            notes.append(f"    from {'/'.join(path.parts[-3:-1])}")
+    original = next((color for color in colors if color.origin == "ORIGINAL"), None)
+    if original and original.label == "Original" and len(untinted) == 1:
+        # Sent by an older version, which left out the colour that DAZ puts over the texture.
+        color = next(color for color in colors if color.label == untinted[0])
+        wanted = [(part.slot, part.material) for part in color.parts]
+        colors.remove(next(n for n, c in enumerate(colors) if c.label == untinted[0]))
+        original = next(color for color in colors if color.origin == "ORIGINAL")
+        for slot, material in wanted:
+            part = part_of(original, slot)
+            if part:
+                part.material = material
+        original.label = untinted[0]
+        shown = untinted[0] if shown == "Original" else shown
+    if original:
+        refresh_swatch(original)
+    order = sorted(range(len(colors)), key=lambda n: (colors[n].origin != "ORIGINAL",
+                                                      natural(colors[n].label)))
+    for place, label in enumerate([colors[n].label for n in order]):
+        colors.move(next(n for n, color in enumerate(colors) if color.label == label), place)
+    number = next((n for n, color in enumerate(colors) if color.label == shown), 0)
+    show_color(garment, colors[number])
+    pick_color(garment, number)
+    others = [color.label for color in colors if color.origin == "DAZ"]
+    return [f"  {garment.get('cp77_item', garment.name)}: " + (
+        f"{len(others) + 1} colours, also {', '.join(others)}" if others else "no other colours found"),
+        *notes]
 
 
 def safe_colors(garments, config):
@@ -4722,6 +4878,9 @@ def safe_colors(garments, config):
     except Exception as error:
         traceback.print_exc()
         return [f"  the DAZ colours could not be read: {error}"]
+    finally:
+        SMALL.clear()
+        SMALL["keep"] = False
 
 
 def preset_material(source, name, files, value):
@@ -4740,15 +4899,8 @@ def preset_material(source, name, files, value):
                 shader.inputs[socket].default_value = old.inputs[socket].default_value
     if value and not files.get("BaseColor"):
         shader.inputs["Base Color"].default_value = (*value, 1)
-    elif value and min(value) < 0.97:  # DAZ multiplies the texture with this colour
-        tree, socket = material.node_tree, shader.inputs["Base Color"]
-        mix = tree.nodes.new("ShaderNodeMix")
-        mix.data_type, mix.blend_type = "RGBA", "MULTIPLY"
-        mix.inputs["Factor"].default_value = 1
-        colors = [s for s in mix.inputs if s.type == "RGBA"]
-        tree.links.new(socket.links[0].from_socket, colors[0])
-        colors[1].default_value = (*value, 1)
-        tree.links.new(next(s for s in mix.outputs if s.type == "RGBA"), socket)
+    elif value:
+        set_tint(material, value)
     return material
 
 
@@ -4823,6 +4975,12 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
                 pixels = np.ones((64, 64, 4), dtype=np.float32)
                 pixels[..., :3] = srgb(np.array(tint.inputs["Color"].default_value[:3]))
             return None if pixels is None else recolor_pixels(pixels, tint)
+        if channel == "BaseColor" and shader and not tint and channel not in pictures:
+            source, factor, _node = base_source(shader)
+            picture = picture_behind(source) if factor is not None else None
+            if picture:
+                pixels = read_picture(picture, size, exact, True)
+                return None if pixels is None else multiply(pixels, factor)
         if channel in pictures:
             return read_picture(pictures[channel], size, exact, channel == "BaseColor")
         if shader and shader.inputs[SOCKETS[channel]].links:
@@ -6502,6 +6660,7 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
             "press": garment.cp77_press, "code": profile["code"], "materials": looks[0]["chunks"],
             "suffixes": [look["suffix"] for look in looks],
             "colors": [{"label": look["color"].label, "origin": look["color"].origin,
+                        "also": look["color"].also,
                         "chunks": look["chunks"]} for look in looks],
             "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
             "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
@@ -6681,18 +6840,33 @@ POSTER_POSE = (("LeftArm", "Y", 38), ("RightArm", "Y", -38), ("LeftForeArm", "X"
 
 def poster_looks(garments):
     """[(label, {garment: colour})]: garments with the same colour name stand together."""
-    labels, named = [], {}
+    named, spelled, first = {}, {}, []
     for garment in garments:
         sync_colors(garment)
         for color in [c for c in garment.cp77_colors if c.use] or garment.cp77_colors[:1]:
-            named.setdefault(color.label.lower(), {})[garment] = color
-            if color.label.lower() not in [label.lower() for label in labels]:
-                labels.append(color.label)
-    looks = []
-    for label in labels:
-        own = named[label.lower()]
-        looks.append((label, {g: own.get(g) or next(
-            (c for c in g.cp77_colors if c.use), g.cp77_colors[0]) for g in garments}))
+            for label in (color.label, *filter(None, color.also.split("|"))):
+                named.setdefault(label.lower(), {}).setdefault(garment, color)
+                if label == color.label:
+                    spelled.setdefault(label.lower(), label)
+            if color.origin == "ORIGINAL":
+                first.append(color.label.lower())
+    names = [name for name in first if name != "original"]
+    if names and "original" in named:  # some garments know which preset they came with
+        main = max(names, key=names.count)
+        for garment, color in named.pop("original").items():
+            named[main].setdefault(garment, color)
+    looks, used = [], set()
+    for label in sorted((name for name in named if name in spelled),
+                        key=lambda name: (name != "original", natural(name))):
+        own = named[label]
+        wanted = np.mean([color.swatch[:] for color in own.values()], axis=0)
+        wear_now = {g: own.get(g) or min(
+            [c for c in g.cp77_colors if c.use] or g.cp77_colors[:1],
+            key=lambda c: np.abs(srgb(np.array(c.swatch[:])) - srgb(wanted)).sum()) for g in garments}
+        key = tuple(color.label for color in wear_now.values())
+        if key not in used:
+            used.add(key)
+            looks.append((spelled[label], wear_now))
     return looks
 
 
@@ -7172,8 +7346,10 @@ def garment_from_glb(path, body, key, item, info, names):
     for look in info.get("colors", ()):
         worn = [name for name in look["chunks"] if not name.endswith("_sheer")]
         if len(worn) == len(slots):
-            refresh_swatch(add_color(collection, look["label"], look["origin"],
-                                     {slot: material(name) for slot, name in zip(slots, worn)}))
+            color = add_color(collection, look["label"], look["origin"],
+                              {slot: material(name) for slot, name in zip(slots, worn)})
+            color.also = look.get("also", "")
+            refresh_swatch(color)
     if collection.cp77_colors:
         pick_color(collection, 0)
     return collection, missing
@@ -7599,6 +7775,7 @@ class CP77Color(bpy.types.PropertyGroup):
     label: StringProperty(name="Name", description="Name of the colour in the game")
     use: BoolProperty(name="Export", default=True, description="Put this colour in the mod")
     origin: StringProperty()
+    also: StringProperty()  # names of presets that look the same
     swatch: FloatVectorProperty(
         name="Average colour", subtype="COLOR", size=3, min=0, max=1, default=(0.5, 0.5, 0.5))
     parts: CollectionProperty(type=CP77ColorPart)
