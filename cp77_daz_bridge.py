@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 0, 0),
+    "version": (5, 0, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -42,6 +42,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
@@ -3627,6 +3628,34 @@ def plain_genesis(name, roots):
     return None
 
 
+def same_genesis(actual, options):
+    """Find the prepared Genesis in a figure that was sent with extra or other vertices.
+
+    An add-on grafted to the skin or a High Resolution figure has more vertices. The
+    original ones usually come first. Returns (name, index of each original vertex, sorted).
+    """
+    best, distance = None, 0.15
+    for name, shape in options.items():
+        if len(actual) >= len(shape):
+            off = np.linalg.norm(shape - actual[:len(shape)], axis=1)
+            if np.percentile(off, 95) < distance:
+                best, distance = (name, np.arange(len(shape)), True), np.percentile(off, 95)
+    if best:
+        return best
+    distance = 0.02
+    for name, shape in options.items():  # another vertex order: take the nearest ones
+        if len(actual) >= len(shape):
+            tree = KDTree(len(actual))
+            for number, point in enumerate(actual):
+                tree.insert(point, number)
+            tree.balance()
+            found = [tree.find(point) for point in shape]
+            off = np.percentile([f[2] for f in found], 95)
+            if off < distance:
+                best, distance = (name, np.array([f[1] for f in found]), False), off
+    return best
+
+
 def shape_correction(figure, shapes, method="DAZ", roots=()):
     """Compare the Genesis that was sent with the V shape it should have.
 
@@ -3634,20 +3663,37 @@ def shape_correction(figure, shapes, method="DAZ", roots=()):
     """
     actual = daz_to_blender(np.array(figure["vertices"], dtype=float).reshape(-1, 3))
     with np.load(shapes, allow_pickle=False) as data:
-        options = [k for k in data.files
-                   if not k.endswith("_tris") and len(data[k]) == len(actual)]
-        if not options:
-            raise ValueError("Genesis in the scene is not the prepared figure, or not at Base "
-                             "Resolution. Repeat step 1 if you use another figure.")
-        best = min(options, key=lambda k: np.linalg.norm(data[k] - actual, axis=1).mean())
-        wanted, tris = data[best].astype(float), data[best + "_tris"].astype(np.int64)
-    shapes = None
+        known = {k: data[k].astype(float) for k in data.files if not k.endswith("_tris")}
+        corners = {k: data[k + "_tris"].astype(np.int64) for k in known}
+    options = [k for k in known if len(known[k]) == len(actual)]
+    sent, note, index, ordered = len(actual), None, None, True
+    if options:
+        best = min(options, key=lambda k: np.linalg.norm(known[k] - actual, axis=1).mean())
+    else:
+        found = same_genesis(actual, known)
+        if not found:
+            expected = " or ".join(f"{k} ({len(known[k])} vertices)" for k in known)
+            raise ValueError(
+                f"'{decode(figure.get('label', 'Genesis'))}' was sent with {sent} vertices, but "
+                f"step 1 was made for {expected}, and its shape is different too. Use that "
+                "figure in its zero pose, or repeat step 1 for this figure.")
+        best, index, ordered = found
+        actual = actual[index]
+        note = (f"Genesis was sent with {sent} vertices instead of {len(known[best])}, because of "
+                "a grafted add-on or High Resolution; ")
+    wanted, tris = known[best], corners[best]
+    shapes = base = None
     if figure.get("base"):
         base = daz_to_blender(np.array(figure["base"], dtype=float).reshape(-1, 3))
-    else:  # sent with an older script
+        if index is not None:
+            base = base[index] if len(base) == sent else None
+    if base is None:  # sent with an older script
         base = plain_genesis(best, roots)
     if base is not None and len(base) == len(wanted):
         shapes = (base, wanted, tris)
+    if not ordered:
+        return (lambda co: co), note + "the shape matches, so the clothing was not changed.", shapes
+    note = note and note + "only the original ones were used."
     off = wanted - actual
     size = np.linalg.norm(off, axis=1)
     far = float(np.percentile(size, 95))
@@ -3655,7 +3701,7 @@ def shape_correction(figure, shapes, method="DAZ", roots=()):
         raise ValueError(f"Genesis is off by {far * 100:.0f} cm from V's body. Remove poses "
                          "and character morphs (Zero Figure), then send again.")
     if far < 0.0005:
-        return (lambda co: co), None, shapes
+        return (lambda co: co), note, shapes
     surface = Surface(actual, tris)
     off = off[weld(actual)[0]]
 
@@ -3663,8 +3709,9 @@ def shape_correction(figure, shapes, method="DAZ", roots=()):
         _hit, corner, bary, _normal = surface.closest(co)
         return co + (off[corner] * bary[:, :, None]).sum(1)
 
-    return fix, (f"Genesis uses other morphs (up to {far * 1000:.0f} mm off); "
-                 "the clothing was corrected for that."), shapes
+    other = (f"Genesis uses other morphs (up to {far * 1000:.0f} mm off); "
+             "the clothing was corrected for that.")
+    return fix, f"{note} {other}" if note else other, shapes
 
 
 def import_mesh(config, template, glb):
@@ -6845,7 +6892,19 @@ def command_line():
         register()
 
     def start():  # wait until the Blender window is ready
-        bpy.ops.cp77bridge.open_job(job=job)
+        try:
+            bpy.ops.cp77bridge.open_job(job=job)
+        except RuntimeError as error:  # the operator's own message, without a traceback
+            print(f"[CP77] {error}")
+
+            def message(popup, _context):
+                for line in textwrap.wrap(str(error).strip().removeprefix("Error: "), 90):
+                    popup.layout.label(text=line)
+
+            for window in bpy.context.window_manager.windows[:1]:
+                with bpy.context.temp_override(window=window):
+                    bpy.context.window_manager.popup_menu(
+                        message, title="The clothing was not opened", icon="ERROR")
 
     bpy.app.timers.register(start, first_interval=0.5)
     return True
