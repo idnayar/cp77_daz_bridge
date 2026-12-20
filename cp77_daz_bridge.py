@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 5, 0),
+    "version": (5, 6, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1789,18 +1789,130 @@ NECK_ROUND = np.array((
     (595, 563, 541, 528, 507, 498, 505, 512, 486, 423, 368, 333, 322),
     (649, 602, 561, 544, 513, 484, 469, 450, 415, 364, 319, 292, 283),
     (719, 657, 590, 562, 523, 476, 441, 407, 363, 315, 276, 253, 246))) / 1e4
+# Weights of V's head in percent for Neck, Neck1 and Head; the rest belongs to the chest.
+# Rows go up by 10 mm from 15 mm below the bone, columns from the throat to the nape by 30 degrees.
+NECK_BEND = np.array((
+    ((10, 0, 0), (21, 0, 0), (20, 0, 0), (13, 0, 0), (5, 0, 0), (7, 0, 0), (6, 0, 0)),
+    ((14, 1, 0), (21, 0, 0), (20, 0, 0), (12, 0, 0), (12, 1, 0), (10, 0, 0), (17, 0, 0)),
+    ((22, 5, 0), (21, 3, 0), (21, 1, 0), (20, 4, 0), (15, 3, 0), (15, 1, 0), (27, 0, 0)),
+    ((25, 9, 0), (24, 7, 0), (31, 4, 0), (24, 7, 0), (8, 1, 0), (23, 2, 0), (39, 3, 0)),
+    ((27, 14, 1), (27, 10, 2), (38, 8, 1), (15, 5, 0), (13, 5, 0), (33, 5, 0), (46, 6, 0)),
+    ((30, 18, 1), (28, 14, 5), (41, 16, 3), (27, 15, 1), (22, 10, 0), (42, 11, 0), (49, 13, 0)),
+    ((31, 23, 3), (27, 19, 10), (36, 27, 7), (33, 29, 3), (30, 21, 1), (47, 19, 0), (50, 20, 1)),
+    ((31, 28, 7), (27, 24, 17), (32, 31, 13), (34, 38, 6), (33, 30, 4), (43, 28, 3), (47, 29, 3)),
+    ((29, 34, 12), (24, 25, 27), (28, 33, 22), (32, 43, 10), (33, 40, 7), (40, 38, 6), (41, 41, 6)),
+    ((18, 26, 47), (18, 23, 45), (22, 32, 34), (28, 47, 13), (31, 47, 10), (34, 46, 11), (34, 48, 11)),
+    ((0, 0, 100), (10, 17, 68), (15, 31, 47), (24, 50, 19), (26, 52, 15), (25, 53, 16), (26, 53, 17)),
+    ((0, 0, 100), (1, 4, 95), (9, 27, 61), (18, 53, 24), (18, 54, 22), (17, 56, 24), (16, 57, 24)),
+    ((0, 0, 100), (0, 0, 100), (5, 23, 70), (13, 51, 33), (12, 52, 33), (9, 53, 37), (9, 53, 37)),
+    ((0, 0, 100), (0, 0, 100), (4, 20, 76), (8, 46, 44), (6, 44, 49), (4, 43, 52), (4, 43, 52)),
+    ((0, 0, 100), (0, 0, 100), (3, 16, 82), (4, 36, 59), (2, 31, 67), (1, 29, 70), (1, 29, 70)),
+    ((0, 0, 100), (0, 0, 100), (1, 9, 90), (2, 23, 74), (0, 16, 84), (0, 15, 85), (0, 15, 85)))) / 100
 NECK_NAME = "submesh_99_LOD_1_neck"
+NECK_STAMP = 2  # 1: weights by height only, 2: the weights of V's head mesh
+HEAD_MESH = "h0_000_pwa_c__basehead.mesh"
 
 
-def neck_weights(height):
-    """Spine3, Neck, Neck1 and Head at a height above the Neck bone, as on the game's heads."""
-    above = []
-    for middle, reach in ((0.016, 0.045), (0.056, 0.045), (0.103, 0.035)):
-        t = np.clip((height - middle + reach) / (2 * reach), 0, 1)
-        above.append(t * t * (3 - 2 * t))
-    one, two, three = above
-    two, three = np.minimum(one, two), np.minimum(np.minimum(one, two), three)
-    return np.stack([1 - one, one - two, two - three, three], axis=1)
+def neck_weights(co):
+    """Spine3, Neck, Neck1 and Head as on V's head, for points relative to the Neck bone."""
+    side, ahead, up = co.T
+    ahead = ahead - 0.0115
+    row = np.clip((up + 0.015) / 0.01, 0, len(NECK_BEND) - 1.001)
+    column = np.clip(np.degrees(np.arctan2(np.abs(side), ahead)) / 30, 0, 5.999)
+    i, j = row.astype(int), column.astype(int)
+    u, v = (row - i)[:, None], (column - j)[:, None]
+    table = ((1 - u) * ((1 - v) * NECK_BEND[i, j] + v * NECK_BEND[i, j + 1])
+             + u * ((1 - v) * NECK_BEND[i + 1, j] + v * NECK_BEND[i + 1, j + 1]))
+    return np.c_[1 - table.sum(1), table]
+
+
+def head_weights(co, table, names, bones, joints):
+    """Weights of the head mesh for bones that clothing can follow.
+
+    Much of the head is moved by bones of the face. Clothing has none of these, so the face
+    counts as the Head bone. The bones of the throat move like the sides of the neck do at
+    the same height.
+    """
+    order = [name for name in names if name in bones]
+    kept = table[:, [names.index(name) for name in order]]
+    throat = [n for n, name in enumerate(names) if name not in bones
+              and ("neck" in name.lower() or "throat" in name.lower())]
+    face = [n for n, name in enumerate(names) if name not in bones and n not in throat]
+    kept[:, order.index("Head")] += table[:, face].sum(1)
+    sure = kept.sum(1)
+    sides = (sure > 0.5) & (co[:, 1] < 0.02) & (np.abs(co[:, 0]) > 0.02)
+    clean = kept / np.maximum(sure, 1e-9)[:, None]
+    for n in throat:
+        near = sides * np.exp(-((co[:, 2] - joints[names[n]][2]) / 0.006) ** 2)
+        side = (clean * near[:, None]).sum(0) / max(near.sum(), 1e-9)
+        kept += table[:, n, None] * side
+    return kept / np.maximum(kept.sum(1, keepdims=True), 1e-9), order
+
+
+def read_head(path, bones):
+    """Skin and weights of V's head from a .glb, relative to the Neck bone."""
+    known, groups = set(bpy.data.objects), set(bpy.data.collections)
+    bpy.ops.import_scene.gltf(filepath=str(path))
+    added = [o for o in bpy.data.objects if o not in known]
+    try:
+        rig = next(o for o in added if o.type == "ARMATURE")
+        mesh = max((o for o in added if o.type == "MESH" and o.vertex_groups),
+                   key=lambda o: len(o.data.vertices))
+        co, tris = to_world(mesh, rest_coordinates(mesh)), triangles(mesh)
+        base = np.array((rig.matrix_world @ rig.data.bones["Neck"].matrix_local).translation)
+        joints = {bone.name: np.array(rig.matrix_world @ bone.head_local) - base
+                  for bone in rig.data.bones}
+        co -= base
+        names = [group.name for group in mesh.vertex_groups]
+        table = np.zeros((len(co), len(names)))
+        for vertex in mesh.data.vertices:
+            for g in vertex.groups:
+                table[vertex.index, g.group] = g.weight
+    finally:
+        for obj in added:
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            if data and not data.users and isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+        for folder in set(bpy.data.collections) - groups:
+            bpy.data.collections.remove(folder)
+    first, inverse = weld(co)
+    weights, order = head_weights(co[first], table[first], names, bones, joints)
+    return {"co": co[first], "tris": inverse[tris], "weights": weights, "names": np.array(order)}
+
+
+HEAD = {}  # the head mesh of the game, or why there is none
+
+
+def game_head(bones):
+    """V's own head mesh, read once from the game with WolvenKit.CLI. None: use the table."""
+    store = config_folder() / "head.npz"
+    if "skin" not in HEAD and store.is_file():
+        try:
+            with np.load(store) as data:
+                HEAD["skin"] = {key: data[key] for key in ("co", "tris", "weights", "names")}
+        except (OSError, ValueError, KeyError):
+            store.unlink(missing_ok=True)
+    if "skin" not in HEAD and "problem" not in HEAD:
+        try:
+            saved = read_config()["settings"]
+            cli, problem = wolvenkit_cli(saved.get("cli", ""))
+            game = None if problem else game_folder(saved.get("game", ""))
+            if problem or not game:
+                raise ValueError(problem or "the game folder is not set")
+            print("[CP77] Reading V's head from the game, only this once ...", flush=True)
+            mesh = game_files({"cli": cli, "game": game}, (HEAD_MESH,))[0]
+            with tempfile.TemporaryDirectory(prefix="cp77_head_") as work:
+                _failed, said = run_cli(cli, "export", mesh, "-o", work, "-gp", game)
+                made = next(Path(work).rglob("*.glb"), None)
+                if not made:
+                    raise ValueError(f"the head could not be exported: {said}")
+                HEAD["skin"] = read_head(made, bones)
+            np.savez_compressed(store, **HEAD["skin"])
+        except (ValueError, OSError, RuntimeError, StopIteration, KeyError) as error:
+            HEAD["problem"] = str(error) or "unknown reason"
+            print(f"[CP77] V's head was not read: {HEAD['problem']}", flush=True)
+    return HEAD.get("skin")
 
 
 def neck_correction(co, base):
@@ -1890,8 +2002,11 @@ def add_neck_bones(rig):
 
 def add_neck(collection, genesis):
     """Skin for chokers, necklaces, collars and hats: the neck and head of the fitted Genesis."""
-    if any(NECK_NAME in obj.name for obj in collection.all_objects) or not Path(genesis).is_file():
+    old = next((obj for obj in collection.all_objects if NECK_NAME in obj.name), None)
+    if (old and old.get("cp77_stamp") == NECK_STAMP) or not Path(genesis).is_file():
         return
+    if old:
+        bpy.data.objects.remove(old)
     rig = armature_of(collection)
     names = add_neck_bones(rig)
     if not names:
@@ -1925,6 +2040,17 @@ def add_neck(collection, genesis):
     tris = tris[label[tris[:, 0]] == largest]
     used, tris = np.unique(tris, return_inverse=True)
     co, plain, tris = co[used], plain[used], tris.reshape(-1, 3)
+    weights = neck_weights(co - np.array(base))
+    head = game_head({bone.name for bone in rig.data.bones})
+    if head and all(name in rig.data.bones for name in head["names"]):
+        place = head["co"] + np.array(base)
+        hit, corner, bary, _normal = Surface(place, head["tris"]).closest(co)
+        table = head["weights"][weld(place)[0]]  # in the order of the Surface
+        weights, names = (table[corner] * bary[:, :, None]).sum(1), list(head["names"])
+        # The neck itself too. The face and ears only have to be about right.
+        share = np.clip((base.z + 0.10 - co[:, 2]) / 0.03, 0, 1)
+        share *= np.linalg.norm(hit - co, axis=1) < 0.012
+        co = co + (hit - co) * share[:, None]
     mesh = bpy.data.meshes.new(NECK_NAME)
     mesh.from_pydata(co.tolist(), [], tris.tolist())
     obj = bpy.data.objects.new(NECK_NAME, mesh)
@@ -1934,8 +2060,49 @@ def add_neck(collection, genesis):
     key.data.foreach_set("co", plain.astype(np.float32).ravel())
     key.value = 0
     bpy.context.view_layer.update()
-    set_weights([obj], [slice(0, len(co))], neck_weights(co[:, 2] - base.z), names)
-    obj.hide_render = True
+    set_weights([obj], [slice(0, len(co))], weights, names)
+    obj.hide_render, obj["cp77_stamp"] = True, NECK_STAMP
+
+
+def refresh_neck(garment, objects, body, profile, options):
+    """Clothing from an older version: let the part at the neck follow V's head. Report lines."""
+    if garment.get("cp77_neck") == NECK_STAMP or garment.get("cp77_drape"):
+        return []
+    add_neck(body, profile.get("genesis", ""))
+    neck = next((obj for obj in body.all_objects if NECK_NAME in obj.name), None)
+    if not neck:
+        return []
+    rig = armature_of(garment)
+    placed = garment.get("cp77_neck", int("Neck1" in rig.data.bones))
+    garment["cp77_neck"] = NECK_STAMP
+    skin = Surface(rest_coordinates(neck), triangles(neck))
+    co, tris, parts, table, names = read_weights(objects)
+    mask = np.linalg.norm(skin.closest(co)[0] - co, axis=1) < 0.04
+    if not mask.any():
+        return []
+    add_neck_bones(rig)
+    source = SkinSource(body, {bone.name for bone in rig.data.bones})
+    new = garment_weights(co, tris, source, options["weight_smooth"],
+                          80 if options["weights"] == "AUTO" else 0)
+    order = {name: number for number, name in enumerate([*names, *(
+        n for n in source.names if n not in names)])}
+    full = np.pad(table, ((0, 0), (0, len(order) - len(names))))
+    full[mask] = 0
+    full[np.ix_(mask, [order[name] for name in source.names])] = new[mask]
+    set_weights(objects, parts, SmallParts(co, tris).weights(full), list(order))
+    lines = ["  the part at the neck follows V's head now", *neck_note(body)]
+    if not placed and np.abs(follow_neck(co, body) - co).max() > 0.001:
+        lines.append("  Warning: made before version 5.5, so it has the shape of another neck. "
+                     "Send it from DAZ again")
+    return lines
+
+
+def neck_note(body):
+    """Report line when V's own head could not be used."""
+    if HEAD.get("problem") and any(NECK_NAME in obj.name for obj in body.all_objects):
+        return [f"  V's head was not read from the game ({HEAD['problem']}), so the neck is "
+                "measured from a table"]
+    return []
 
 
 def merge_neck_bones(objects):
@@ -2361,6 +2528,8 @@ def convert_garments(objects, body_collection, settings):
     weights, _changed = settle_weights(co, tris, weights, skin.names, body_collection, skin)
     weights = SmallParts(co, tris).weights(weights)
     set_weights(parts_made, parts, weights, skin.names)
+    if any(NECK_NAME in obj.name for obj in body_collection.all_objects):
+        collection["cp77_neck"] = NECK_STAMP
     return collection, {"before": total, "after": len(co),
                         "parts": len(meshes), "inside": left}
 
@@ -6342,7 +6511,8 @@ def write_state(project, config):
              "items": {k: v for k, v in items.items()
                        if any(item_id(p, k)[1].is_file() or in_project(p, "raw", k).is_dir()
                               for p in (project, *earlier_names(project)))},
-             "stores": state.get("stores", [])}
+             "stores": state.get("stores", []),
+             "header": project.get("header") or state.get("header")}
     return save_state(project, state)
 
 
@@ -6432,12 +6602,67 @@ def clear_folders(folder):
         folder = folder.parent
 
 
+def file_header(project, state):
+    """The header that this WolvenKit writes in its .json files."""
+    header = project.get("header") or state.get("header")
+    if not header:
+        source = game_files(project, (ROOT_ENTITY,))[0]
+        with tempfile.TemporaryDirectory(prefix="cp77_header_") as work:
+            _failed, said = run_cli(project["cli"], "convert", "serialize", source, "-o", work)
+            text = Path(work) / f"{source.name}.json"
+            if not text.is_file():
+                raise ValueError(f"The game files could not be opened: {said}")
+            header = json.loads(text.read_text(encoding="utf-8-sig"))["Header"]
+    project["header"] = state["header"] = header
+    return header
+
+
+def store_items(project, state):
+    """[(item, price)] of the mod: from the add-on, and from .yaml files made by hand."""
+    items = {item_id(project, item)[0] + (f"_{suffix}" if suffix else ""): int(info.get("price", 0))
+             for item, info in state.get("items", {}).items()
+             if item_id(project, item)[1].is_file() for suffix in info.get("suffixes", [""])}
+    tweaks = project["root"] / "source" / "resources" / "r6" / "tweaks"
+    for path in sorted([*tweaks.rglob("*.yaml"), *tweaks.rglob("*.yml")]):
+        if path.name.endswith("_atelier.yaml"):
+            continue
+        text = path.read_text(encoding="utf-8-sig", errors="ignore")
+        for found in re.finditer(r"(?m)^Items\.([A-Za-z0-9_]+):[ \t]*(?:#.*)?$", text):
+            block = re.split(r"(?m)^\S", text[found.end():], maxsplit=1)[0]
+            if re.search(r"(?m)^\s+\$base:|^\s+entityName:", block):
+                items.setdefault(found[1], 1000)
+    return list(items.items())
+
+
+def store_stamp(pixels):
+    """Says which picture a finished icon was made from."""
+    return hashlib.sha1(np.round(np.asarray(pixels) * 255).astype(np.uint8).tobytes()).hexdigest()
+
+
+def store_files(folder):
+    return [folder / name for name in
+            ("store_icon.inkatlas", "store_icon.xbm", "store_icon_1080p.xbm")]
+
+
+def make_store_icon(project, pixels, raw, folder, atlas):
+    lines = save_icon(project, pixels, raw, folder, "store_icon")
+    with tempfile.TemporaryDirectory(prefix="cp77_store_") as work:
+        text = Path(work) / f"{atlas.name}.json"
+        text.write_text(json.dumps({"Header": project["header"], "Data": {
+            "Version": 195, "BuildVersion": 0, "EmbeddedFiles": [], "RootChunk": atlas_chunk(
+                project, folder, "store_icon", ["slot_01"], STORE_ICON)}}), encoding="utf-8")
+        _failed, said = run_cli(project["cli"], "convert", "deserialize", text, "-o", work)
+        if not (Path(work) / atlas.name).is_file():
+            raise ValueError(f"{atlas.name} was not created: {said}")
+        shutil.copy2(Path(work) / atlas.name, atlas)
+    project["written"].append(atlas)
+    return lines
+
+
 def make_store(project, config, state):
     """A shop with all garments of the mod for Virtual Atelier. Returns report lines."""
     saved, store = config["settings"], store_info(project, config)
-    items = [(item_id(project, item)[0] + (f"_{suffix}" if suffix else ""), int(info.get("price", 0)))
-             for item, info in state["items"].items() if item_id(project, item)[1].is_file()
-             for suffix in info.get("suffixes", [""])]
+    items = store_items(project, state)
     wanted = saved.get("atelier", DEFAULTS["atelier"]) and items
     for old in (project, *earlier_names(project)):
         remove_store(old)
@@ -6445,6 +6670,8 @@ def make_store(project, config, state):
             if not wanted or store_places(old, used) != store_places(project, store):
                 remove_store(old, used)
     state["stores"] = [{k: store[k] for k in ("words", "folder")}] if wanted else []
+    if wanted:
+        file_header(project, state)
     save_state(project, state)
     if not wanted:
         return []
@@ -6464,17 +6691,23 @@ def make_store(project, config, state):
             picture = Path(work) / "store.webp"
             picture.write_bytes(base64.b64decode(STORE_PICTURE))
             pixels = fit_icon(picture, STORE_ICON)
-    lines += save_icon(project, pixels, raw, folder, "store_icon")
-    with tempfile.TemporaryDirectory(prefix="cp77_store_") as work:
-        text = Path(work) / f"{atlas.name}.json"
-        text.write_text(json.dumps({"Header": project["header"], "Data": {
-            "Version": 195, "BuildVersion": 0, "EmbeddedFiles": [], "RootChunk": atlas_chunk(
-                project, folder, "store_icon", ["slot_01"], STORE_ICON)}}), encoding="utf-8")
-        _failed, said = run_cli(project["cli"], "convert", "deserialize", text, "-o", work)
-        if not (Path(work) / atlas.name).is_file():
-            raise ValueError(f"{atlas.name} was not created: {said}")
-        shutil.copy2(Path(work) / atlas.name, atlas)
-    project["written"].append(atlas)
+    # The shop itself is made once. Later exports, also of other mods, use the same files.
+    ready = config_folder() / "stores" / store["folder"] / "_".join(store["words"])
+    stamp, note = store_stamp(pixels), ready / "made.txt"
+    known = note.is_file() and note.read_text(encoding="utf-8") == stamp and all(
+        path.is_file() for path in store_files(ready))
+    if known:
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in store_files(ready):
+            if may_write(project, folder / path.name):
+                shutil.copy2(path, folder / path.name)
+                project["written"].append(folder / path.name)
+    else:
+        lines += make_store_icon(project, pixels, raw, folder, atlas)
+        ready.mkdir(parents=True, exist_ok=True)
+        for path in store_files(folder):
+            shutil.copy2(path, ready / path.name)
+        note.write_text(stamp, encoding="utf-8")
     number = "".join(word.capitalize() for word in store["words"]) + "Shop"
     made = f'''// Made by CP77 DAZ Bridge. Without Virtual Atelier this file does nothing.
 // Every mod with this store has the same file. TweakXL collects the items of all of them.
@@ -6517,7 +6750,9 @@ protected cb func Register{number}(event: ref<VirtualShopRegistration>) -> Bool 
         else:
             lines.append(f"  kept your own changes in {path.name}")
     mark_made(project, project["written"])
-    return ["", f"Virtual Atelier store '{store['name']}', {len(items)} items of this mod", *lines]
+    return ["", f"Virtual Atelier store '{store['name']}', {len(items)} items of this mod",
+            *(["  the store was already made, so only its list of items was updated"]
+              if known else []), *lines]
 
 
 def may_write(project, path):
@@ -6743,7 +6978,8 @@ def finish_item(garment, body, config, folder, project=None):
     target = folder / name
     target.mkdir(parents=True, exist_ok=True)
     objects = body_meshes(garment)
-    lines = []
+    key = garment.get("cp77_body_key")
+    lines = refresh_neck(garment, objects, body, config["bodies"].get(key, {}), options)
     filled = tidy_weights(objects, {b.name for b in armature_of(garment).data.bones})
     if filled:
         lines.append(f"  {filled} vertices without weights were filled from neighbours")
@@ -6891,7 +7127,7 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
                         "chunks": look["chunks"]} for look in looks],
             "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
             "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
-            "drape": bool(garment.get("cp77_drape"))}
+            "drape": bool(garment.get("cp77_drape")), "neck": garment.get("cp77_neck", 0)}
     return lines, good
 
 
@@ -6993,6 +7229,7 @@ def open_job(job):
     lines, garments, failed = [note] if note else [], [], 0
     body = body_of(profile)
     body.hide_viewport = False
+    lines += [line.strip() for line in neck_note(body)]
     items, joined = join_parts(data["items"])
     for number, item in enumerate(items, 1):
         label = decode(item["label"])
@@ -7513,6 +7750,7 @@ def garment_from_glb(path, body, key, item, info, names):
         raise ValueError("this file contains no weighted mesh.")
     main, base = armature_of(body), body_meshes(body)[0]
     bones = {b.name for b in main.data.bones}
+    neck = info.get("neck", int("Neck1" in rigs[0].data.bones))
     own = any(g.name not in bones for o in parts for g in o.vertex_groups)  # moving cloth
     collection = bpy.data.collections.new(f"{item}_CP77")
     bpy.context.scene.collection.children.link(collection)
@@ -7555,6 +7793,7 @@ def garment_from_glb(path, body, key, item, info, names):
         else:
             wear(obj, material(name))
     collection["cp77_auto"], collection["cp77_body_key"] = True, key
+    collection["cp77_neck"] = neck
     if own:
         collection["cp77_drape"] = True
     label_garment(collection, item, info.get("title", ""))
@@ -8506,7 +8745,7 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
         project = open_project(config)
         _raw, lines, done, failed = finish_all(garments, settings.body, config, project)
         state = write_state(project, config)
-        if project.get("header"):
+        if project["cli"] and not project["notes"]:
             try:
                 lines += make_store(project, config, state)
             except (ValueError, OSError) as error:
@@ -8550,6 +8789,38 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
             return f"{done} garments installed. The console commands are in the report"
         open_folder(packed)
         return f"{done} garments packed in {packed}"
+
+
+class CP77_OT_bridge_store_only(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.store_only"
+    bl_label = "Make only the store"
+    bl_description = ("Add or update the Virtual Atelier store of the mod that was exported before and "
+                      "install it. The clothing itself is not made again. Close the game first")
+
+    def work(self, _context, settings):
+        config = read_config()
+        root = project_root(config)
+        if not config["settings"].get("mod_name", "").strip() or not root.is_dir():
+            raise ValueError("This mod has no project yet. Open a project, or export it once.")
+        settings.atelier = config["settings"]["atelier"] = True
+        project = open_project(config)
+        if project["notes"]:
+            raise ValueError(project["notes"][0])
+        state = read_state(project["root"])
+        state.setdefault("items", {})
+        for garment in bpy.data.collections:  # prices that were changed since the export
+            info = state["items"].get(garment.get("cp77_item", "").lower())
+            if info and garment.get("cp77_auto"):
+                info["price"] = garment.cp77_price
+        if not store_items(project, state):
+            raise ValueError("This project has no items yet. Export the mod once first.")
+        lines = make_store(project, config, state)
+        packed = pack_mod(project)
+        if project["game"]:
+            install_mod(project, packed)
+            lines.append("  Installed in the game.")
+        show_report("Virtual Atelier store", lines)
+        return lines[1] + (", installed" if project["game"] else f", packed in {packed}")
 
 
 def garment_named(name):
@@ -9088,6 +9359,7 @@ def draw_store(layout, s, _context):
     row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
     row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
     layout.prop(s, "store_icon")
+    layout.operator("cp77bridge.store_only", icon="HOME")
 
 
 def draw_share(layout, s, _context):

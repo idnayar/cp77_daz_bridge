@@ -36,7 +36,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    Textures come from the Principled BSDF of each material. Pictures are used as they are; anything else, such as noise, mixes, mapping or bump, is baked to a texture first.
 
-   **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Save a store with **+** to choose it in other mods; mods with the same store name share one store. Without Virtual Atelier the game ignores that file.
+   **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Save a store with **+** to choose it in other mods; mods with the same store name share one store. A store is made once and then reused. **Make only the store** adds or updates it without making the clothing again. Without Virtual Atelier the game ignores that file.
 
    **Colours:** the material presets of the product in your DAZ library become a list of colours. Click one to see it on the garment, untick the ones you do not want, or press **+** to make your own with a colour picker. Every ticked colour becomes an item with its own icon.
 
