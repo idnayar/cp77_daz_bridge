@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 4, 0),
+    "version": (5, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1772,6 +1772,192 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
     return (start + delta)[inverse], left
 
 
+# V's neck and head belong to the head mesh, so a body has no skin and only one bone there.
+NECK_BONES = {  # bones of the game's rig as imported by Blender, facing +Y
+    "Neck": ((0, 1, 0, 0), (0.342542, 0, 0.939503, -0.076475), (0.939503, 0, -0.342542, 1.508661)),
+    "Neck1": ((0, 1, 0, 0), (0.197963, 0, 0.980209, -0.054785), (0.980209, 0, -0.197963, 1.568153)),
+    "Head": ((0, 1, 0, 0), (0, 0, 1, -0.040332), (1, 0, 0, 1.639715)),
+}
+# Measured on V: distance in 0.1 mm from a line 11.5 mm in front of the Neck bone to the skin.
+# Rows go up by 10 mm from the bone, columns from the throat to the nape by 15 degrees. 0: body.
+NECK_ROUND = np.array((
+    (512, 540, 550, 590, 665, 0, 0, 0, 0, 834, 671, 571, 531),
+    (492, 512, 526, 549, 610, 745, 0, 0, 952, 766, 622, 528, 493),
+    (488, 504, 516, 528, 563, 641, 824, 935, 838, 692, 564, 478, 448),
+    (506, 511, 517, 519, 530, 569, 670, 764, 718, 603, 494, 425, 403),
+    (547, 532, 526, 520, 512, 524, 568, 610, 589, 507, 426, 377, 361),
+    (595, 563, 541, 528, 507, 498, 505, 512, 486, 423, 368, 333, 322),
+    (649, 602, 561, 544, 513, 484, 469, 450, 415, 364, 319, 292, 283),
+    (719, 657, 590, 562, 523, 476, 441, 407, 363, 315, 276, 253, 246))) / 1e4
+NECK_NAME = "submesh_99_LOD_1_neck"
+
+
+def neck_weights(height):
+    """Spine3, Neck, Neck1 and Head at a height above the Neck bone, as on the game's heads."""
+    above = []
+    for middle, reach in ((0.016, 0.045), (0.056, 0.045), (0.103, 0.035)):
+        t = np.clip((height - middle + reach) / (2 * reach), 0, 1)
+        above.append(t * t * (3 - 2 * t))
+    one, two, three = above
+    two, three = np.minimum(one, two), np.minimum(np.minimum(one, two), three)
+    return np.stack([1 - one, one - two, two - three, three], axis=1)
+
+
+def neck_correction(co, base):
+    """From the neck of the fitted Genesis to V's own neck. V faces +Y, base is the Neck bone."""
+    side, ahead, up = (co - np.array(base)).T
+    ahead = ahead - 0.0115
+    away = np.hypot(side, ahead)
+    row = np.clip((up - 0.001) / 0.01, 0, len(NECK_ROUND) - 1.001)
+    column = np.clip(np.degrees(np.arctan2(np.abs(side), ahead)) / 15, 0, 11.999)
+    i, j = row.astype(int), column.astype(int)
+    u, v = row - i, column - j
+    cells = np.stack([NECK_ROUND[i, j], NECK_ROUND[i, j + 1],
+                      NECK_ROUND[i + 1, j], NECK_ROUND[i + 1, j + 1]])
+    share = np.stack([(1 - u) * (1 - v), (1 - u) * v, u * (1 - v), u * v])
+    known = (cells > 0) * share
+    wanted = (cells * known).sum(0) / np.maximum(known.sum(0), 1e-9)
+    # Above the throat is the chin, behind it the neck goes on.
+    top = np.where(column < 4, 0.044, 0.060)
+    amount = np.clip(1 - (up - top) / 0.015, 0, 1) * np.clip((up + 0.010) / 0.011, 0, 1)
+    amount *= np.clip(known.sum(0) * 2 - 0.5, 0, 1) * np.clip(2 - np.abs(wanted - away) / 0.012, 0, 1)
+    move = (wanted - away) * amount / np.maximum(away, 1e-6)
+    return np.stack([side * move, ahead * move, np.zeros(len(co))], axis=1)
+
+
+def follow_neck(co, collection):
+    """Clothing that fits the Genesis neck -> the same at V's neck."""
+    neck = next((o for o in collection.all_objects if NECK_NAME in o.name), None)
+    key = neck and neck.data.shape_keys and neck.data.shape_keys.key_blocks.get("Genesis")
+    if not key:
+        return co
+    new = rest_coordinates(neck)
+    old = np.empty(new.size)
+    key.data.foreach_get("co", old)
+    old = old.reshape(-1, 3)
+    skin = Surface.__new__(Surface)
+    skin.co, skin.tris = old, triangles(neck)
+    skin.refresh()
+    near = np.flatnonzero((co > old.min(0) - 0.08).all(1) & (co < old.max(0) + 0.08).all(1))
+    if not len(near):
+        return co
+    hit, corner, bary, _normal = skin.closest(co[near])
+    share = np.clip(1.6 - np.linalg.norm(co[near] - hit, axis=1) / 0.05, 0, 1)[:, None]
+    moved = co.copy()
+    moved[near] += ((new - old)[corner] * bary[:, :, None]).sum(1) * share
+    return moved
+
+
+def add_neck_bones(rig):
+    """Give the rig of a body the bones of the upper neck and the head. Returns their names."""
+    if "Neck" not in rig.data.bones:
+        return []
+    missing = [name for name in ("Neck1", "Head") if name not in rig.data.bones]
+    if missing:
+        game = {name: Matrix([*rows, (0, 0, 0, 1)]) for name, rows in NECK_BONES.items()}
+        # Importers turn the axes of every bone in the same way, so compare with the Neck.
+        own = rig.matrix_world @ rig.data.bones["Neck"].matrix_local
+        turn = (game["Neck"].to_3x3().inverted() @ own.to_3x3()).normalized().to_4x4()
+        shift = Matrix.Translation(own.translation - game["Neck"].translation)
+        context = bpy.context
+        active, chosen = context.view_layer.objects.active, list(context.selected_objects)
+        shown = rig.hide_viewport, rig.hide_get()
+        if context.object and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        rig.hide_viewport = False
+        rig.hide_set(False)
+        for obj in chosen:
+            obj.select_set(False)
+        rig.select_set(True)
+        context.view_layer.objects.active = rig
+        size = rig.data.bones["Neck"].length
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            for name in missing:
+                bone = rig.data.edit_bones.new(name)
+                bone.head, bone.tail = (0, 0, 0), (0, size, 0)
+                bone.matrix = rig.matrix_world.inverted() @ shift @ game[name] @ turn
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+            rig.select_set(False)
+            rig.hide_viewport = shown[0]
+            rig.hide_set(shown[1])
+            for obj in chosen:
+                obj.select_set(True)
+            context.view_layer.objects.active = active
+    return ["Spine3", "Neck", "Neck1", "Head"]
+
+
+def add_neck(collection, genesis):
+    """Skin for chokers, necklaces, collars and hats: the neck and head of the fitted Genesis."""
+    if any(NECK_NAME in obj.name for obj in collection.all_objects) or not Path(genesis).is_file():
+        return
+    rig = armature_of(collection)
+    names = add_neck_bones(rig)
+    if not names:
+        return
+    with np.load(genesis) as data:
+        key = next((k for k in data.files if not k.endswith("_tris")), None)
+        co, tris = data[key].astype(float), data[key + "_tris"].astype(np.int64)
+    joints = cyberpunk_joints(collection)
+    co = co @ facing_turn(joints)  # the turn is its own inverse
+    base = (rig.matrix_world @ rig.data.bones["Neck"].matrix_local).translation
+    if abs(co[:, 2].max() - base.z - 0.28) > 0.12:
+        return  # another figure: rather no neck than a wrong one
+    plain = co
+    edges = unique_edges(tris)
+    shift = neck_correction(co, base)
+    touched = np.linalg.norm(shift, axis=1) > 1e-6
+    co = co + np.where(touched[:, None], smooth(shift, edges, 1), 0)
+    upper = (co[:, 2] > base.z - 0.04) & (np.abs(co[:, 0] - base.x) < 0.13)
+    body = Surface(*body_geometry(collection))
+    where = np.flatnonzero(upper)
+    away = np.linalg.norm(body.closest(co[where])[0] - co[where], axis=1)
+    upper[where[away < 0.003]] = False
+    tris = tris[upper[tris].all(1)]
+    if not len(tris):
+        return
+    used, tris = np.unique(tris, return_inverse=True)
+    co, plain, tris = co[used], plain[used], tris.reshape(-1, 3)
+    # Without the pieces inside: mouth, teeth and eye sockets.
+    label = connected(len(co), unique_edges(tris))
+    largest = np.bincount(label[tris[:, 0]]).argmax()
+    tris = tris[label[tris[:, 0]] == largest]
+    used, tris = np.unique(tris, return_inverse=True)
+    co, plain, tris = co[used], plain[used], tris.reshape(-1, 3)
+    mesh = bpy.data.meshes.new(NECK_NAME)
+    mesh.from_pydata(co.tolist(), [], tris.tolist())
+    obj = bpy.data.objects.new(NECK_NAME, mesh)
+    collection.objects.link(obj)
+    obj.shape_key_add(name="Basis", from_mix=False)
+    key = obj.shape_key_add(name="Genesis", from_mix=False)
+    key.data.foreach_set("co", plain.astype(np.float32).ravel())
+    key.value = 0
+    bpy.context.view_layer.update()
+    set_weights([obj], [slice(0, len(co))], neck_weights(co[:, 2] - base.z), names)
+    obj.hide_render = True
+
+
+def merge_neck_bones(objects):
+    """For a WolvenKit that can not add bones: the Neck takes over. Returns True when used."""
+    found = False
+    for obj in objects:
+        groups = [obj.vertex_groups.get(name) for name in ("Neck1", "Head")]
+        groups = [group for group in groups if group]
+        if not groups:
+            continue
+        found = True
+        neck = obj.vertex_groups.get("Neck") or obj.vertex_groups.new(name="Neck")
+        numbers = {group.index for group in groups}
+        for vertex in obj.data.vertices:
+            extra = sum(g.weight for g in vertex.groups if g.group in numbers)
+            if extra > 0:
+                neck.add([vertex.index], extra, "ADD")
+        for group in groups:
+            obj.vertex_groups.remove(group)
+    return found
+
+
 class SkinSource:
     """Weights of a Cyberpunk body or garment, read at any surface point."""
 
@@ -2157,6 +2343,11 @@ def convert_garments(objects, body_collection, settings):
     bpy.context.view_layer.update()
 
     co, tris, parts = pack(parts_made)
+    moved = follow_neck(co, body_collection)
+    if not np.array_equal(moved, co):
+        moved = SmallParts(co, tris).keep(moved)
+        move_garment(parts_made, parts, moved - co)
+        co = moved
     left = 0
     if settings["push"]:
         pushed, left = push_out(co, tris, body, settings["gap"])
@@ -2181,7 +2372,7 @@ KEYWORD_PARENTS = (  # helper bone -> main bone; an estimate for testing only
     (("knuckle", "thumb", "pinky", "ring_", "mid_", "ind_"), "Hand"),
     (("wrist", "elbow"), "ForeArm"), (("biceps", "triceps", "deltoid", "shl"), "Arm"),
 )
-SPINE = ("Hips", "Spine", "Spine1", "Spine2", "Spine3", "Neck")
+SPINE = ("Hips", "Spine", "Spine1", "Spine2", "Spine3", "Neck", "Neck1", "Head")
 
 
 def bone_parent(name):
@@ -2214,6 +2405,7 @@ POSES = {
                 ("RightLeg", "X", 95), ("Spine", "X", 15)),
     "step": (("LeftUpLeg", "X", -35), ("RightUpLeg", "X", 20), ("RightLeg", "X", 35)),
     "twist": (("Spine1", "Z", 20), ("Spine2", "Z", 15)),
+    "look down": (("Neck", "X", 15), ("Neck1", "X", 10), ("Head", "X", 10)),
 }
 
 
@@ -3669,6 +3861,16 @@ def load_body(entry):
     collection["cp77_body"] = stamp
     bpy.context.scene.collection.children.link(collection)
     bpy.context.view_layer.update()
+    return collection
+
+
+def body_of(profile):
+    """The prepared body, with the neck and head of the fitted Genesis."""
+    collection = load_body(profile["body"])
+    try:
+        add_neck(collection, profile.get("genesis", ""))
+    except (RuntimeError, ValueError, KeyError, OSError) as error:
+        print(f"[CP77] no neck: {error}", flush=True)  # everything below the neck still works
     return collection
 
 
@@ -6613,7 +6815,7 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
         for other_key, other in config["bodies"].items():
             if other_key == key:
                 continue
-            other_body = load_body(other["body"])
+            other_body = body_of(other)
             made, left = make_variant(garment, body, other_body, other["code"], options)
             made["cp77_variant"] = True
             other_body.hide_viewport = True
@@ -6641,9 +6843,16 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
                 container = next((t for t in (template, *spare) if t and Path(t).is_file()), "")
                 if not container and project["game"] and not garment.get("cp77_drape"):
                     container = game_files(project, (BODY_MESH,))[0]
-                lines += project_mesh(
-                    project, name, path, "" if garment.get("cp77_drape") else container,
-                    materials, looks)
+                box = "" if garment.get("cp77_drape") else container
+                try:
+                    lines += project_mesh(project, name, path, box, materials, looks)
+                except ValueError:
+                    if garment.get("cp77_drape") or not merge_neck_bones(body_meshes(collection)):
+                        raise
+                    export_garment(bpy.context, collection, path)
+                    lines += project_mesh(project, name, path, box, materials, looks)
+                    lines.append("  this WolvenKit can not add the bones of the upper neck, so "
+                                 "the Neck bone is used. A newer WolvenKit.CLI is better here")
             continue
         if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
             lines.append("  uses a cloth rig: import it into a copy of that rig's .mesh")
@@ -6782,7 +6991,7 @@ def open_job(job):
     fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
                                          profile.get("roots", ()))
     lines, garments, failed = [note] if note else [], [], 0
-    body = load_body(profile["body"])
+    body = body_of(profile)
     body.hide_viewport = False
     items, joined = join_parts(data["items"])
     for number, item in enumerate(items, 1):
@@ -7400,7 +7609,7 @@ def rebuild_project(root):
         lines.append(item)
         try:
             key = codes.get(code) or next(iter(config["bodies"]))
-            body = load_body(body_profile(config, key)["body"])
+            body = body_of(body_profile(config, key))
             body.hide_viewport = False
             shown = body
             if path.suffix == ".mesh":
