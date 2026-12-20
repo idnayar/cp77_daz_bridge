@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 2, 2),
+    "version": (5, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3559,7 +3559,7 @@ def read_config():
             **config.pop("options", {}),
             **{k: str(config.pop(k)) for k in ("output", "cli", "texture_size") if config.get(k)}}
     config.setdefault("bodies", {})
-    STATUS["bodies"] = list(config["bodies"])
+    STATUS["bodies"], STATUS["last"] = list(config["bodies"]), config.get("last")
     return config
 
 
@@ -3567,7 +3567,7 @@ def write_config(config):
     path = config_folder() / "config.json"
     fresh = path.with_suffix(".new")
     fresh.write_text(json.dumps(config, indent=1), encoding="utf-8")
-    STATUS["bodies"] = list(config["bodies"])
+    STATUS["bodies"], STATUS["last"] = list(config["bodies"]), config.get("last")
     os.replace(fresh, path)  # a crash while saving never leaves half a file
     shutil.copy2(path, path.with_suffix(".bak"))
 
@@ -4913,15 +4913,16 @@ def mod_materials(project, item, objects, size, looks):
     for look in looks:
         show_color(look["garment"], look["color"])
         look["chunks"] = look_materials(
-            project, item, objects, size, made, seen, lines, thin_style(look["garment"]))
+            project, item, objects, size, made, seen, lines, look["garment"])
     return list(made.values()), lines
 
 
-def look_materials(project, item, objects, size, made, seen, lines, style):
+def look_materials(project, item, objects, size, made, seen, lines, garment):
     """Textures of the materials that the garment wears now. Returns a name per submesh."""
     raw, chunks = in_project(project, "raw", item, "textures"), []
     raw.mkdir(parents=True, exist_ok=True)
     layered = {slot_of(obj) for obj in objects if obj.get("cp77_sheer")}
+    style = thin_style(garment)
     for obj in objects:
         material = next(iter(obj.data.materials), None)
         key = material.name if material else ""
@@ -4934,7 +4935,8 @@ def look_materials(project, item, objects, size, made, seen, lines, style):
             made[key] = {"name": name, **bake_material(
                 project, material, [o for o in objects if material and material.name in o.data.materials],
                 raw, name, size, lines, seen,
-                style if style != "BLEND" or slot_of(obj) in layered else "WEAVE")}
+                style if style != "FILM" or slot_of(obj) in layered else "FABRIC",
+                garment.cp77_net)}
         if obj.get("cp77_sheer"):
             soft = f"{key}|sheer"
             if soft not in made:
@@ -4955,7 +4957,7 @@ def store_picture(project, pixels, path, color, seen):
     return seen[key]
 
 
-def bake_material(project, material, objects, folder, name, size, lines, seen, style):
+def bake_material(project, material, objects, folder, name, size, lines, seen, style, net):
     """Write the .png files of one material. Values without a picture become a plain colour."""
     pictures = material_textures(material) if material else {}
     shader = principled(material) if material else None
@@ -5018,16 +5020,18 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
             if cut is not None and cut.min() < 0.99:
                 alpha, masked = cut.copy(), True
                 area = soft_area(alpha)
-                if style == "WEAVE":
-                    alpha = weave(alpha, area)
-                elif style == "BLEND":  # the layer shows the thin part, this texture the rest
+                if style == "FABRIC":
+                    if area.any():
+                        pitch = net * max(alpha.shape) / uv_length(objects)
+                        pixels, alpha = threads(pixels, alpha, area, pitch, max(size, 2048))
+                elif style == "FILM":  # the layer shows the thin part, this texture the rest
                     pixels[..., 3] = np.where(area, alpha, 0)
                     thin = store_picture(project, pixels, folder / f"{name}_sheer_d.png", True, seen)
                     alpha[area] = 0
                 else:
                     alpha[area] = 1
                 pixels[..., 3] = alpha
-            if style == "BLEND" and not thin:  # another colour is thin, this one is not
+            if style == "FILM" and not thin:  # another colour is thin, this one is not
                 empty = np.zeros((64, 64, 4), dtype=np.float32)
                 thin = store_picture(project, empty, folder / f"{name}_sheer_d.png", True, seen)
         files[channel] = store_picture(project, pixels, path, color, seen)
@@ -5104,7 +5108,8 @@ DECAL_SHADER = "base\\materials\\mesh_decal.mt"  # blends with what is behind it
 
 
 def thin_style(garment):
-    return garment.cp77_thin_look if garment.cp77_thin else "OFF"
+    """"FABRIC", "FILM" or "OFF"."""
+    return garment.cp77_thin_style if garment.cp77_thin else "OFF"
 
 
 def soft_area(alpha):
@@ -5124,14 +5129,49 @@ def soft_area(alpha):
     return soft & (nearby(soft) > 1.5 * nearby(solid))
 
 
-def weave(alpha, area):
-    """A fine weave of threads and holes, for a shader that only knows fabric and holes."""
-    # at least this dense, or the smaller copies of the texture would be cut away completely
-    density = np.maximum(alpha, 0.55)
-    grid = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]) + 0.5) / 16
-    high, wide = alpha.shape
-    threads = density > np.tile(grid, (high // 4 + 1, wide // 4 + 1))[:high, :wide]
-    return np.where(area, threads, alpha).astype(np.float32)
+def threads(pixels, alpha, area, pitch, limit):
+    """Make half see-through fabric of real threads and holes. Returns (pixels, opacity).
+
+    The shader for clothing only knows fabric and holes, but it gives cloth the light and
+    shadow of cloth. pitch: distance between two threads, in pixels of this texture.
+    """
+    while pitch < 8 and max(alpha.shape) * 2 <= limit:  # too coarse for thin threads
+        pixels, alpha, area = (np.repeat(np.repeat(p, 2, 0), 2, 1) for p in (pixels, alpha, area))
+        pitch *= 2
+    count = np.maximum(1, np.round(np.array(alpha.shape) / max(pitch, 4)))  # whole threads per tile
+    row, column = (np.abs(((np.arange(n) + 0.5) * c / n) % 1 - 0.5) * 2
+                   for n, c in zip(alpha.shape, count))  # 0 in the middle of a hole, 1 on a thread
+    wide = np.sqrt(np.clip(1 - alpha, 0.04, 0.96))  # a hole is as large as the light it lets through
+    place = np.maximum(row[:, None], column[None])
+    edge = np.clip((place - wide) * max(pitch, 4) / 2 + 0.5, 0, 1)
+    round_thread = np.clip((place - wide) / np.maximum(1 - wide, 1e-3), 0, 1)
+    shade = np.where(area, 0.84 + 0.2 * round_thread, 1)[..., None]
+    pixels = pixels.copy()
+    pixels[..., :3] = np.clip(pixels[..., :3] * shade, 0, 1)
+    return pixels, np.where(area, edge, alpha).astype(np.float32)
+
+
+def uv_length(objects):
+    """Millimetres of fabric for the full width of the texture."""
+    sizes = []
+    for obj in objects:
+        mesh, layer = obj.data, obj.data.uv_layers.active
+        if not layer or not len(mesh.polygons):
+            continue
+        mesh.calc_loop_triangles()
+        loops = np.array([t.loops for t in mesh.loop_triangles])
+        corner = np.empty(len(mesh.loops), int)
+        mesh.loops.foreach_get("vertex_index", corner)
+        uv = np.zeros(len(mesh.loops) * 2, np.float32)
+        layer.uv.foreach_get("vector", uv)
+        co, uv = to_world(obj, rest_coordinates(obj))[corner[loops]], uv.reshape(-1, 2)[loops]
+        a, b = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+        flat = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+        real = np.linalg.norm(np.cross(co[:, 1] - co[:, 0], co[:, 2] - co[:, 0]), axis=1)
+        good = flat > 1e-10
+        sizes.append(np.sqrt(real[good] / flat[good]) * 1000)
+    sizes = np.concatenate(sizes) if sizes else np.zeros(0)
+    return float(np.median(sizes)) if len(sizes) else 1000.0
 
 
 def soft_faces(obj, count=128):
@@ -5161,7 +5201,7 @@ def soft_faces(obj, count=128):
 
 def add_sheer(garment, objects, colors, lines):
     """A layer that really blends, for the thin parts. Returns (all objects, new objects)."""
-    if thin_style(garment) != "BLEND":
+    if thin_style(garment) != "FILM":
         return objects, []
     flags = [np.zeros(len(obj.data.polygons), bool) for obj in objects]
     for color in colors:  # all colours share the mesh
@@ -6663,7 +6703,8 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
                         "also": look["color"].also,
                         "chunks": look["chunks"]} for look in looks],
             "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
-            "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
+            "thin": thin_style(garment), "net": garment.cp77_net,
+            "feet": garment.cp77_feet, "angle": garment.cp77_heel,
             "drape": bool(garment.get("cp77_drape"))}
     return lines, good
 
@@ -7340,8 +7381,9 @@ def garment_from_glb(path, body, key, item, info, names):
             setattr(collection, f"cp77_{name}", info[name])
     collection.cp77_heel = float(info.get("angle", 0))
     collection.cp77_thin = "OFF" not in (info.get("thin"), info.get("sheer"))
-    if info.get("thin") in ("BLEND", "WEAVE"):
-        collection.cp77_thin_look = info["thin"]
+    if info.get("thin") in ("FABRIC", "FILM"):
+        collection.cp77_thin_style = info["thin"]
+    collection.cp77_net = float(info.get("net", collection.cp77_net))
     slots = [slot_of(obj) for obj in made]
     for look in info.get("colors", ()):
         worn = [name for name in look["chunks"] if not name.endswith("_sheer")]
@@ -7448,7 +7490,7 @@ TABS = (("CLOTHES", "Clothes", "Open clothing from DAZ Studio and choose its nam
         ("FIT", "Fit", "Test poses, weights and moving cloth"),
         ("MOD", "Mod", "Name the mod, export it and share it"),
         ("SETUP", "Setup", "V's body, folders and updates"))
-STATUS = {"bodies": None}  # prepared bodies, so drawing does not have to read a file
+STATUS = {"bodies": None, "last": None}  # prepared bodies, so drawing does not have to read a file
 
 FIGURES = (
     ("Genesis 8/Female/Genesis8Female.dsf", "Genesis 8 Female"),
@@ -8309,6 +8351,12 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
             for copy in (folder, config_folder()):  # the scene is in the project now
                 (copy / "autosave.blend").unlink(missing_ok=True)
         BACKUP["changed"] = False
+        now = datetime.datetime.now().strftime("%d %b %H:%M")
+        config["last"] = [("Failed" if failed or project["notes"] else
+                           "In the game" if self.install else "Packed") + f": {now}",
+                          "" if self.install and not failed and not project["notes"]
+                          else "The game has an older one."]
+        write_config({**read_config(), "last": config["last"]})
         if failed:
             raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
         if project["notes"]:
@@ -8755,7 +8803,9 @@ def draw_details(layout, s, _context):
     fields(layout, garment, *(("cp77_title", "cp77_outfit_slot") if s.item_files else ("cp77_file",)))
     layout.prop(garment, "cp77_thin")
     if garment.cp77_thin:
-        layout.row().prop(garment, "cp77_thin_look", expand=True)
+        layout.row().prop(garment, "cp77_thin_style", expand=True)
+        if garment.cp77_thin_style == "FABRIC":
+            layout.prop(garment, "cp77_net")
     if garment.cp77_outfit_slot == "Feet":
         fields(layout, garment, "cp77_feet", "cp77_heel")
 
@@ -8843,6 +8893,9 @@ def draw_mod(layout, s, _context):
     big_button(column, "cp77bridge.build", text="Export and install", highlight=garments,
                icon="PLAY").install = True
     column.operator("cp77bridge.build", icon="PACKAGE").install = False
+    if STATUS["last"]:
+        done = STATUS["last"][1] == ""
+        hint(layout, *filter(None, STATUS["last"]), icon="CHECKMARK" if done else "ERROR")
 
 
 def draw_store(layout, s, _context):
@@ -8986,10 +9039,14 @@ def garment_props():
             name="See-through", default=True,
             description="Keep half see-through fabric, such as lace and net, see-through in the "
                         "game. Off: thin fabric becomes solid, only real holes stay"),
-        "cp77_thin_look": EnumProperty(
+        "cp77_thin_style": EnumProperty(
             name="Look", description="How see-through fabric is made", items=[
-                ("BLEND", "Blend", "Real transparency: skin shows through the colour"),
-                ("WEAVE", "Weave", "Tiny threads and holes. Use it when Blend looks wrong")]),
+                ("FABRIC", "Fabric", "Fine threads with real holes, with the light and shadow of cloth"),
+                ("FILM", "Film", "A smooth see-through layer, as latex or wet fabric")]),
+        "cp77_net": FloatProperty(
+            name="Thread", default=2.0, min=0.6, max=8.0, precision=1, step=20,
+            description="Millimetres between two threads. Larger holes stay see-through from farther "
+                        "away, smaller ones look finer close by"),
         "cp77_feet": EnumProperty(
             name="Feet", description="Feet that V gets with these shoes", items=[
                 ("AUTO", "Automatic", "Chosen from the name"),

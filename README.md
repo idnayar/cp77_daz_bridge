@@ -40,7 +40,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    **Colours:** the material presets of the product in your DAZ library become a list of colours. Click one to see it on the garment, untick the ones you do not want, or press **+** to make your own with a colour picker. Every ticked colour becomes an item with its own icon.
 
-   **See-through** keeps lace, net and other thin fabric see-through. **Blend** uses the game's decal shader for real transparency, **Weave** draws tiny threads and holes; switch it off for solid fabric. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
+   **See-through** keeps lace, net and other thin fabric see-through. **Fabric** makes fine threads with real holes, with **Thread** as the distance between them in millimetres; **Film** is a smooth layer, as latex or wet fabric. Switch it off for solid fabric. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
 
    **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**.
 
