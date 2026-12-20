@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 6, 2),
+    "version": (5, 7, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -742,8 +742,8 @@ def facing_turn(joints):
 # ----------------------------------------------------------------- V's head
 
 JAW = "mid_J_jaw_JNT"  # this bone only exists in head meshes
-NOT_SKIN = ("Mouth", "Teeth", "EyeSocket", "Pupils", "Irises", "Sclera", "Cornea",
-            "EyeMoisture", "EyeReflection", "Tear", "Lacrimals", "InnerMouth", "Gums", "Tongue")
+NOT_SKIN = ("Mouth", "Mouth Cavity", "Teeth", "EyeSocket", "Pupils", "Irises", "Sclera",
+            "Cornea", "EyeMoisture", "EyeReflection", "Tear", "Lacrimals", "InnerMouth", "Gums", "Tongue")
 EYES = ("Pupils", "Irises", "Sclera", "Cornea", "EyeMoisture", "EyeReflection")
 TEETH = ("Teeth", "Gums")
 
@@ -884,6 +884,8 @@ def genesis_face(genesis, co):
     """Genesis face landmarks from material borders: eyelids, lips and ears."""
     index = {name.lower(): n for n, name in enumerate(genesis.surfaces)}
     missing = [n for n in ("Lips", "Ears", "EyeSocket", "Face") if n.lower() not in index]
+    if missing and "mouth cavity" in index:
+        return genesis9_face(genesis, co, index)
     if missing:
         raise ValueError("this figure has no material " + ", ".join(missing))
 
@@ -917,6 +919,78 @@ def genesis_face(genesis, co):
         raise ValueError("the lips could not be found")
     marks["upper lip"] = co[centre[co[centre, 2].argmax()]] * [0, 1, 1]
     marks["lower lip"] = co[centre[co[centre, 2].argmin()]] * [0, 1, 1]
+    return marks, rims
+
+
+def eye_sockets(genesis):
+    """Genesis 9 has no eyeballs, and the skin inside its eye sockets is part of the head.
+    That skin faces the eyeball. Returns a mask; Genesis 8 has its own material for it."""
+    inside = np.zeros(len(genesis.co), dtype=bool)
+    if any(name.lower() == "eyesocket" for name in genesis.surfaces):
+        return inside
+    normals = vertex_normals(genesis.co, genesis.tris)
+    for bone in ("l_eye", "r_eye"):
+        if bone in genesis.joints:
+            toward = genesis.joints[bone] - genesis.co
+            far = np.linalg.norm(toward, axis=1)
+            inside |= (far < 0.02) & ((normals * toward).sum(1) > 0.3 * far)
+    return inside
+
+
+def genesis9_face(genesis, co, index):
+    """Genesis 9 has no materials for lips, ears and eyelids. Its eyelids are the only open
+    borders of the mesh, the ears have their own bones, and the lips end at the mouth cavity."""
+    tris = genesis.tris
+    edges = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    edges, count = np.unique(edges, axis=0, return_counts=True)
+    open_rim = np.unique(edges[count == 1])
+    marks, rims = {}, {}
+    for sign in (1, -1):
+        edge = open_rim[co[open_rim, 0] * sign > 0]
+        bone = next((b for b in genesis.weights if b.lower() in (
+            ("l_ear", "lear") if sign > 0 else ("r_ear", "rear"))), None)
+        if len(edge) < 6 or not bone:
+            raise ValueError("the eyelids or ears of Genesis 9 could not be found")
+        values = np.asarray(genesis.weights[bone], dtype=float)
+        ear = values[values[:, 1] > 0.5, 0].astype(np.int64)
+        rims[sign] = edge
+        inner, outer = edge[(co[edge, 0] * sign).argmin()], edge[(co[edge, 0] * sign).argmax()]
+        marks[f"eye inner {sign}"], marks[f"eye outer {sign}"] = co[inner], co[outer]
+        middle = np.abs(co[edge, 0] - (co[inner, 0] + co[outer, 0]) / 2)
+        near = edge[middle < 0.25 * abs(co[outer, 0] - co[inner, 0])]
+        half = np.median(co[near, 2])
+        marks[f"eye top {sign}"] = co[near[co[near, 2] >= half]].mean(0)
+        marks[f"eye bottom {sign}"] = co[near[co[near, 2] < half]].mean(0)
+        marks[f"ear top {sign}"] = co[ear[co[ear, 2].argmax()]]
+        marks[f"ear bottom {sign}"] = co[ear[co[ear, 2].argmin()]]
+        marks[f"ear back {sign}"] = co[ear[co[ear, 1].argmax()]]
+    cavity = genesis.tri_surface == index["mouth cavity"]
+    border = np.intersect1d(np.unique(tris[cavity]), np.unique(tris[~cavity]))
+    if len(border) < 6:
+        raise ValueError("the lips of Genesis 9 could not be found")
+    marks["mouth corner 1"] = co[border[co[border, 0].argmax()]]
+    marks["mouth corner -1"] = co[border[co[border, 0].argmin()]]
+    centre = border[np.abs(co[border, 0]) < 0.004]
+    if not len(centre):
+        raise ValueError("the lips of Genesis 9 could not be found")
+    # Where the lips end: 40 % of the way from the front of the lip to the fold beside it,
+    # which is where the lip material of Genesis 8 ends.
+    skin = Surface(co, tris[~cavity])
+    z = np.arange(co[centre, 2].min() - 0.03, co[centre, 2].max() + 0.03, 0.0005)
+    y = face_profile(skin.tree, z)
+    for name, start, way in (("upper lip", co[centre, 2].max(), 1), ("lower lip", co[centre, 2].min(), -1)):
+        lip = np.flatnonzero(np.isfinite(y) & ((z - start) * way >= 0) & ((z - start) * way < 0.012))
+        if not len(lip):
+            raise ValueError("the lips of Genesis 9 could not be found")
+        front = lip[y[lip].argmin()]
+        beyond = np.flatnonzero(np.isfinite(y) & ((z - z[front]) * way > 0)
+                                & ((z - z[front]) * way < 0.015))
+        if not len(beyond):
+            raise ValueError("the lips of Genesis 9 could not be found")
+        goal = y[front] + 0.4 * (y[beyond].max() - y[front])
+        past = beyond[y[beyond] >= goal]
+        end = past[np.abs(z[past] - z[front]).argmin()] if len(past) else beyond[-1]
+        marks[name] = np.array([0, y[end], z[end]])
     return marks, rims
 
 
@@ -1006,7 +1080,7 @@ def fit_head(genesis, posed, body_shape, folder, turn, body_surface, neck):
 
     every = Surface(np.r_[body_surface.co, surface.co],
                     np.r_[body_surface.tris, surface.tris + len(body_surface.co)])
-    skip = np.zeros(len(posed), dtype=bool)
+    skip = eye_sockets(genesis)
     skip[np.unique(genesis.tris[inner])] = True
     shape, good = wrap(start, genesis.tris, every, 14, 0.012, skip, 12, 2)
     shape = start + part * (shape - start)
