@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 6, 0),
+    "version": (5, 6, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -84,7 +84,7 @@ DEFAULTS = {
     "all_bodies": False, "atelier": True, "daz_colors": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
-PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
+PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
           "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files",
           "store_name", "store_icon", "prefix", "version")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
@@ -1884,31 +1884,48 @@ def read_head(path, bones):
 HEAD = {}  # the head mesh of the game, or why there is none
 
 
+def head_source():
+    """The .glb of V's head chosen in Preferences, or "game"."""
+    try:
+        chosen = read_config()["settings"].get("head", "")
+    except (ValueError, OSError):
+        chosen = ""
+    return str(Path(chosen)) if chosen and Path(chosen).is_file() else "game"
+
+
 def game_head(bones):
-    """V's own head mesh, read once from the game with WolvenKit.CLI. None: use the table."""
-    store = config_folder() / "head.npz"
+    """V's own head mesh: the chosen .glb, or read once from the game. None: use the table."""
+    source, store = head_source(), config_folder() / "head.npz"
+    if HEAD.get("source") != source:
+        HEAD.clear()
+        HEAD["source"] = source
     if "skin" not in HEAD and store.is_file():
         try:
             with np.load(store) as data:
-                HEAD["skin"] = {key: data[key] for key in ("co", "tris", "weights", "names")}
+                if str(data["source"]) == source:
+                    HEAD["skin"] = {key: data[key] for key in ("co", "tris", "weights", "names")}
         except (OSError, ValueError, KeyError):
             store.unlink(missing_ok=True)
     if "skin" not in HEAD and "problem" not in HEAD:
         try:
-            saved = read_config()["settings"]
-            cli, problem = wolvenkit_cli(saved.get("cli", ""))
-            game = None if problem else game_folder(saved.get("game", ""))
-            if problem or not game:
-                raise ValueError(problem or "the game folder is not set")
-            print("[CP77] Reading V's head from the game, only this once ...", flush=True)
-            mesh = game_files({"cli": cli, "game": game}, (HEAD_MESH,))[0]
-            with tempfile.TemporaryDirectory(prefix="cp77_head_") as work:
-                _failed, said = run_cli(cli, "export", mesh, "-o", work, "-gp", game)
-                made = next(Path(work).rglob("*.glb"), None)
-                if not made:
-                    raise ValueError(f"the head could not be exported: {said}")
-                HEAD["skin"] = read_head(made, bones)
-            np.savez_compressed(store, **HEAD["skin"])
+            if source != "game":
+                print("[CP77] Reading V's head from the chosen .glb ...", flush=True)
+                HEAD["skin"] = read_head(Path(source), bones)
+            else:
+                saved = read_config()["settings"]
+                cli, problem = wolvenkit_cli(saved.get("cli", ""))
+                game = None if problem else game_folder(saved.get("game", ""))
+                if problem or not game:
+                    raise ValueError(problem or "the game folder is not set")
+                print("[CP77] Reading V's head from the game, only this once ...", flush=True)
+                mesh = game_files({"cli": cli, "game": game}, (HEAD_MESH,))[0]
+                with tempfile.TemporaryDirectory(prefix="cp77_head_") as work:
+                    _failed, said = run_cli(cli, "export", mesh, "-o", work, "-gp", game)
+                    made = next(Path(work).rglob("*.glb"), None)
+                    if not made:
+                        raise ValueError(f"the head could not be exported: {said}")
+                    HEAD["skin"] = read_head(made, bones)
+            np.savez_compressed(store, source=source, **HEAD["skin"])
         except (ValueError, OSError, RuntimeError, StopIteration, KeyError) as error:
             HEAD["problem"] = str(error) or "unknown reason"
             print(f"[CP77] V's head was not read: {HEAD['problem']}", flush=True)
@@ -2003,7 +2020,8 @@ def add_neck_bones(rig):
 def add_neck(collection, genesis):
     """Skin for chokers, necklaces, collars and hats: the neck and head of the fitted Genesis."""
     old = next((obj for obj in collection.all_objects if NECK_NAME in obj.name), None)
-    if (old and old.get("cp77_stamp") == NECK_STAMP) or not Path(genesis).is_file():
+    if (old and old.get("cp77_stamp") == NECK_STAMP and old.get("cp77_head") == (
+            "table" if HEAD.get("problem") else head_source())) or not Path(genesis).is_file():
         return
     if old:
         bpy.data.objects.remove(old)
@@ -2062,6 +2080,7 @@ def add_neck(collection, genesis):
     bpy.context.view_layer.update()
     set_weights([obj], [slice(0, len(co))], weights, names)
     obj.hide_render, obj["cp77_stamp"] = True, NECK_STAMP
+    obj["cp77_head"] = head_source() if head else "table"
 
 
 def refresh_neck(garment, objects, body, profile, options):
@@ -2100,8 +2119,9 @@ def refresh_neck(garment, objects, body, profile, options):
 def neck_note(body):
     """Report line when V's own head could not be used."""
     if HEAD.get("problem") and any(NECK_NAME in obj.name for obj in body.all_objects):
-        return [f"  V's head was not read from the game ({HEAD['problem']}), so the neck is "
-                "measured from a table"]
+        where = "the chosen .glb" if HEAD.get("source", "game") != "game" else "the game"
+        return [f"  V's head was not read from {where} ({HEAD['problem']}), so the neck is "
+                "measured from a table. Choose V's head (.glb) in Preferences"]
     return []
 
 
@@ -8091,7 +8111,7 @@ class CP77BridgePreferences(bpy.types.AddonPreferences):
         settings, layout = context.scene.cp77_bridge, self.layout
         layout.label(text="In the 3D Viewport, press N and open the CP77 DAZ tab.", icon="INFO")
         layout.use_property_split = True
-        for name in ("library", "game", "cli", "projects", "output", "repo"):
+        for name in ("library", "game", "cli", "head", "projects", "output", "repo"):
             layout.prop(settings, name)
         draw_about(layout, settings, context)
 
@@ -8172,6 +8192,10 @@ def saved_props():
         "cli": StringProperty(
             name="WolvenKit.CLI.exe", subtype="FILE_PATH",
             description="Optional. Reads and writes .mesh files without opening WolvenKit"),
+        "head": StringProperty(
+            name="V's head (.glb)", subtype="FILE_PATH",
+            description=("Optional. h0_000_pwa_c__basehead exported with WolvenKit. Necklaces, collars "
+                         "and hats follow its weights. Empty = read it from the game")),
         "game": StringProperty(
             name="Game folder", subtype="DIR_PATH",
             description="Optional, only used with WolvenKit.CLI. Empty = find it automatically"),
