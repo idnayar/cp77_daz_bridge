@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 8, 0),
+    "version": (5, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -29,7 +29,9 @@ bl_info = {
 
 import ast
 import base64
+import contextlib
 import datetime
+import difflib
 import gzip
 import hashlib
 import json
@@ -41,9 +43,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
 from pathlib import Path
 from urllib.parse import quote, unquote
 from xml.sax.saxutils import escape, unescape
@@ -52,7 +57,8 @@ import bmesh
 import bpy
 import numpy as np
 from bpy.props import (
-    BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty,
+    BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
+    PointerProperty, StringProperty,
 )
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
@@ -73,12 +79,12 @@ DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
-    "all_bodies": False, "atelier": True,
+    "all_bodies": False, "atelier": True, "daz_colors": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
           "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files",
-          "store_name", "store_icon", "prefix")
+          "store_name", "store_icon", "prefix", "version")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
 
@@ -1332,6 +1338,8 @@ def split_garment(garment, chosen, name, rest_name):
         raise ValueError("Everything is selected. Select only the part to split off.")
     if safe_name(name).lower() == safe_name(rest_name).lower():
         raise ValueError("Give the two parts different names.")
+    if garment.get("cp77_auto"):
+        sync_colors(garment)
     other = bpy.data.collections.new(f"{safe_name(name)}_CP77")
     bpy.context.scene.collection.children.link(other)
     for key in garment.keys():
@@ -1356,6 +1364,8 @@ def split_garment(garment, chosen, name, rest_name):
             bpy.data.objects.remove(obj)
         else:
             keep_faces(obj.data, ~flags)
+    if garment.cp77_colors:
+        copy_colors(garment, other)
     for collection, title in ((garment, rest_name), (other, name)):
         label_garment(collection, title)
         collection.name = f"{safe_name(title)}_CP77"
@@ -2063,7 +2073,8 @@ def show_pose(collections, joints, label):
             heads.setdefault(bone.name, np.array(rig.matrix_world @ bone.head_local))
     for rig in rigs:
         names = [bone.name for bone in rig.data.bones]
-        moves = dict(zip(names, pose_matrices(names, heads, POSES.get(label, ()), turn)))
+        bends = label if isinstance(label, tuple) else POSES.get(label, ())
+        moves = dict(zip(names, pose_matrices(names, heads, bends, turn)))
         world, back = rig.matrix_world, rig.matrix_world.inverted()
         posed = {bone.name: back @ Matrix(moves[bone.name].tolist()) @ world @ bone.matrix_local
                  for bone in rig.data.bones}
@@ -3747,7 +3758,8 @@ def open_project(config):
         (root / "source" / part).mkdir(parents=True, exist_ok=True)
     name_project_file(root, full)
     if not any(root.glob("*.cpmodproj")):
-        tags = {"Name": full, "ModName": full, "Author": author, "Version": "1.0.0"}
+        tags = {"Name": full, "ModName": full, "Author": author,
+                "Version": saved.get("version", "").strip() or "1.0.0"}
         body = "".join(f"  <{tag}>{escape(text)}</{tag}>\n" for tag, text in tags.items())
         (root / f"{full}.cpmodproj").write_text(
             f'<?xml version="1.0" encoding="utf-8"?>\n<CP77Mod>\n{body}</CP77Mod>\n',
@@ -3780,9 +3792,670 @@ def game_path(project, path):
     return "\\".join(path.relative_to(project["root"] / "source" / "archive").parts)
 
 
-def mod_materials(project, item, objects, size):
-    """Textures of every submesh. Returns (materials, material name per submesh, report)."""
-    raw, made, chunks, lines = in_project(project, "raw", item, "textures"), {}, [], []
+# ---------------------------------------------------------------------- colours
+
+RECOLOR = "CP77 Recolor"
+MAX_COLORS = 24
+
+
+QUIET = []  # not empty: values are set by the add-on itself
+
+
+@contextlib.contextmanager
+def quiet():
+    QUIET.append(1)
+    try:
+        yield
+    finally:
+        QUIET.pop()
+
+
+def slot_of(obj):
+    """A name for the place of this submesh, the same in every colour."""
+    if not obj.get("cp77_slot"):
+        used = {o.get("cp77_slot") for o in bpy.data.objects}
+        number = 1
+        while f"part {number}" in used:
+            number += 1
+        obj["cp77_slot"] = f"part {number}"
+    return obj["cp77_slot"]
+
+
+def part_of(color, slot):
+    return next((part for part in color.parts if part.slot == slot), None)
+
+
+def first_material(obj):
+    return next(iter(obj.data.materials), None)
+
+
+def wear(obj, material):
+    if first_material(obj) != material:
+        obj.data.materials.clear()
+        obj.data.materials.append(material)
+
+
+def add_color(garment, label, origin, materials):
+    """materials = {slot: material}"""
+    color = garment.cp77_colors.add()
+    color.label, color.origin, color.use = label, origin, True
+    for slot, material in materials.items():
+        part = color.parts.add()
+        part.slot, part.material = slot, material
+    return color
+
+
+def sync_colors(garment):
+    """Put what the garment wears now in its active colour. Returns that colour.
+
+    Materials can be replaced by hand and submeshes can be split, so look at the objects.
+    """
+    objects = body_meshes(garment)
+    if not garment.cp77_colors:
+        add_color(garment, "Original", "ORIGINAL", {slot_of(o): first_material(o) for o in objects})
+        pick_color(garment, 0)
+    active = garment.cp77_colors[min(garment.cp77_color, len(garment.cp77_colors) - 1)]
+    seen = {}
+    for obj in objects:
+        slot = slot_of(obj)
+        if slot in seen and seen[slot] != first_material(obj):  # a half with its own material now
+            del obj["cp77_slot"]
+            fresh = slot_of(obj)
+            for color in garment.cp77_colors:
+                old = part_of(color, slot)
+                part = color.parts.add()
+                part.slot, part.material = fresh, old.material if old else first_material(obj)
+            slot = fresh
+        seen[slot] = first_material(obj)
+        for color in garment.cp77_colors:
+            if not part_of(color, slot):
+                part = color.parts.add()
+                part.slot, part.material = slot, first_material(obj)
+        if part_of(active, slot).material != first_material(obj):
+            part_of(active, slot).material = first_material(obj)
+    return active
+
+
+def pick_color(garment, number):
+    """Mark a colour as the visible one, without changing the materials."""
+    with quiet():
+        garment.cp77_color = number
+    garment["cp77_shown"] = number
+
+
+def show_color(garment, color):
+    for obj in body_meshes(garment):
+        part = part_of(color, slot_of(obj))
+        if part:
+            wear(obj, part.material)
+
+
+def change_color(garment, _context):
+    """Another colour was clicked in the list."""
+    if QUIET:
+        return
+    shown = garment.get("cp77_shown", 0)
+    chosen = garment.cp77_color
+    if shown != chosen and shown < len(garment.cp77_colors):
+        pick_color(garment, shown)  # keep edits of the colour that was visible
+        sync_colors(garment)
+        pick_color(garment, chosen)
+    if chosen < len(garment.cp77_colors):
+        show_color(garment, garment.cp77_colors[chosen])
+        garment["cp77_shown"] = chosen
+
+
+def copy_colors(source, target):
+    """After a split both halves keep all colours."""
+    target.cp77_colors.clear()
+    slots = {slot_of(o) for o in body_meshes(target)}
+    for color in source.cp77_colors:
+        made = add_color(target, color.label, color.origin,
+                         {p.slot: p.material for p in color.parts if p.slot in slots})
+        made.use = color.use
+        made.swatch = color.swatch
+        with quiet():
+            for part in made.parts:
+                for name in ("recolor", "neutral", "light", "tint"):
+                    setattr(part, name, getattr(part_of(color, part.slot), name))
+    pick_color(target, source.cp77_color)
+
+
+def color_files(colors):
+    """(colour, suffix of the item ID, label) for every colour that is exported."""
+    found, used = [], set()
+    for color in colors:
+        base = safe_name(color.label).lower()
+        suffix, number = base, 2
+        if color.origin == "ORIGINAL":
+            suffix = ""  # keeps the ID it had when it was the only colour
+        while suffix in used:
+            suffix, number = f"{base}_{number}", number + 1
+        used.add(suffix)
+        label = "" if color.origin == "ORIGINAL" and color.label == "Original" else color.label
+        found.append((color, suffix, label.strip()))
+    return found
+
+
+def average_color(material, size=64):
+    """Average base colour of a material in sRGB, without its see-through parts."""
+    shader = principled(material) if material else None
+    if not shader:
+        return np.array([0.5, 0.5, 0.5])
+    node, socket = recolor_node(shader), shader.inputs["Base Color"]
+    source, factor = node.inputs["Color"] if node else socket, None
+    before = source.links[0].from_node if source.links else None
+    if before and before.type == "MIX" and before.blend_type == "MULTIPLY":  # see preset_material
+        source, other = [s for s in before.inputs if s.type == "RGBA"][:2]
+        factor = np.array(other.default_value[:3])
+    picture, pixels = picture_behind(source), None
+    if picture:
+        pixels = read_picture(picture, size, color=True)
+    if pixels is None:
+        flat = np.array(source.default_value[:3])[None, None]
+        pixels = np.dstack([srgb(flat), np.ones((1, 1, 1))])
+    if factor is not None:
+        pixels[..., :3] *= srgb(factor)
+    if node:
+        pixels = recolor_pixels(pixels, node)
+    weight = np.ones(pixels.shape[:2])
+    opacity = material_textures(material).get("Opacity") if picture else None
+    if opacity:
+        cut = read_picture(opacity, size, (pixels.shape[1], pixels.shape[0]))
+        if cut is not None:
+            weight = cut[..., 0] + 1e-3
+    return (pixels[..., :3] * weight[..., None]).sum((0, 1)) / weight.sum()
+
+
+def refresh_swatch(color):
+    values = [average_color(part.material) for part in color.parts if part.material]
+    if values:
+        color.swatch = [float(linear(v)) for v in np.mean(values, axis=0)]
+
+
+# ------------------------------------------------------------- colours made in Blender
+
+def recolor_group():
+    """Node group: gives coloured fabric another colour and keeps its light and dark parts."""
+    group = bpy.data.node_groups.get(RECOLOR)
+    if group:
+        return group
+    group = bpy.data.node_groups.new(RECOLOR, "ShaderNodeTree")
+    for name, kind, value in (
+            ("Color", "NodeSocketColor", (0.8, 0.8, 0.8, 1)), ("Tint", "NodeSocketColor", (0, 0.2, 0.8, 1)),
+            ("Neutral", "NodeSocketFloat", 0), ("Light", "NodeSocketFloat", 1),
+            ("Reference", "NodeSocketFloat", 0.5)):
+        group.interface.new_socket(name, in_out="INPUT", socket_type=kind).default_value = value
+    group.interface.new_socket("Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    nodes, link = group.nodes, group.links.new
+    start, end = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+
+    def math(kind, *values):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = kind
+        for number, value in enumerate(values):
+            if isinstance(value, (int, float)):
+                node.inputs[number].default_value = value
+            else:
+                link(value, node.inputs[number])
+        return node.outputs[0]
+
+    split = nodes.new("ShaderNodeSeparateColor")
+    split.mode = "HSV"
+    link(start.outputs["Color"], split.inputs[0])
+    edge = nodes.new("ShaderNodeMapRange")
+    edge.interpolation_type = "SMOOTHSTEP"
+    edge.inputs["From Min"].default_value, edge.inputs["From Max"].default_value = 0.15, 0.5
+    link(split.outputs[1], edge.inputs["Value"])
+    mask = math("MAXIMUM", edge.outputs["Result"], start.outputs["Neutral"])
+    shade = math("MULTIPLY", math("DIVIDE", split.outputs[2], start.outputs["Reference"]),
+                 start.outputs["Light"])
+    scale = nodes.new("ShaderNodeVectorMath")
+    scale.operation = "SCALE"
+    link(start.outputs["Tint"], scale.inputs[0])
+    link(shade, scale.inputs["Scale"])
+    mix = nodes.new("ShaderNodeMix")
+    mix.data_type, mix.clamp_result = "RGBA", True
+    link(mask, mix.inputs["Factor"])
+    colors = [s for s in mix.inputs if s.type == "RGBA"]
+    link(start.outputs["Color"], colors[0])
+    link(scale.outputs[0], colors[1])
+    link(next(s for s in mix.outputs if s.type == "RGBA"), end.inputs[0])
+    for number, node in enumerate(nodes):
+        node.location = (number * 180, 0)
+    return group
+
+
+def recolor_node(shader):
+    links = shader.inputs["Base Color"].links
+    node = links[0].from_node if links else None
+    return node if node and node.type == "GROUP" and node.node_tree and (
+        node.node_tree.name.startswith(RECOLOR)) else None
+
+
+def recolor_pixels(pixels, node):
+    """The node group as a calculation, so the texture keeps its full quality."""
+    tint = np.array(node.inputs["Tint"].default_value[:3])
+    neutral, light, reference = (node.inputs[n].default_value
+                                 for n in ("Neutral", "Light", "Reference"))
+    out = pixels.copy()
+    rgb = pixels[..., :3]
+    rgb = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    high, low = rgb.max(-1), rgb.min(-1)
+    part = np.clip(((high - low) / np.maximum(high, 1e-6) - 0.15) / 0.35, 0, 1)
+    mask = np.maximum(part * part * (3 - 2 * part), neutral)[..., None]
+    made = tint * (high / max(reference, 1e-4) * light)[..., None]
+    out[..., :3] = srgb(rgb * (1 - mask) + made * mask)
+    return out
+
+
+def apply_recolor(part):
+    """Put the tint of a colour in the nodes of its material, or take it out."""
+    material = part.material
+    shader = principled(material) if material else None
+    if not shader:
+        return
+    tree, socket, node = material.node_tree, shader.inputs["Base Color"], recolor_node(shader)
+    if not part.recolor:
+        if node:
+            source = node.inputs["Color"]
+            if source.links:
+                tree.links.new(source.links[0].from_socket, socket)
+            else:
+                socket.default_value = source.default_value
+                tree.links.remove(socket.links[0])
+            tree.nodes.remove(node)
+        return
+    if not node:
+        source = socket.links[0].from_socket if socket.links else None
+        picture, pixels = picture_behind(socket), None
+        if picture:
+            pixels = read_picture(picture, 64, color=True)
+        values = (pixels[..., :3].reshape(-1, 3) if pixels is not None
+                  else srgb(np.array(socket.default_value[:3]))[None])
+        values = np.array([[linear(v) for v in row] for row in values])
+        bright = values.max(1)
+        vivid = (bright - values.min(1)) / np.maximum(bright, 1e-6) > 0.3
+        chosen = bright[vivid & (bright > 0.02)] if (vivid & (bright > 0.02)).mean() > 0.05 else bright
+        node = tree.nodes.new("ShaderNodeGroup")
+        node.node_tree = recolor_group()
+        node.location = (shader.location.x - 220, shader.location.y + 120)
+        node.inputs["Reference"].default_value = max(float(np.percentile(chosen, 80)), 0.02)
+        node.inputs["Color"].default_value = socket.default_value
+        if source:
+            tree.links.new(source, node.inputs["Color"])
+        tree.links.new(node.outputs[0], socket)
+    node.inputs["Tint"].default_value = (*part.tint, 1)
+    node.inputs["Neutral"].default_value, node.inputs["Light"].default_value = part.neutral, part.light
+
+
+def change_tint(part, _context):
+    if QUIET:
+        return
+    apply_recolor(part)
+    garment = part.id_data
+    for color in getattr(garment, "cp77_colors", ()):
+        if any(p.slot == part.slot and p.material == part.material for p in color.parts):
+            mixed = [p for p in color.parts if p.recolor]
+            if mixed:
+                color.swatch = np.mean([list(p.tint) for p in mixed], axis=0).tolist()
+
+
+def new_color(garment):
+    """A copy of the colour that is visible, ready to be changed."""
+    active = sync_colors(garment)
+    names = {color.label for color in garment.cp77_colors}
+    number = 1
+    while f"Custom {number}" in names:
+        number += 1
+    label, copies = f"Custom {number}", {}
+    for part in active.parts:
+        if part.material and part.material.name not in copies:
+            copy = part.material.copy()
+            copy.name = f"{part.material.get('cp77_name', part.material.name)} {label}"
+            copy["cp77_name"] = copy.name
+            copies[part.material.name] = copy
+    tint = [(0.02, 0.12, 0.7), (0.35, 0.02, 0.5), (0.02, 0.35, 0.12), (0.8, 0.3, 0.02)][(number - 1) % 4]
+    wanted = [(p.slot, copies[p.material.name] if p.material else None) for p in active.parts]
+    color = add_color(garment, label, "CUSTOM", dict(wanted))
+    for part in color.parts:
+        shader = principled(part.material) if part.material else None
+        if shader and recolor_node(shader):  # copied from another colour made here
+            node = recolor_node(shader)
+            with quiet():
+                part.neutral, part.light = (
+                    node.inputs[n].default_value for n in ("Neutral", "Light"))
+        with quiet():
+            part.tint = tint
+        part.recolor = True
+    garment.cp77_color = len(garment.cp77_colors) - 1
+    return color
+
+
+# ------------------------------------------------------------ colours from the DAZ library
+
+DUF_CHANNELS = (  # property in a .duf preset -> channel
+    ("BaseColor", ("diffuse", "diffuse color", "base color")), ("Normal", ("normal map", "normal")),
+    ("Roughness", ("glossy roughness", "specular lobe 1 roughness", "diffuse roughness")),
+    ("Metalness", ("metallic weight", "metallicity")),
+    ("Opacity", ("cutout opacity", "transparency", "opacity strength")),
+)
+
+
+def duf_channel(name):
+    name = name.lower().strip()
+    return next((channel for channel, names in DUF_CHANNELS if name in names), None)
+
+
+def preset_materials(data):
+    """{material: {channel: {"image": path or None, "value": ...}}} from a .duf preset."""
+    images = {}
+    for entry in data.get("image_library", ()):
+        layers = [layer.get("url") for layer in entry.get("map", ()) if layer.get("url")]
+        if entry.get("id") and layers:
+            images[unquote(entry["id"])] = unquote(layers[0])
+    found = {}
+
+    def note(material, channel, kind, value):
+        if channel:
+            if kind == "image":  # a reference to the image library, or nothing
+                value = images.get(unquote(str(value)).lstrip("#")) if value else None
+            elif kind == "image_file":
+                kind, value = "image", unquote(value) if value else None
+            found.setdefault(material, {}).setdefault(channel, {})[kind] = value
+
+    def channel_values(material, channel):
+        name = duf_channel(str(channel.get("id", ""))) or duf_channel(str(channel.get("label", "")))
+        for kind in ("image", "image_file"):
+            if channel.get(kind):
+                note(material, name, kind, channel[kind])
+        value = channel.get("current_value", channel.get("value"))
+        if value is not None:
+            note(material, name, "value", value)
+
+    scene = data.get("scene", {})
+    library = {entry.get("id"): entry for entry in data.get("material_library", ())}
+    for entry in scene.get("materials", ()):
+        for name in entry.get("groups", ()):
+            for part in (library.get(unquote(entry.get("url", "")).lstrip("#"), {}), entry):
+                if "diffuse" in part:
+                    channel_values(name, {"id": "diffuse", **part["diffuse"].get("channel", {})})
+                for extra in part.get("extra", ()):
+                    for channel in extra.get("channels", ()):
+                        channel_values(name, channel.get("channel", {}))
+    for entry in scene.get("animations", ()):
+        match = re.search(r"#materials/(.+?):\?(.+)/(image_file|image|value)$", unquote(entry.get("url", "")))
+        keys = entry.get("keys") or ()
+        if match and keys and len(keys[0]) > 1:
+            place = match[2].split("/channels/")[-1]
+            note(match[1], duf_channel(place), match[3], keys[0][1])
+    return found
+
+
+def library_place(path):
+    """(library folder, path inside it) of a texture, such as /Runtime/Textures/..."""
+    parts = Path(path).parts
+    for number in range(len(parts) - 1, 0, -1):
+        if parts[number].lower() == "runtime":
+            return Path(*parts[:number]), "/" + "/".join(parts[number:])
+    return None, ""
+
+
+def plain(text):
+    return re.sub("[^a-z0-9]", "", text.lower())
+
+
+def find_presets(root, folders, seconds=25):
+    """Material presets in a DAZ library that use textures from these folders."""
+    wanted = {quoted for folder in folders
+              for quoted in (folder.lower(), quote(folder, safe="/").lower(), quote(folder, safe="/()!'").lower())}
+    words = {plain(part) for folder in folders for part in folder.split("/")[3:] if len(plain(part)) > 3}
+    near, far, started = [], [], time.monotonic()
+    for top in sorted(root.iterdir()):
+        if not top.is_dir() or top.name.lower() in {"data", "runtime"}:
+            continue
+        for place, _folders, names in os.walk(top):
+            files = [Path(place) / name for name in names if name.lower().endswith(".duf")]
+            if files:
+                (near if any(word in plain(place) for word in words) else far).extend(files)
+            if time.monotonic() - started > seconds:
+                break
+    found = []
+    for group in (near, far):
+        for path in group:
+            if time.monotonic() - started > seconds:
+                break
+            try:
+                data = path.read_bytes()
+                if data[:2] == b"\x1f\x8b":
+                    data = gzip.decompress(data)
+                text = data.decode("utf-8-sig", "ignore")
+                if not any(folder in text.lower() for folder in wanted):
+                    continue
+                content = json.loads(text)
+            except (OSError, ValueError, EOFError, zlib.error):
+                continue
+            if "material" in content.get("asset_info", {}).get("type", ""):
+                found.append((path, preset_materials(content)))
+        if found:
+            break
+    return sorted(found, key=lambda entry: entry[0].name.lower())
+
+
+def color_labels(names, title):
+    """Short names: 'AH BLO Dress 02 Black' and 'AH BLO Dress 03 Blue' -> Black, Blue."""
+    words = [re.findall(r"[A-Za-z]+|\d+", re.sub("([a-z])([A-Z])", r"\1 \2", name)) for name in names]
+    common = set.intersection(*({w.lower() for w in row} for row in words)) if len(words) > 1 else set()
+    skip = common | {w.lower() for w in re.findall("[A-Za-z]+", title)} | {
+        "iray", "material", "materials", "mat", "mats", "preset", "all", "color", "colour", "base"}
+    labels = []
+    for name, row in zip(names, words):
+        left = [w for w in row if w.lower() not in skip]
+        letters = [w for w in left if not w.isdigit()]
+        label = " ".join(letters or left) or name
+        while label in labels:
+            label = f"{label} 2" if not re.search(r" \d+$", label) else re.sub(
+                r"\d+$", lambda m: str(int(m[0]) + 1), label)
+        labels.append(label[:1].upper() + label[1:])
+    return labels
+
+
+def sibling_looks(current):
+    """Colours from file names only: '... 01 Red_Base_color.jpg' next to '... 02 Black_...'."""
+    looks = {}
+    for material, maps in current.items():
+        base = Path(maps.get("BaseColor", ""))
+        if not base.is_file():
+            continue
+        tokens = re.split(r"([ _.-]+)", base.stem)
+        for path in sorted(base.parent.iterdir()):
+            other = re.split(r"([ _.-]+)", path.stem)
+            if path.suffix.lower() != base.suffix.lower() or len(other) != len(tokens) or path == base:
+                continue
+            differ = [n for n in range(0, len(tokens), 2) if tokens[n].lower() != other[n].lower()]
+            if not differ or differ[-1] - differ[0] > 4 or not any(
+                    other[n].isalpha() and len(other[n]) > 2 for n in differ) or 0 in differ:
+                continue
+            swap = {tokens[n]: other[n] for n in differ}
+            if any(duf_word in "".join(swap.values()).lower() for duf_word in (
+                    "rough", "metal", "normal", "opac", "height", "spec", "gloss", "bump", "color")):
+                continue
+            made = {}
+            for channel, old in maps.items():
+                old = Path(old)
+                stem = "".join(swap.get(t, t) for t in re.split(r"([ _.-]+)", old.stem))
+                new = old.with_name(stem + old.suffix)
+                made[channel] = {"image": str(new if new.is_file() else old)}
+            looks.setdefault(" ".join(other[n] for n in differ), {})[material] = made
+    return list(looks.items())
+
+
+def current_maps(garment):
+    """{DAZ material: {channel: file}} and {DAZ material: slots} of the original colour."""
+    color = next((c for c in garment.cp77_colors if c.origin == "ORIGINAL"), garment.cp77_colors[0])
+    maps, slots = {}, {}
+    for part in color.parts:
+        if not part.material:
+            continue
+        name = part.material.get("cp77_name", re.sub(r"\.\d+$", "", part.material.name))
+        slots.setdefault(name, []).append(part)
+        maps[name] = {
+            channel: bpy.path.abspath(image.filepath, library=image.library)
+            for channel, (image, _part, _flip) in material_textures(part.material).items()
+            if image.filepath}
+    return maps, slots
+
+
+def add_daz_colors(garments, extra_roots=()):
+    """Find the other colours of these garments in the DAZ library. Returns report lines."""
+    info = {}
+    for garment in garments:
+        sync_colors(garment)
+        info[garment] = current_maps(garment)
+    libraries = {}
+    for maps, _slots in info.values():
+        for files in maps.values():
+            if files.get("BaseColor"):
+                root, inside = library_place(files["BaseColor"])
+                if root and root.is_dir():
+                    libraries.setdefault(root, set()).add(inside.rpartition("/")[0])
+    presets = [entry + (root,) for root, folders in libraries.items()
+               for entry in find_presets(root, folders)]
+
+    def locate(path, root):
+        for place in (root, *map(Path, extra_roots)):
+            full = Path(path) if re.match("[A-Za-z]:", path) else place / path.lstrip("/")
+            if full.is_file():
+                return str(full)
+        return None
+
+    def closeness(garment, changes):
+        """How much the new textures look like those this garment has now."""
+        best = 0
+        for name, channels in changes.items():
+            old = info[garment][0].get(name, {}).get("BaseColor")
+            new = channels.get("BaseColor", {}).get("image")
+            if old and new:
+                best = max(best, difflib.SequenceMatcher(
+                    None, Path(old).stem.lower(), Path(new).stem.lower()).ratio())
+        return best
+
+    lines = []
+    for garment in garments:
+        maps, slots = info[garment]
+        looks = []
+        for path, materials, root in presets:
+            changes = {name: channels for name, channels in materials.items()
+                       if name in slots and "BaseColor" in channels}
+            if not changes:
+                continue
+            rivals = [closeness(other, materials) for other in garments if other != garment]
+            if closeness(garment, changes) < max(rivals, default=0):
+                continue  # belongs to another garment with the same material names
+            looks.append((path.stem, changes, root))
+        if not looks:
+            looks = [(name, changes, None) for name, changes in sibling_looks(maps)]
+        labels = color_labels([name for name, _changes, _root in looks], garment.cp77_title) if looks else []
+        # 'seen' finds doubles, and the preset of the colour that the garment has already
+        seen = {tuple(sorted((name, files.get("BaseColor", "").lower()) for name, files in maps.items())): None}
+        known = {color.label for color in garment.cp77_colors}
+        original = next((c for c in garment.cp77_colors if c.origin == "ORIGINAL"), None)
+        count = 0
+        for label, (_name, changes, root) in zip(labels, looks):
+            made, key = {}, {}
+            for name, files in maps.items():
+                new, value = dict(files), None
+                for channel, entry in changes.get(name, {}).items():
+                    if "image" in entry:
+                        full = locate(entry["image"], root) if entry["image"] and root else entry["image"]
+                        if full:
+                            new[channel] = full
+                        elif not entry["image"]:
+                            new.pop(channel, None)
+                    if channel == "BaseColor" and isinstance(entry.get("value"), list):
+                        value = [float(v) for v in entry["value"][:3]]
+                made[name] = new, value
+                white = not value or min(value) > 0.97
+                key[name] = new.get("BaseColor", "").lower() + ("" if white else str(value))
+            key = tuple(sorted(key.items()))
+            if key in seen:
+                if seen[key] is None and original and original.label == "Original":
+                    original.label = label
+                    known.add(label)
+                continue
+            if label in known or count >= MAX_COLORS:
+                continue
+            materials = {}
+            for name, (files, value) in made.items():
+                same = files == maps[name] and (not value or min(value) > 0.97)
+                source = slots[name][0].material
+                material = source if same else preset_material(source, f"{name} {label}", files, value)
+                for part in slots[name]:
+                    materials[part.slot] = material
+            color = add_color(garment, label, "DAZ", materials)
+            refresh_swatch(color)
+            seen[key] = label
+            known.add(label)
+            count += 1
+        if original:
+            refresh_swatch(original)
+        others = [c.label for c in garment.cp77_colors if c.origin == "DAZ"]
+        lines.append(f"  {garment.get('cp77_item', garment.name)}: " + (
+            f"{len(others) + 1} colours, also {', '.join(others)}" if others else "no other colours found"))
+    return lines
+
+
+def safe_colors(garments, config):
+    """Like add_daz_colors, but a problem with a preset never stops the clothing."""
+    roots = [r for body in config["bodies"].values() for r in body.get("roots", ())]
+    try:
+        return add_daz_colors(garments, [*roots, *filter(None, [config["settings"].get("library")])])
+    except Exception as error:
+        traceback.print_exc()
+        return [f"  the DAZ colours could not be read: {error}"]
+
+
+def preset_material(source, name, files, value):
+    """A material like 'source' with the textures and colour of a DAZ preset."""
+    material = bpy.data.materials.new(name)
+    material["cp77_name"] = name
+    if principled(material) is None:
+        material.use_nodes = True
+    show_textures(material, files)
+    shader, old = principled(material), principled(source)
+    if old:
+        for socket in ("Roughness", "Metallic", "Alpha"):
+            if not shader.inputs[socket].links and not old.inputs[socket].links:
+                shader.inputs[socket].default_value = old.inputs[socket].default_value
+    if value and not files.get("BaseColor"):
+        shader.inputs["Base Color"].default_value = (*value, 1)
+    elif value and min(value) < 0.97:  # DAZ multiplies the texture with this colour
+        tree, socket = material.node_tree, shader.inputs["Base Color"]
+        mix = tree.nodes.new("ShaderNodeMix")
+        mix.data_type, mix.blend_type = "RGBA", "MULTIPLY"
+        mix.inputs["Factor"].default_value = 1
+        colors = [s for s in mix.inputs if s.type == "RGBA"]
+        tree.links.new(socket.links[0].from_socket, colors[0])
+        colors[1].default_value = (*value, 1)
+        tree.links.new(next(s for s in mix.outputs if s.type == "RGBA"), socket)
+    return material
+
+
+def mod_materials(project, item, objects, size, looks):
+    """Textures of every submesh in every colour. Adds 'chunks' to the looks.
+
+    'looks' = [{"color": ..., "appearance": ...}]. Returns (materials, report).
+    """
+    made, lines, seen = {}, [], {}
+    for look in looks:
+        show_color(look["garment"], look["color"])
+        look["chunks"] = look_materials(project, item, objects, size, made, seen, lines)
+    return list(made.values()), lines
+
+
+def look_materials(project, item, objects, size, made, seen, lines):
+    """Textures of the materials that the garment wears now. Returns a name per submesh."""
+    raw, chunks = in_project(project, "raw", item, "textures"), []
     raw.mkdir(parents=True, exist_ok=True)
     for obj in objects:
         material = next(iter(obj.data.materials), None)
@@ -3795,18 +4468,47 @@ def mod_materials(project, item, objects, size):
                 name, number = f"{base}_{number}", number + 1
             made[key] = {"name": name, **bake_material(
                 project, material, [o for o in objects if material and material.name in o.data.materials],
-                raw, name, size, lines)}
+                raw, name, size, lines, seen)}
+        if obj.get("cp77_sheer"):
+            soft = f"{key}|sheer"
+            if soft not in made:
+                made[soft] = sheer_material(project, made[key], raw, lines, seen)
+            key = soft
         chunks.append(made[key]["name"])
-    return list(made.values()), chunks, lines
+    return chunks
 
 
-def bake_material(project, material, objects, folder, name, size, lines):
+def store_picture(project, pixels, path, color, seen):
+    """Write a texture. Colours that share a texture also share the file."""
+    key = path.stem.rpartition("_")[2], pixels.shape, hashlib.sha1(
+        (np.clip(pixels, 0, 1) * 255 + 0.5).astype(np.uint8).tobytes()).hexdigest()
+    if key not in seen:
+        write_picture(pixels, path, color)
+        seen[key] = path
+        project["written"].append(path)
+    return seen[key]
+
+
+def bake_material(project, material, objects, folder, name, size, lines, seen):
     """Write the .png files of one material. Values without a picture become a plain colour."""
     pictures = material_textures(material) if material else {}
     shader = principled(material) if material else None
     files, masked, baked = {}, False, []
 
+    tint = recolor_node(shader) if shader else None
+    if tint:
+        source = picture_behind(tint.inputs["Color"])
+        if source or not tint.inputs["Color"].links:
+            pictures["BaseColor"] = source
+
     def read(channel, exact=None):
+        if channel == "BaseColor" and tint and channel in pictures:
+            if pictures[channel]:
+                pixels = read_picture(pictures[channel], size, exact, True)
+            else:
+                pixels = np.ones((64, 64, 4), dtype=np.float32)
+                pixels[..., :3] = srgb(np.array(tint.inputs["Color"].default_value[:3]))
+            return None if pixels is None else recolor_pixels(pixels, tint)
         if channel in pictures:
             return read_picture(pictures[channel], size, exact, channel == "BaseColor")
         if shader and shader.inputs[SOCKETS[channel]].links:
@@ -3842,9 +4544,7 @@ def bake_material(project, material, objects, folder, name, size, lines):
             if cut is not None and cut[..., 0].min() < 0.99:
                 pixels[..., 3] = cut[..., 0]
                 masked = True
-        write_picture(pixels, path, color)
-        files[channel] = path
-        project["written"].append(path)
+        files[channel] = store_picture(project, pixels, path, color, seen)
     if baked:
         lines.append(f"  {name}: baked from the nodes: {', '.join(baked)}")
     lines.append(f"  material {name}: {', '.join(p.name for p in files.values())}"
@@ -3882,9 +4582,12 @@ def import_textures(project, item, materials):
     groups = {}
     for material in materials:
         for channel, path in material["files"].items():
-            groups.setdefault(MOD_TEXTURES[channel][1:], []).append(path)
+            group = groups.setdefault((MOD_TEXTURES.get(channel) or MOD_TEXTURES["Roughness"])[1:], [])
+            if path not in group:  # colours share textures
+                group.append(path)
     for kind, paths in groups.items():
-        lines += make_xbm(project, paths, kind, target)
+        for start in range(0, len(paths), 40):
+            lines += make_xbm(project, paths[start:start + 40], kind, target)
     lines.append(f"  {sum(map(len, groups.values()))} .xbm files")
     return lines
 
@@ -3909,7 +4612,295 @@ def handle_ids(data):
         yield from handle_ids(value)
 
 
-def dress_mesh(data, materials, chunks, appearance):
+# ------------------------------------------------------------------ see-through fabric
+
+SHEER_SHADER = "base\\materials\\glass_onesided.mt"  # REDmodding's recipe for see-through cloth
+FIXED_PLACE = "base\\materials\\placeholder\\"
+
+
+def soft_faces(obj, count=128):
+    """Faces with half see-through fabric, such as the net between the flowers of lace."""
+    mesh = obj.data
+    flags = np.zeros(len(mesh.polygons), bool)
+    material = first_material(obj)
+    picture = material_textures(material).get("Opacity") if material else None
+    pixels = read_picture(picture, 1024) if picture else None
+    if pixels is None or not mesh.uv_layers.active or min(pixels.shape[:2]) < count:
+        return flags
+    high, wide = pixels.shape[0] // count, pixels.shape[1] // count
+    soft = (pixels[..., 0] > 0.04) & (pixels[..., 0] < 0.6)
+    share = soft.reshape(count, high, count, wide).mean((1, 3))
+    uv, corner = np.zeros(len(mesh.loops) * 2, np.float32), np.repeat(
+        np.arange(len(mesh.polygons)), [p.loop_total for p in mesh.polygons])
+    mesh.uv_layers.active.uv.foreach_get("vector", uv)
+    uv = uv.reshape(-1, 2)
+    middle = np.stack([np.bincount(corner, uv[:, k]) for k in (0, 1)], 1) / np.bincount(corner)[:, None]
+    column, row = ((middle % 1) * count).astype(int).clip(0, count - 1).T
+    column2, row2 = ((uv % 1) * count).astype(int).clip(0, count - 1).T
+    best = share[row, column]
+    np.maximum.at(best, corner, share[row2, column2])
+    return best > 0.15
+
+
+def add_sheer(garment, objects, lines):
+    """A thin second layer for the half see-through parts. Returns (all objects, new objects).
+
+    The normal shader of the game only knows holes and fabric; everything in between is lost.
+    """
+    if garment.cp77_sheer == "OFF":
+        return objects, []
+    added = []
+    for obj in objects:
+        flags = soft_faces(obj)
+        if not flags.any() or (garment.cp77_sheer == "AUTO" and flags.mean() < 0.03):
+            continue
+        part = obj.copy()
+        part.data = obj.data.copy()
+        part["cp77_sheer"] = True
+        garment.objects.link(part)
+        keep_faces(part.data, flags)
+        mesh = part.data
+        normals = np.zeros(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get("normal", normals)
+        for block in (mesh.shape_keys.key_blocks if mesh.shape_keys else [mesh]):
+            data = block.data if mesh.shape_keys else mesh.vertices
+            co = np.zeros(len(data) * 3, np.float32)
+            data.foreach_get("co", co)
+            data.foreach_set("co", co - normals * 0.0003)  # just behind the fabric itself
+        mesh.update()
+        added.append(part)
+    for number, part in enumerate(added, len(objects)):
+        part.name = f"submesh_{number:02d}_LOD_1"
+        lines.append(f"  submesh_{number:02d} = soft layer for see-through fabric")
+    bpy.context.view_layer.update()
+    return body_meshes(garment) if added else objects, added
+
+
+def sheer_material(project, base, raw, lines, seen):
+    """Material for the soft layer of one colour."""
+    name = f"{base['name']}_sheer"
+    image = bpy.data.images.load(str(base["files"]["BaseColor"]))
+    try:
+        pixels = np.empty(image.size[0] * image.size[1] * 4, np.float32)
+        image.pixels.foreach_get(pixels)
+        pixels = pixels.reshape(image.size[1], image.size[0], 4)
+    finally:
+        bpy.data.images.remove(image)
+    alpha = pixels[..., 3]
+    soft = np.where((alpha > 0.04) & (alpha < 0.6), alpha, 0)
+    weight = soft if soft.sum() > 1 else np.ones_like(alpha)
+    tint = [int(v) for v in np.clip(
+        (pixels[..., :3] * weight[..., None]).sum((0, 1)) / weight.sum() * 255 + 0.5, 0, 255)]
+    mask = np.ones_like(pixels)
+    mask[..., :3] = alpha[..., None] if base["masked"] else 0
+    files = {"MaskTexture": store_picture(project, mask, raw / f"{name}_a.png", False, seen)}
+    if "Normal" in base["files"]:
+        files["Normal"] = base["files"]["Normal"]
+    values = [{"$type": "Color", "TintColor": {
+        "$type": "Color", "Red": tint[0], "Green": tint[1], "Blue": tint[2], "Alpha": 255}}]
+    values += [{"$type": "Float", key: value} for key, value in (
+        ("IOR", 0.3), ("Opacity", 1.0), ("NormalStrength", 1.0), ("GlassRoughnessBias", 0.0),
+        ("MaskOpacity", 0.63), ("BlurRadius", 0.0))]
+    values.append({"$type": "rRef:ITexture", "Roughness": resource("base\\materials\\placeholder\\white.xbm")})
+    return {"name": name, "files": files, "masked": True, "shader": SHEER_SHADER, "values": values}
+
+
+# ------------------------------------------------------------------------ heels
+
+FEET = {  # (extra degrees of the foot when the game's own feet cannot be measured, tags)
+    "NORMAL": (0, ["Heels"]), "HIGH": (20, ["HighHeels", "Stilettos"]),
+    "FLAT": (-25, ["FlatShoes", "Sneakers"]),
+}
+NOT_MEASURED = set()
+FEET_MESH = {"HIGH": "l0_000_pwa_base__high_heels.mesh", "FLAT": "l0_000_pwa_base__flat_shoes.mesh"}
+
+
+def feet_of(garment, slot):
+    """Which feet V gets in this garment; None when it is not footwear."""
+    if slot != "Feet":
+        return None
+    if garment.cp77_feet != "AUTO":
+        return garment.cp77_feet
+    words = " ".join(re.findall("[A-Z]?[a-z]+|[A-Z]+", garment.cp77_title)).lower()
+    if re.search(r"\b(high ?heels?|heels?|stilettos?|pumps?|platforms?)\b", words):
+        return "HIGH"
+    if re.search(r"\b(sneakers?|flats?|slippers?|ballet|barefoot|flip ?flops?)\b", words):
+        return "FLAT"
+    return "NORMAL"
+
+
+def side_axis(joints, letter):
+    ahead = (joints[f"{letter}.toe"] - joints[f"{letter}.foot"]) * [1, 1, 0]
+    return np.cross([0, 0, 1], ahead / np.linalg.norm(ahead))
+
+
+def turn_about(axis, degrees, pivot):
+    """4x4 matrix; positive degrees point the toes down."""
+    spin = np.eye(4)
+    spin[:3, :3] = np.array(Matrix.Rotation(np.radians(degrees), 3, Vector(axis)))
+    spin[:3, 3] = pivot - spin[:3, :3] @ pivot
+    return spin
+
+
+def match_part(points, target, axis, pivot, guesses):
+    """Turn and move points, seen from the side, until they lie on the target. Returns (error, matrix)."""
+    best = None
+    for guess in guesses:
+        total = turn_about(axis, guess, pivot)
+        for _ in range(25):
+            now = points @ total[:3, :3].T + total[:3, 3]
+            hit = target.closest(now)[0]
+            gap = np.linalg.norm(hit - now, axis=1)
+            good = gap <= np.percentile(gap, 80)
+            start, end = now[good].mean(0), hit[good].mean(0)
+            one, two = now[good] - start, hit[good] - end
+            angle = np.degrees(np.arctan2((np.cross(one, two) @ axis).sum(),
+                                          ((one * two).sum(1) - (one @ axis) * (two @ axis)).sum()))
+            step = turn_about(axis, angle, start)
+            step[:3, 3] += (end - start) - axis * ((end - start) @ axis)
+            total = step @ total
+            if abs(angle) < 0.01:
+                break
+        error = float(np.sort(gap)[:int(len(gap) * 0.8)].mean())
+        if best is None or error < best[0]:
+            best = error, total
+    return best
+
+
+def degrees_of(matrix, axis):
+    side = np.cross(axis, [0, 0, 1])
+    side /= np.linalg.norm(side)
+    turned = matrix[:3, :3] @ side
+    return float(np.degrees(np.arctan2(np.cross(side, turned) @ axis, side @ turned)))
+
+
+def game_feet(project, feet, body, joints):
+    """{side: (matrix of the foot, matrix of the toes)} to the feet of the game, or None."""
+    memory = config_folder() / "feet.json"
+    known = json.loads(memory.read_text(encoding="utf-8")) if memory.is_file() else {}
+    if feet in known or feet in NOT_MEASURED:
+        return known.get(feet) and {k: tuple(map(np.array, v)) for k, v in known[feet].items()}
+    found = None
+    if project["cli"] and project["game"]:
+        added = []
+        try:
+            path = mesh_to_glb(game_files(project, (FEET_MESH[feet],))[0], bpy.context.scene.cp77_bridge)
+            before = set(bpy.data.objects)
+            bpy.ops.import_scene.gltf(filepath=str(path))
+            added = [o for o in bpy.data.objects if o not in before]
+            parts = [o for o in added if o.type == "MESH" and o.vertex_groups]
+            target = Surface(*pack(parts)[:2])
+            found = {}
+            for side, letter in (("Left", "L"), ("Right", "R")):
+                axis, matrices = side_axis(joints, letter), []
+                for bone, guesses in ((f"{side}Foot", range(-40, 45, 10)), (f"{side}ToeBase", (-30, -15, 0, 15))):
+                    points = []
+                    for obj in body_meshes(body):
+                        group = obj.vertex_groups.get(bone)
+                        if group:
+                            chosen = [v.index for v in obj.data.vertices
+                                      if any(g.group == group.index and g.weight > 0.85 for g in v.groups)]
+                            world = np.array(obj.matrix_world)
+                            points.append(rest_coordinates(obj)[chosen] @ world[:3, :3].T + world[:3, 3])
+                    points = np.concatenate(points)[::2]
+                    if matrices:  # the toes start where the foot has brought them
+                        moved = points @ matrices[0][:3, :3].T + matrices[0][:3, 3]
+                        pivot = matrices[0][:3, :3] @ joints[f"{letter}.toe"] + matrices[0][:3, 3]
+                        error, matrix = match_part(moved, target, axis, pivot, guesses)
+                        matrix = matrix @ matrices[0]
+                    else:
+                        error, matrix = match_part(points, target, axis, joints[f"{letter}.foot"], guesses)
+                    if error > 0.008:
+                        raise ValueError(f"the feet do not match, {error * 1000:.0f} mm apart")
+                    matrices.append(matrix)
+                if not 3 < abs(degrees_of(matrices[0], axis)) < 60:
+                    raise ValueError("the feet have the same angle")
+                found[letter] = tuple(matrices)
+        except (ValueError, OSError, RuntimeError, KeyError) as error:
+            found = None
+            print(f"[CP77] The feet of the game were not measured: {error}")
+        finally:
+            for obj in added:
+                bpy.data.objects.remove(obj)
+    if found is None:
+        NOT_MEASURED.add(feet)  # do not search the game again before Blender restarts
+    else:
+        known[feet] = {k: [m.tolist() for m in v] for k, v in found.items()}
+        memory.write_text(json.dumps(known), encoding="utf-8")
+    return found
+
+
+@contextlib.contextmanager
+def restored(objects, saved):
+    try:
+        yield
+    finally:
+        for obj, blocks in zip(objects, saved):
+            for block, co in blocks:
+                block.foreach_set("co", co)
+            obj.data.update()
+
+
+def bend_feet(garment, objects, body, slot, project):
+    """Turn shoes to the feet that the game will show. Returns (undo, report, tags)."""
+    feet = feet_of(garment, slot)
+    if not feet:
+        return contextlib.nullcontext(), [], []
+    angle, tags = FEET[feet]
+    source, moves, joints = "standard value", None, cyberpunk_joints(body)
+    if feet != "NORMAL":
+        if garment.cp77_heel:
+            angle, source = garment.cp77_heel * (1 if feet == "HIGH" else -1), "set by hand"
+        else:
+            moves = game_feet(project, feet, body, joints)
+            if moves:
+                angle, source = degrees_of(moves["L"][0], side_axis(joints, "L")), "measured from the game"
+    label = {"NORMAL": "normal", "HIGH": "high heels", "FLAT": "flat"}[feet]
+    notes = [f"  feet: {label}" + (f", {abs(angle):.0f} degrees ({source})" if angle else "")]
+    if not angle:
+        return contextlib.nullcontext(), notes, tags
+    if not moves:  # the ball of the foot stays on the floor, the ankle goes up or down
+        turn = facing_turn(joints)
+        balls = sole_lines(body_geometry(body)[0] @ turn.T, {n: turn @ p for n, p in joints.items()})[1]
+        moves = {k: (turn_about(side_axis(joints, k), angle, balls[f"{k}.toe"] @ turn), np.eye(4))
+                 for k in "LR"}
+    saved = []
+    for obj in objects:
+        mesh, world = obj.data, np.array(obj.matrix_world)
+        back = np.linalg.inv(world)
+        data = ([key.data for key in mesh.shape_keys.key_blocks] if mesh.shape_keys else []) + [mesh.vertices]
+        names = [group.name for group in obj.vertex_groups]
+        weight = {name: np.zeros(len(mesh.vertices)) for side in ("Left", "Right")
+                  for name in (f"{side}Foot", f"{side}ToeBase", f"{side}Leg")}
+        for vertex in mesh.vertices:
+            for group in vertex.groups:
+                name = names[group.group]
+                if name in weight:
+                    weight[name][vertex.index] = group.weight
+        blocks = []
+        for block in data:
+            old = np.zeros(len(block) * 3, np.float32)
+            block.foreach_get("co", old)
+            blocks.append((block, old.copy()))
+            co = old.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+            shift = np.zeros_like(co)
+            for side, letter in (("Left", "L"), ("Right", "R")):
+                ankle, knee = joints[f"{letter}.foot"], joints[f"{letter}.shin"]
+                for bone, matrix in zip(("Foot", "ToeBase"), moves[letter]):
+                    moved = co @ matrix[:3, :3].T + matrix[:3, 3]
+                    shift += weight[f"{side}{bone}"][:, None] * (moved - co)
+                foot = moves[letter][0]
+                up = foot[:3, :3] @ ankle + foot[:3, 3] - ankle
+                part = np.clip((knee[2] - co[:, 2]) / (knee[2] - ankle[2]), 0, 1)
+                shift += (weight[f"{side}Leg"] * part)[:, None] * up
+            new = (co + shift) @ back[:3, :3].T + back[:3, 3]
+            block.foreach_set("co", new.astype(np.float32).ravel())
+        saved.append(blocks)
+        mesh.update()
+    return restored(objects, saved), notes, tags
+
+
+def dress_mesh(data, materials, looks):
     """Replace the materials in a .mesh that WolvenKit saved as JSON."""
     mesh = data["Data"]["RootChunk"]
     if mesh.get("$type") != "CMesh":
@@ -3921,26 +4912,30 @@ def dress_mesh(data, materials, chunks, appearance):
         {"$type": "CMeshMaterialEntry", "index": number, "isLocalInstance": 1,
          "name": cname(material["name"])} for number, material in enumerate(materials)]
     mesh["localMaterialBuffer"] = {"$type": "meshMeshMaterialBuffer", "materials": [
-        {"$type": "CMaterialInstance", "baseMaterial": resource(SHADER),
+        {"$type": "CMaterialInstance", "baseMaterial": resource(material.get("shader", SHADER)),
          "enableMask": int(material["masked"]), "resourceVersion": 4,
-         "values": [{"$type": "rRef:ITexture", channel: resource(path)}
-                    for channel, path in material["paths"].items()]}
+         "values": [*material.get("values", ()),
+                    *({"$type": "rRef:ITexture", channel: resource(path)}
+                      for channel, path in material["paths"].items())]}
         for material in materials]}
     mesh["appearances"] = [
-        {"HandleId": str(max(handle_ids(data), default=-1) + 1),
-         "Data": {"$type": "meshMeshAppearance", "chunkMaterials": [cname(c) for c in chunks],
-                  "name": cname(appearance)}}]
+        {"HandleId": str(max(handle_ids(data), default=-1) + 1 + number),
+         "Data": {"$type": "meshMeshAppearance",
+                  "chunkMaterials": [cname(chunk) for chunk in look["chunks"]],
+                  "name": cname(look["appearance"])}} for number, look in enumerate(looks)]
 
 
 def mesh_textures(data):
     """Textures per material in a .mesh saved as JSON; used to check the result."""
     mesh = data["Data"]["RootChunk"]
     return [{key: value["DepotPath"]["$value"] for entry in material["values"]
-             for key, value in entry.items() if key != "$type"}
+             for key, value in entry.items()
+             if key != "$type" and entry["$type"] == "rRef:ITexture"
+             and not value["DepotPath"]["$value"].startswith(FIXED_PLACE)}
             for material in mesh["localMaterialBuffer"]["materials"]]
 
 
-def project_mesh(project, item, glb, container, materials, chunks):
+def project_mesh(project, item, glb, container, materials, looks):
     """.glb -> .mesh with its materials already connected."""
     cli, target = project["cli"], in_project(project, "archive", item, f"{glb.stem}.mesh")
     if not container or not Path(container).is_file():
@@ -3970,7 +4965,7 @@ def project_mesh(project, item, glb, container, materials, chunks):
             return json.loads(text.read_text(encoding="utf-8-sig"))
 
         data = as_json()
-        dress_mesh(data, materials, chunks, project["appearance"])
+        dress_mesh(data, materials, looks)
         text.write_text(json.dumps(data), encoding="utf-8")
         _failed, said = run_cli(cli, "convert", "deserialize", text, "-o", work)
         if mesh_textures(as_json()) != [m["paths"] for m in materials]:
@@ -3979,7 +4974,7 @@ def project_mesh(project, item, glb, container, materials, chunks):
         shutil.copy2(mesh, target)
     project["meshes"].append(target)
     project["written"].append(target)
-    return [f"  {target.name}, appearance '{project['appearance']}'"]
+    return [f"  {target.name}, appearances: {', '.join(look['appearance'] for look in looks)}"]
 
 
 AREAS = {  # game slot: (TweakDB base, game file to copy)
@@ -4112,7 +5107,7 @@ def game_files(project, names):
     if not all(find().values()):
         if not project["game"]:
             raise FileNotFoundError("Set the game folder, so the item files can be made.")
-        wanted = [ROOT_ENTITY, APP_FILE, BODY_MESH, *(area[1] for area in AREAS.values())]
+        wanted = {ROOT_ENTITY, APP_FILE, BODY_MESH, *(area[1] for area in AREAS.values()), *names}
         _failed, said = run_cli(
             project["cli"], "unbundle", project["game"] / "archive" / "pc" / "content",
             "-o", folder, "-r", rf"[\\/]({'|'.join(map(re.escape, wanted))})$")
@@ -4135,7 +5130,7 @@ def set_tags(data, tags):
     schema["visualTags"] = {"$type": "redTagList", "tags": [cname(tag) for tag in tags]}
 
 
-def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appearance,
+def item_data(root, app, entity, paths, uid, looks, prefix, mesh, dynamic, appearance, tags,
               atlas=None):
     """Fill the five item files. The first three start as copies of game files."""
     main = root["Data"]["RootChunk"]
@@ -4143,7 +5138,7 @@ def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appea
         "$type": "entTemplateAppearance", "name": cname(f"{uid}_"),
         "appearanceName": cname(f"{uid}_"), "appearanceResource": resource(paths["app"])}]
     main["defaultAppearance"] = cname("default")
-    set_tags(root, ["DynamicAppearance"])
+    set_tags(root, ["DynamicAppearance", *tags])
 
     # '&gender=w': male V sees nothing instead of crashing on a missing mesh
     app["Data"]["RootChunk"]["appearances"] = []
@@ -4180,8 +5175,8 @@ def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appea
     texts = new_file({"$type": "JsonResource", "root": {"HandleId": "0", "Data": {
         "$type": "localizationPersistenceOnScreenEntries", "entries": [
             {"$type": "localizationPersistenceOnScreenEntry", "femaleVariant": text,
-             "maleVariant": "", "primaryKey": "0", "secondaryKey": f"{uid}_{key}"}
-            for key, text in (("name", title), ("text", title))]}}})
+             "maleVariant": "", "primaryKey": "0", "secondaryKey": f"{look['key']}_{key}"}
+            for look in looks for key, text in (("name", look["title"]), ("text", look["title"]))]}}})
     made = {"root": root, "app": app, "entity": entity, "factory": factory, "texts": texts}
     if atlas:
         made["icon"] = new_file(atlas)
@@ -4465,10 +5460,10 @@ def fit_icon(path, size):
 
 def half_icon(pixels, step=2):
     """Smaller version; clear pixels do not darken the edges."""
-    size = len(pixels) // step
+    high, wide = pixels.shape[0] // step, pixels.shape[1] // step
     pixels = pixels.copy()
     pixels[..., :3] *= pixels[..., 3:]
-    pixels = pixels.reshape(size, step, size, step, 4).mean((1, 3))
+    pixels = pixels.reshape(high, step, wide, step, 4).mean((1, 3))
     pixels[..., :3] /= np.maximum(pixels[..., 3:], 1e-4)
     return pixels
 
@@ -4559,18 +5554,29 @@ def save_icon(project, pixels, raw, target, name):
         XbmImportArgs__PremultiplyAlpha="true")
 
 
-def atlas_chunk(project, folder, name, part, size):
-    """Contents of an .inkatlas with one icon that fills the texture."""
+ICON_ROW = 8
+
+
+def atlas_chunk(project, folder, name, parts, size):
+    """Contents of an .inkatlas; the icons stand in rows of eight, starting at the top left."""
+    wide, high = min(len(parts), ICON_ROW), (len(parts) - 1) // ICON_ROW + 1
+
     def slot(suffix, size):
-        return {"$type": "inkTextureSlot", "parts": [{
-            "$type": "inkTextureAtlasMapper",
-            "clippingRectInPixels": {
-                "$type": "Rect", "bottom": size, "left": 0, "right": size, "top": 0},
-            "clippingRectInUVCoords": {
-                "$type": "RectF", "Bottom": 1, "Left": 0, "Right": 1, "Top": 0},
-            "partName": cname(part)}], "slices": [],
-            "texture": {**resource(game_path(project, folder / f"{name}{suffix}.xbm")),
-                        "Flags": "Soft"}}
+        entries = []
+        for number, part in enumerate(parts):
+            row, column = divmod(number, ICON_ROW)
+            entries.append({
+                "$type": "inkTextureAtlasMapper",
+                "clippingRectInPixels": {
+                    "$type": "Rect", "bottom": (row + 1) * size, "left": column * size,
+                    "right": (column + 1) * size, "top": row * size},
+                "clippingRectInUVCoords": {
+                    "$type": "RectF", "Bottom": (row + 1) / high, "Left": column / wide,
+                    "Right": (column + 1) / wide, "Top": row / high},
+                "partName": cname(part)})
+        return {"$type": "inkTextureSlot", "parts": entries, "slices": [],
+                "texture": {**resource(game_path(project, folder / f"{name}{suffix}.xbm")),
+                            "Flags": "Soft"}}
 
     return {"$type": "inkTextureAtlas", "activeTexture": "StaticTexture",
             "isSingleTextureMode": 1, "parts": [], "slices": [],
@@ -4578,23 +5584,32 @@ def atlas_chunk(project, folder, name, part, size):
             "textureResolution": "UltraHD_3840_2160"}
 
 
-def garment_icon(project, garment, objects, body, item, slot):
-    """Icon of one garment: the chosen picture, else a render. Returns report lines."""
-    chosen, lines = bpy.path.abspath(garment.cp77_icon.strip()), []
-    pixels = None
-    if chosen:
-        try:
-            pixels, source = fit_icon(chosen, ICON), Path(chosen).name
-        except ValueError as error:
-            lines.append(f"  Warning: the icon is rendered instead: {error}")
-    if pixels is None:
-        with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
-            picture = Path(work) / "icon.png"
-            render_icon(objects, body, picture, back=slot == "Back")
-            pixels, source = fit_icon(picture, ICON), "rendered"
-    lines += save_icon(project, pixels, in_project(project, "raw", item),
+def garment_icons(project, garment, objects, body, item, slot, looks):
+    """Icons of one garment in all colours: renders, or the chosen picture for the first."""
+    chosen, lines, source = bpy.path.abspath(garment.cp77_icon.strip()), [], "rendered"
+    wide, high = min(len(looks), ICON_ROW), (len(looks) - 1) // ICON_ROW + 1
+    sheet = np.zeros((high * ICON, wide * ICON, 4), dtype=np.float32)
+    worn = [obj for obj in objects if not obj.get("cp77_sheer")]
+    for number, look in enumerate(looks):
+        pixels = None
+        if chosen and number == 0:
+            try:
+                pixels, source = fit_icon(chosen, ICON), Path(chosen).name
+            except ValueError as error:
+                lines.append(f"  Warning: the icon is rendered instead: {error}")
+        if pixels is None:
+            show_color(garment, look["color"])
+            with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
+                picture = Path(work) / "icon.png"
+                render_icon(worn, body, picture, back=slot == "Back")
+                pixels = fit_icon(picture, ICON)
+        row, column = divmod(number, ICON_ROW)  # pixels start at the bottom
+        row = high - 1 - row
+        sheet[row * ICON:(row + 1) * ICON, column * ICON:(column + 1) * ICON] = pixels
+    show_color(garment, looks[0]["color"])
+    lines += save_icon(project, sheet, in_project(project, "raw", item),
                        in_project(project, "archive", item), f"{item}_icon")
-    return [*lines, f"  icon: {source}"]
+    return [*lines, f"  {len(looks)} icons" if len(looks) > 1 else f"  icon: {source}"]
 
 
 def read_state(root):
@@ -4711,8 +5726,9 @@ def clear_folders(folder):
 def make_store(project, config, state):
     """A shop with all garments of the mod for Virtual Atelier. Returns report lines."""
     saved, store = config["settings"], store_info(project, config)
-    items = [(item_id(project, item)[0], int(info.get("price", 0)))
-             for item, info in state["items"].items() if item_id(project, item)[1].is_file()]
+    items = [(item_id(project, item)[0] + (f"_{suffix}" if suffix else ""), int(info.get("price", 0)))
+             for item, info in state["items"].items() if item_id(project, item)[1].is_file()
+             for suffix in info.get("suffixes", [""])]
     wanted = saved.get("atelier", DEFAULTS["atelier"]) and items
     for old in (project, *earlier_names(project)):
         remove_store(old)
@@ -4744,7 +5760,7 @@ def make_store(project, config, state):
         text = Path(work) / f"{atlas.name}.json"
         text.write_text(json.dumps({"Header": project["header"], "Data": {
             "Version": 195, "BuildVersion": 0, "EmbeddedFiles": [], "RootChunk": atlas_chunk(
-                project, folder, "store_icon", "slot_01", STORE_ICON)}}), encoding="utf-8")
+                project, folder, "store_icon", ["slot_01"], STORE_ICON)}}), encoding="utf-8")
         _failed, said = run_cli(project["cli"], "convert", "deserialize", text, "-o", work)
         if not (Path(work) / atlas.name).is_file():
             raise ValueError(f"{atlas.name} was not created: {said}")
@@ -4849,13 +5865,19 @@ def sweep(project, item, wanted=()):
     clear_folders(item_id(project, item)[1].parent)
 
 
-def make_item(project, item, title, slot, meshes):
+def make_item(project, item, title, slot, meshes, looks, tags):
     """Everything the game needs to know the garment as an item (ArchiveXL and TweakXL)."""
     label, area, prefix, _use = SLOTS[slot]
     base, source = AREAS[area]
     folder = in_project(project, "archive", item)
     uid, yaml, xl = item_id(project, item)
     key_name, title = uid.lower(), with_prefix(project["saved"], title)
+    for look in looks:
+        end = f"_{look['suffix']}" if look["suffix"] else ""
+        look["uid"], look["key"] = uid + end, key_name + end
+        look["title"] = f"{title} {look['label']}".strip()
+    # With several colours ArchiveXL takes the appearance from the name after the '!'.
+    shown = "*{variant}" if len(looks) > 1 else looks[0]["appearance"]
     files = {"root": f"{item}_root.ent", "app": f"{item}.app", "entity": f"{item}_mesh.ent",
              "factory": f"{item}_factory.csv", "texts": f"{item}_texts.json",
              "icon": f"{item}_icon.inkatlas"}
@@ -4880,8 +5902,9 @@ def make_item(project, item, title, slot, meshes):
         if not all(path.is_file() for path in texts):
             raise ValueError(f"The game files could not be opened: {said}")
         data = item_data(*(json.loads(p.read_text(encoding="utf-8-sig")) for p in texts),
-                         paths, key_name, title, prefix, mesh, dynamic, project["appearance"],
-                         atlas_chunk(project, folder, f"{item}_icon", "icon", ICON))
+                         paths, key_name, looks, prefix, mesh, dynamic, shown, tags,
+                         atlas_chunk(project, folder, f"{item}_icon", [l["appearance"] for l in looks],
+                                     ICON))
         project["header"] = data["root"]["Header"]
         out = work / "out"
         out.mkdir()
@@ -4895,15 +5918,15 @@ def make_item(project, item, title, slot, meshes):
             if not made.is_file() or not made.stat().st_size:
                 raise ValueError(f"{path.name} was not created: {said}")
         files["yaml"], files["xl"] = yaml, xl
-        (out / files["yaml"].name).write_text(f"""Items.{uid}:
+        (out / files["yaml"].name).write_text("".join(f"""Items.{look["uid"]}:
   $base: Items.Generic{base}Clothing
   entityName: {key_name}_factory
-  appearanceName: {key_name}_!{project["appearance"]}
-  displayName: LocKey#{key_name}_name
-  localizedDescription: LocKey#{key_name}_text
+  appearanceName: {key_name}_!{look["appearance"]}
+  displayName: LocKey#{look["key"]}_name
+  localizedDescription: LocKey#{look["key"]}_text
   icon:
     atlasResourcePath: {paths["icon"]}
-    atlasPartName: icon
+    atlasPartName: {look["appearance"]}
   quality: Quality.Legendary
   appearanceSuffixes: []
   statModifiers:
@@ -4913,7 +5936,7 @@ def make_item(project, item, title, slot, meshes):
     - !append-once Items.IconicQualityRandomization
   placementSlots:
     - !append-once OutfitSlots.{slot}
-""", encoding="utf-8")
+""" for look in looks), encoding="utf-8")
         (out / files["xl"].name).write_text(f"""factories:
   - {paths["factory"]}
 localization:
@@ -4929,8 +5952,8 @@ localization:
             else:
                 kept.append(path.name)
             project["wanted"].append(path)
-    project["spawn"].append(f'Game.AddToInventory("Items.{uid}")')
-    return [f"  item Items.{uid}, slot: {label}",
+    project["spawn"] += [f'Game.AddToInventory("Items.{look["uid"]}")' for look in looks]
+    return [*(f"  item Items.{look['uid']}, slot: {label}" for look in looks),
             *([f"  kept your own changes in {', '.join(kept)}"] if kept else [])]
 
 
@@ -5003,8 +6026,6 @@ def open_item(item, fix, body, key, options, shapes=None):
 def finish_item(garment, body, config, folder, project=None):
     """Finish weights, GarmentSupport and textures, then export. Returns (report, ok)."""
     options = options_of(config)
-    key = garment["cp77_body_key"]
-    profile = body_profile(config, key)
     name = garment.get("cp77_item") or re.sub("_CP77.*$", "", garment.name)
     if project:
         name = name.lower()  # the game only knows lower-case paths
@@ -5012,31 +6033,71 @@ def finish_item(garment, body, config, folder, project=None):
     target = folder / name
     target.mkdir(parents=True, exist_ok=True)
     objects = body_meshes(garment)
-    lines, good = [], True
+    lines = []
     filled = tidy_weights(objects, {b.name for b in armature_of(garment).data.bones})
     if filled:
         lines.append(f"  {filled} vertices without weights were filled from neighbours")
     if options["support"]:
         add_garment_support(objects, body, options["support_offset"],
                             presses_of(garment, options))
+    if project:
+        sync_colors(garment)
+        visible = garment.cp77_color
+        slot = garment.cp77_outfit_slot
+        slot = guess_slot(garment.cp77_title or name, objects) if slot == "AUTO" else slot
+        try:
+            undo, notes, tags = bend_feet(garment, objects, body, slot, project)
+            with undo:
+                objects, extra = add_sheer(garment, objects, lines)
+                try:
+                    return finish_project(garment, body, config, target, project, name, objects,
+                                          lines + notes, slot, tags)
+                finally:
+                    for obj in extra:
+                        mesh = obj.data
+                        bpy.data.objects.remove(obj)
+                        bpy.data.meshes.remove(mesh)
+        finally:
+            if visible < len(garment.cp77_colors):
+                show_color(garment, garment.cp77_colors[visible])
+                pick_color(garment, visible)
+    return export_parts(garment, body, config, target, None, name, objects, lines, None, None, None, None)
+
+
+def finish_project(garment, body, config, target, project, name, objects, lines, slot, tags):
+    """All colours of one garment -> textures, meshes and item files."""
+    colors = [c for c in garment.cp77_colors if c.use] or [garment.cp77_colors[garment.cp77_color]]
+    looks = [{"garment": garment, "color": color, "suffix": suffix, "label": label,
+              "appearance": suffix or project["appearance"]}
+             for color, suffix, label in color_files(colors)]
+    if len(looks) == 1:
+        looks[0]["label"] = ""  # nothing to tell apart
+    materials, notes = mod_materials(
+        project, name, objects, int(options_of(config)["texture_size"]), looks)
+    lines = lines + notes
+    show_color(garment, looks[0]["color"])
+    if project["cli"]:
+        lines += import_textures(project, name, materials)
+    return export_parts(garment, body, config, target, project, name, objects, lines, slot, tags,
+                        materials, looks)
+
+
+def export_parts(garment, body, config, target, project, name, objects, lines, slot, tags,
+                 materials, looks):
+    """The .glb for every body, and for a mod also the .mesh and the item. Returns (report, ok)."""
+    options, good = options_of(config), True
+    key = garment["cp77_body_key"]
+    profile = body_profile(config, key)
     for number, part in enumerate(objects):
         slots = part.data.materials
         material = slots[0].get("cp77_name", slots[0].name) if slots and slots[0] else "-"
         lines.append(f"  submesh_{number:02d} = material {material}")
-    if project:
-        materials, chunks, notes = mod_materials(
-            project, name, objects, int(options["texture_size"]))
-        lines += notes
-        if project["cli"]:
-            lines += import_textures(project, name, materials)
-    elif options["textures"]:
+    if not project and options["textures"]:
         saved, notes = export_textures(objects, target / "textures", int(options["texture_size"]))
         lines.append(f"  {saved} textures")
         lines += [f"  {line}" for line in notes if "missing" in line or "transparency" in line]
     if project:
         title = garment.cp77_title.strip() or name.replace("_", " ")
-        slot = garment.cp77_outfit_slot
-        slot = guess_slot(title, objects) if slot == "AUTO" else slot
         project["meshes"] = []
     outputs = [(profile["code"], garment, body, profile["template"])]
     if options["all_bodies"]:
@@ -5073,7 +6134,7 @@ def finish_item(garment, body, config, folder, project=None):
                     container = game_files(project, (BODY_MESH,))[0]
                 lines += project_mesh(
                     project, name, path, "" if garment.get("cp77_drape") else container,
-                    materials, chunks)
+                    materials, looks)
             continue
         if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
             lines.append("  uses a cloth rig: import it into a copy of that rig's .mesh")
@@ -5086,8 +6147,8 @@ def finish_item(garment, body, config, folder, project=None):
                      "_mesh.ent file in WolvenKit")
     if project and good and project["cli"] and project["items"]:
         try:
-            lines += garment_icon(project, garment, objects, body, name, slot)
-            lines += make_item(project, name, title, slot, project["meshes"])
+            lines += garment_icons(project, garment, objects, body, name, slot, looks)
+            lines += make_item(project, name, title, slot, project["meshes"], looks, tags)
         except FileNotFoundError as error:  # no game folder: the meshes are still useful
             project["notes"].append(str(error))
     elif project:
@@ -5105,7 +6166,12 @@ def finish_item(garment, body, config, folder, project=None):
         garment["cp77_built"] = f"{project['root']}|{name}"
         project["made"][name] = {
             "title": title, "slot": slot, "price": garment.cp77_price, "icon": garment.cp77_icon,
-            "press": garment.cp77_press, "code": profile["code"], "materials": chunks,
+            "press": garment.cp77_press, "code": profile["code"], "materials": looks[0]["chunks"],
+            "suffixes": [look["suffix"] for look in looks],
+            "colors": [{"label": look["color"].label, "origin": look["color"].origin,
+                        "chunks": look["chunks"]} for look in looks],
+            "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
+            "sheer": garment.cp77_sheer, "feet": garment.cp77_feet, "angle": garment.cp77_heel,
             "drape": bool(garment.get("cp77_drape"))}
     return lines, good
 
@@ -5169,6 +6235,8 @@ def open_job(job):
             lines.append(f"  FAILED: {error}")
             if not isinstance(error, ValueError):
                 lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
+    if garments and options["daz_colors"] and hasattr(garments[0], "cp77_colors"):
+        lines += ["", "Colours", *safe_colors(garments, config)]
     if hasattr(bpy.context.scene, "cp77_bridge"):
         settings = bpy.context.scene.cp77_bridge
         settings.body = body
@@ -5215,6 +6283,284 @@ def run_job(job):
         folder, lines, done, failed = result_folder(config), [f"FAILED: {error}"], 0, 1
     write_report(folder, lines, done, failed)
     return folder, done, failed
+
+
+# ------------------------------------------------------------- poster and Nexus Mods
+
+POSTER_POSE = (("LeftArm", "Y", 38), ("RightArm", "Y", -38), ("LeftForeArm", "X", -14),
+               ("RightForeArm", "X", -14), ("Spine1", "Z", 6))
+
+
+def poster_looks(garments):
+    """[(label, {garment: colour})]: garments with the same colour name stand together."""
+    labels, named = [], {}
+    for garment in garments:
+        sync_colors(garment)
+        for color in [c for c in garment.cp77_colors if c.use] or garment.cp77_colors[:1]:
+            named.setdefault(color.label.lower(), {})[garment] = color
+            if color.label.lower() not in [label.lower() for label in labels]:
+                labels.append(color.label)
+    looks = []
+    for label in labels:
+        own = named[label.lower()]
+        looks.append((label, {g: own.get(g) or next(
+            (c for c in g.cp77_colors if c.use), g.cp77_colors[0]) for g in garments}))
+    return looks
+
+
+def can_denoise():
+    try:
+        import _cycles
+        return bool(_cycles.with_openimagedenoise)
+    except (ImportError, AttributeError):
+        return False
+
+
+def render_device():
+    """GPU when it is set up in the preferences of Blender, else the processor."""
+    cycles = bpy.context.preferences.addons.get("cycles")
+    chosen = getattr(cycles, "preferences", None)
+    if getattr(chosen, "compute_device_type", "NONE") == "NONE":
+        return "CPU"
+    return "GPU" if any(d.use and d.type != "CPU" for d in chosen.devices) else "CPU"
+
+
+def make_poster(garments, body, title, author, path, size=(1920, 1080)):
+    """V's body as a mannequin in every colour, on one picture."""
+    looks = poster_looks(garments)[:12]
+    rows = 1 if len(looks) <= 6 else 2
+    columns = -(-len(looks) // rows)
+    scene = bpy.data.scenes.new("cp77_poster")
+    world = bpy.data.worlds.new("cp77_poster")
+    made, trash = [], [world]
+    joints = cyberpunk_joints(body)
+    turn = facing_turn(joints)
+    visible = {g: g.cp77_color for g in garments}
+
+    def put(data, matrix=None):
+        obj = bpy.data.objects.new("cp77_poster", data)
+        if matrix is not None:
+            obj.matrix_world = matrix
+        scene.collection.objects.link(obj)
+        made.append(obj)
+        trash.append(data)
+        return obj
+
+    def paint(name, color, glow=0.0, rough=0.5):
+        material = bpy.data.materials.new(name)
+        if principled(material) is None:
+            material.use_nodes = True
+        shader = principled(material)
+        shader.inputs["Base Color"].default_value = (*color, 1)
+        shader.inputs["Roughness"].default_value = rough
+        if glow:
+            shader.inputs["Emission Color"].default_value = (*color, 1)
+            shader.inputs["Emission Strength"].default_value = glow
+        trash.append(material)
+        return material
+
+    def light(kind, energy, color, place, aim, width=1.0):
+        data = bpy.data.lights.new("cp77_poster", kind)
+        data.energy, data.color = energy, color
+        if kind == "AREA":
+            data.size = width
+        way = (Vector(place) - Vector(aim)).to_track_quat("Z", "Y").to_matrix().to_4x4()
+        put(data, Matrix.Translation(place) @ way)
+
+    def write(text, place, height, material, align="CENTER", slant=0.0):
+        data = bpy.data.curves.new("cp77_poster", "FONT")
+        data.body, data.size, data.align_x, data.shear = text, height, align, slant
+        data.offset = height * 0.015
+        data.materials.append(material)
+        return put(data, Matrix.Translation(place) @ Matrix.Rotation(np.pi / 2, 4, "X"))
+
+    try:
+        show_pose([body, *garments], joints, POSTER_POSE)
+        bpy.context.view_layer.update()
+        graph = bpy.context.evaluated_depsgraph_get()
+        figure, yellow, pink = (paint("cp77_figure", (0.035, 0.03, 0.045), rough=0.38),
+                                paint("cp77_yellow", (0.97, 0.8, 0.01), 1.0),
+                                paint("cp77_pink", (1.0, 0.0, 0.15), 1.5))
+        spin = Matrix(turn.tolist()).to_4x4()
+        shapes, heights = {}, []
+        for owner in (body, *garments):
+            for obj in body_meshes(owner):
+                mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph))
+                mesh.transform(spin @ obj.matrix_world)
+                trash.append(mesh)
+                shapes[obj] = mesh
+                if owner != body:
+                    co = np.empty(len(mesh.vertices) * 3, np.float32)
+                    mesh.vertices.foreach_get("co", co)
+                    heights.append(np.percentile(co[2::3], (0.5, 99.5)))
+                else:
+                    mesh.materials.clear()
+                    mesh.materials.append(figure)
+        low, high = np.min(heights, 0)[0] - 0.12, min(np.max(heights, 0)[1] + 0.1, 1.62)
+        if high - low < 0.75:  # a small garment, such as a panty
+            middle = (high + low) / 2
+            low, high = middle - 0.375, middle + 0.375
+        step, tall = 0.54, high - low
+        wide = max(columns * step, rows * tall * 1.02 * size[0] / size[1])
+        total = wide * size[1] / size[0]
+        head = total * 0.13
+        cell = (total - head) / rows
+        for number, (label, wear_now) in enumerate(looks):
+            row, column = divmod(number, columns)
+            in_row = min(columns, len(looks) - row * columns)
+            x = (column - (in_row - 1) / 2) * min(step * 1.5, wide / columns)
+            floor = (rows - 1 - row) * cell
+            grow = min(1, (cell * 0.84) / tall)
+            place = Matrix.Translation((x, 0, floor + cell * 0.13)) @ Matrix.Scale(grow, 4) @ (
+                Matrix.Translation((0, 0, -low)) @ Matrix.Rotation(np.radians(-14), 4, "Z"))
+            for owner in (body, *garments):
+                for obj in body_meshes(owner):
+                    mesh = shapes[obj]
+                    if owner != body:
+                        mesh = mesh.copy()
+                        part = part_of(wear_now[owner], slot_of(obj))
+                        mesh.materials.clear()
+                        mesh.materials.append(part.material if part else None)
+                    put(mesh, place)
+            if len(looks) > 1 or label != "Original":
+                write(label, (x, -0.9, floor + cell * 0.035), cell * 0.062, yellow)
+        # background with a glowing frame
+        back = bpy.data.meshes.new("cp77_poster")
+        back.from_pydata([(-wide, 1.1, -total), (wide, 1.1, -total), (wide, 1.1, 2 * total),
+                          (-wide, 1.1, 2 * total)], [], [(0, 1, 2, 3)])
+        back.materials.append(paint("cp77_back", (0.03, 0.006, 0.03), rough=0.6))
+        put(back)
+        middle = total - head * 0.55
+        write(title, (-wide * 0.47, -1, middle - head * 0.22), head * 0.62, yellow, "LEFT", 0.22)
+        write(title, (-wide * 0.47 + head * 0.03, -0.98, middle - head * 0.25), head * 0.62, pink, "LEFT", 0.22)
+        if author:
+            write(f"by {author}", (wide * 0.47, -1, middle - head * 0.15), head * 0.3, pink, "RIGHT")
+        light("AREA", 55 * wide, (1, 0.96, 0.92), (-wide * 0.3, -3.2, total * 1.1), (0, 0, total * 0.4), wide)
+        light("AREA", 45 * wide, (1.0, 0.05, 0.3), (-wide * 0.75, 0.6, total * 0.7), (0, 0, total * 0.45), 1.2)
+        light("AREA", 45 * wide, (0.05, 0.75, 1.0), (wide * 0.75, 0.6, total * 0.7), (0, 0, total * 0.45), 1.2)
+        camera = bpy.data.cameras.new("cp77_poster")
+        camera.type, camera.ortho_scale, camera.clip_end = "ORTHO", wide, 50
+        scene.camera = put(camera, Matrix.Translation((0, -8, total / 2)) @ Matrix.Rotation(np.pi / 2, 4, "X"))
+        scene.world = world
+        if world.node_tree is None:
+            world.use_nodes = True
+        for node in world.node_tree.nodes:
+            if node.type == "BACKGROUND":
+                node.inputs["Color"].default_value = (0.5, 0.45, 0.6, 1)
+                node.inputs["Strength"].default_value = 0.18
+        render = scene.render
+        render.engine = "CYCLES"
+        scene.cycles.samples, scene.cycles.device = 48, render_device()
+        scene.cycles.use_adaptive_sampling, scene.cycles.adaptive_threshold = True, 0.05
+        scene.cycles.max_bounces, scene.cycles.transparent_max_bounces = 3, 12
+        scene.cycles.use_denoising = can_denoise()
+        scene.view_settings.view_transform = "Standard"
+        render.resolution_x, render.resolution_y = size
+        render.resolution_percentage = 100
+        render.use_compositing = render.use_sequencer = False
+        render.image_settings.file_format, render.image_settings.color_mode = "PNG", "RGB"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        render.filepath, render.use_file_extension = str(path), False
+        bpy.ops.render.render(write_still=True, scene=scene.name)
+    finally:
+        show_pose([body, *garments], joints, "rest")
+        for garment, number in visible.items():
+            if number < len(garment.cp77_colors):
+                show_color(garment, garment.cp77_colors[number])
+        for obj in made:
+            for data in (obj.data,):
+                if data not in trash:
+                    trash.append(data)
+            bpy.data.objects.remove(obj)
+        bpy.data.scenes.remove(scene)
+        unique = []
+        for data in trash:
+            if data not in unique:
+                unique.append(data)
+        bpy.data.batch_remove(unique)
+    return len(looks)
+
+
+NEXUS = "https://www.nexusmods.com/cyberpunk2077/mods/"
+NEEDS = (("RED4ext", 2380), ("ArchiveXL", 4198), ("TweakXL", 4197))
+
+
+def make_release(project, config, state):
+    """ZIP of the packed mod and a description for Nexus Mods. Returns the folder."""
+    saved, root = config["settings"], project["root"]
+    packed = root / "packed"
+    files = sorted(path for path in packed.rglob("*") if path.is_file())
+    if not any(path.suffix == ".archive" for path in files):
+        raise ValueError("Click 'Export .archive' first.")
+    full, version = mod_names(saved)[2], saved.get("version", "").strip() or "1.0.0"
+    folder = root / "release"
+    folder.mkdir(exist_ok=True)
+    target = folder / f"{full} {re.sub('[^0-9A-Za-z._-]', '_', version)}.zip"
+    fresh = target.with_suffix(".new")
+    with zipfile.ZipFile(fresh, "w", zipfile.ZIP_DEFLATED) as out:
+        for path in files:  # the folders match the game folder, as mod managers expect
+            out.write(path, path.relative_to(packed).as_posix())
+    os.replace(fresh, target)
+    name = with_prefix(saved, saved["mod_name"].strip())
+    store = saved.get("atelier", DEFAULTS["atelier"]) and state.get("stores")
+    rows, codes, bodies = [], [], set()
+    for item, info in state.get("items", {}).items():
+        uid, yaml, _xl = item_id(project, item)
+        if not yaml.is_file():
+            continue
+        colors = [c["label"] for c in info.get("colors", ()) if c["label"] != "Original"]
+        slot = SLOTS[info["slot"]][0] if info.get("slot") in SLOTS else ""
+        rows.append(f"[*][b]{info.get('title', item)}[/b]" + (f" ({slot})" if slot else "")
+                    + (f": {', '.join(colors)}" if len(colors) > 1 else ""))
+        codes += [f'Game.AddToInventory("Items.{uid}{f"_{s}" if s else ""}")'
+                  for s in info.get("suffixes", [""])]
+        bodies.add(info.get("code", ""))
+    body = ", ".join(sorted(b["label"] for b in config["bodies"].values() if b["code"] in bodies))
+    needs = [*NEEDS, *([("redscript", 1511)] if store else [])]
+    extra = [("Equipment-EX", 6945, "to use all clothing slots"),
+             *([("Virtual Atelier", 2987, "for the store")] if store else []),
+             ("Cyber Engine Tweaks", 107, "for the console commands")]
+    break_ = "\n"
+    text = f"""[size=5][b]{name}[/b][/size]
+
+Clothing for female V{f", made for the {body} body" if body else ""}.
+
+[size=4][b]Items[/b][/size]
+[list]
+{break_.join(rows)}
+[/list]
+
+[size=4][b]Requirements[/b][/size]
+[list]
+{break_.join(f"[*][url={NEXUS}{number}]{title}[/url]" for title, number in needs)}
+[/list]
+Optional:
+[list]
+{break_.join(f"[*][url={NEXUS}{number}]{title}[/url], {why}" for title, number, why in extra)}
+[/list]
+
+[size=4][b]Installation[/b][/size]
+Install with a mod manager, or extract the ZIP into the Cyberpunk 2077 folder.
+
+[size=4][b]How to get the items[/b][/size]
+{"Buy them in the Virtual Atelier store, or use the Cyber Engine Tweaks console:" if store else "Use the Cyber Engine Tweaks console:"}
+[code]{break_.join(codes)}[/code]
+
+[size=4][b]Uninstall[/b][/size]
+Delete these files from the Cyberpunk 2077 folder:
+[code]{break_.join(path.relative_to(packed).as_posix() for path in files)}[/code]
+
+[size=4][b]Credits[/b][/size]
+{saved.get("author", "").strip() or "-"}
+"""
+    (folder / "nexus_description.txt").write_text(text, encoding="utf-8")
+    project_file = next(root.glob("*.cpmodproj"), None)
+    if project_file:
+        old = project_file.read_text(encoding="utf-8-sig")
+        project_file.write_text(re.sub(
+            "<Version>.*?</Version>", lambda _m: f"<Version>{escape(version)}</Version>", old, count=1),
+            encoding="utf-8")
+    return target
 
 
 # ------------------------------------------------------- safety copies, open a project
@@ -5309,10 +6655,12 @@ def adopt_project(root):
             garment["cp77_built"] = f"{root}|{old}"
 
 
-def material_from_files(material, folder, stem):
+def material_from_files(material, folder, stem, shared=None):
     """Principled BSDF from the .png files that the add-on made for this material."""
     files = {channel: folder / f"{stem}_{suffix}.png" for channel, suffix in (
         ("BaseColor", "d"), ("Normal", "n"), ("Roughness", "r"), ("Metalness", "m"))}
+    if shared:  # colours can use a texture of another colour
+        files = {channel: folder / shared[channel] for channel in files if channel in shared}
     show_textures(material, {channel: str(path) for channel, path in files.items()})
     material["cp77_name"] = stem
     shader, found = principled(material), [c for c, path in files.items() if path.is_file()]
@@ -5324,11 +6672,13 @@ def material_from_files(material, folder, stem):
             material.node_tree.links.new(node.outputs["Alpha"], shader.inputs["Alpha"])
     if "Normal" in found:  # the game uses DirectX normals, Blender OpenGL
         image = shader.inputs["Normal"].links[0].from_node.inputs["Color"].links[0].from_node.image
-        pixels = np.empty(image.size[0] * image.size[1] * 4, np.float32)
-        image.pixels.foreach_get(pixels)
-        pixels[1::4] = 1 - pixels[1::4]
-        image.pixels.foreach_set(pixels)
-        image.pack()
+        if not image.get("cp77_opengl"):  # several colours can share this image
+            pixels = np.empty(image.size[0] * image.size[1] * 4, np.float32)
+            image.pixels.foreach_get(pixels)
+            pixels[1::4] = 1 - pixels[1::4]
+            image.pixels.foreach_set(pixels)
+            image.pack()
+            image["cp77_opengl"] = True
     return bool(found)
 
 
@@ -5387,14 +6737,22 @@ def garment_from_glb(path, body, key, item, info, names):
     for obj in added:
         bpy.data.objects.remove(obj)
     bpy.context.view_layer.update()
-    missing, materials = [], {}
-    for obj, name in zip(made, names(len(made))):
+    missing, materials, chunks = [], {}, names(len(made))
+
+    def material(name):
         if name not in materials:
             materials[name] = bpy.data.materials.new(name)
-            if not material_from_files(materials[name], path.parent / "textures", name):
+            if not material_from_files(materials[name], path.parent / "textures", name,
+                                       info.get("textures", {}).get(name)):
                 missing.append(name)
-        obj.data.materials.clear()
-        obj.data.materials.append(materials[name])
+        return materials[name]
+
+    for obj, name in zip(list(made), chunks):
+        if name.endswith("_sheer"):  # made again at every export
+            made.remove(obj)
+            bpy.data.objects.remove(obj)
+        else:
+            wear(obj, material(name))
     collection["cp77_auto"], collection["cp77_body_key"] = True, key
     if own:
         collection["cp77_drape"] = True
@@ -5403,8 +6761,19 @@ def garment_from_glb(path, body, key, item, info, names):
         collection.cp77_outfit_slot = info["slot"]
     collection.cp77_price = int(info.get("price", collection.cp77_price))
     collection.cp77_icon = info.get("icon", "")
-    if info.get("press") in ("AUTO", "ON", "OFF"):
-        collection.cp77_press = info["press"]
+    for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("sheer", ("AUTO", "ON", "OFF")),
+                          ("feet", ("AUTO", *FEET))):
+        if info.get(name) in allowed:
+            setattr(collection, f"cp77_{name}", info[name])
+    collection.cp77_heel = float(info.get("angle", 0))
+    slots = [slot_of(obj) for obj in made]
+    for look in info.get("colors", ()):
+        worn = [name for name in look["chunks"] if not name.endswith("_sheer")]
+        if len(worn) == len(slots):
+            refresh_swatch(add_color(collection, look["label"], look["origin"],
+                                     {slot: material(name) for slot, name in zip(slots, worn)}))
+    if collection.cp77_colors:
+        pick_color(collection, 0)
     return collection, missing
 
 
@@ -5721,6 +7090,12 @@ def saved_props():
             name="Make item files", default=True,
             description="Also make the .ent, .app, .csv, .json, .yaml and .xl files. Turn off if "
                         "you made them yourself in WolvenKit"),
+        "daz_colors": BoolProperty(
+            name="Find colours in DAZ",
+            description="Add the other colours of the clothing, from the material presets in the "
+                        "DAZ library"),
+        "version": StringProperty(
+            name="Version", default="1.0.0", description="Version of your mod, for the ZIP file"),
         "atelier": BoolProperty(
             name="Virtual Atelier store",
             description="Add a shop with the garments of this mod. Without the mod Virtual "
@@ -5783,6 +7158,30 @@ def saved_props():
         if name in DEFAULTS:
             prop.keywords["default"] = DEFAULTS[name]
     return made
+
+
+class CP77ColorPart(bpy.types.PropertyGroup):
+    slot: StringProperty()
+    material: PointerProperty(type=bpy.types.Material)
+    recolor: BoolProperty(
+        name="Recolour", description="Give this material another colour; shading and patterns stay",
+        update=change_tint)
+    tint: FloatVectorProperty(
+        name="Colour", subtype="COLOR", size=3, min=0, max=1, default=(0.02, 0.12, 0.7),
+        update=change_tint)
+    neutral: FloatProperty(
+        name="White and black too", min=0, max=1, subtype="FACTOR", update=change_tint,
+        description="0 keeps white lace, black trim and metal as they are; 1 colours everything")
+    light: FloatProperty(name="Brightness", min=0, max=4, default=1, update=change_tint)
+
+
+class CP77Color(bpy.types.PropertyGroup):
+    label: StringProperty(name="Name", description="Name of the colour in the game")
+    use: BoolProperty(name="Export", default=True, description="Put this colour in the mod")
+    origin: StringProperty()
+    swatch: FloatVectorProperty(
+        name="Average colour", subtype="COLOR", size=3, min=0, max=1, default=(0.5, 0.5, 0.5))
+    parts: CollectionProperty(type=CP77ColorPart)
 
 
 class CP77BridgeSettings(bpy.types.PropertyGroup):
@@ -6301,6 +7700,154 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
         return f"{done} garments packed in {packed}"
 
 
+def garment_named(name):
+    garment = bpy.data.collections.get(name)
+    if not garment or not garment.get("cp77_auto"):
+        raise ValueError("This garment does not exist any more.")
+    return garment
+
+
+class CP77_UL_bridge_colors(bpy.types.UIList):
+    def draw_item(self, _context, layout, _data, color, _icon, _active, _name):
+        row = layout.row(align=True)
+        row.prop(color, "use", text="")
+        swatch = row.row(align=True)
+        swatch.ui_units_x = 1.2
+        swatch.enabled = False
+        swatch.prop(color, "swatch", text="")
+        row.prop(color, "label", text="", emboss=False)
+
+
+def draw_colors(layout, garment):
+    """Colours of one garment, under a small arrow."""
+    count = sum(color.use for color in garment.cp77_colors)
+    row = layout.row()
+    row.prop(garment, "cp77_open", icon="DOWNARROW_HLT" if garment.cp77_open else "RIGHTARROW",
+             emboss=False, text=f"Colours ({count})" if count else "Colours")
+    if not garment.cp77_open:
+        return
+
+    def button(where, action, icon, text=""):
+        made = where.operator("cp77bridge.color", text=text, icon=icon)
+        made.action, made.garment = action, garment.name
+
+    if not garment.cp77_colors:
+        button(layout, "START", "COLOR", "Find or make colours")
+        return
+    row = layout.row()
+    row.template_list("CP77_UL_bridge_colors", garment.name, garment, "cp77_colors",
+                      garment, "cp77_color", rows=4)
+    side = row.column(align=True)
+    button(side, "ADD", "ADD")
+    button(side, "REMOVE", "REMOVE")
+    side.separator()
+    button(side, "ALL", "CHECKBOX_HLT")
+    button(side, "NONE", "CHECKBOX_DEHLT")
+    button(layout, "FIND", "VIEWZOOM", "Find colours in DAZ library")
+    if garment.cp77_color < len(garment.cp77_colors):
+        shown, drawn = garment.cp77_colors[garment.cp77_color], []
+        for part in shown.parts:
+            if not part.material or part.material in drawn:
+                continue
+            drawn.append(part.material)
+            column = layout.column(align=True)
+            row = column.row(align=True)
+            row.prop(part, "recolor", text=part.material.get("cp77_name", part.material.name))
+            if part.recolor:
+                row.prop(part, "tint", text="")
+                column.prop(part, "neutral")
+                column.prop(part, "light")
+
+
+class CP77_OT_bridge_color(bpy.types.Operator):
+    bl_idname = "cp77bridge.color"
+    bl_label = "Colours"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=[(k, k, "") for k in ("START", "ADD", "REMOVE", "ALL", "NONE", "FIND")],
+                         options={"HIDDEN", "SKIP_SAVE"})
+    garment: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, _context, properties):
+        return {"START": "Make a list of colours for this garment",
+                "ADD": "Make your own colour from the one that is visible now",
+                "REMOVE": "Remove the selected colour from this list",
+                "ALL": "Put all colours in the mod", "NONE": "Only keep the selected colour in the mod",
+                "FIND": "Search the DAZ library for other colours of this garment",
+                }[properties.action]
+
+    def execute(self, _context):
+        try:
+            garment = garment_named(self.garment)
+            sync_colors(garment)
+            colors, number = garment.cp77_colors, garment.cp77_color
+            if self.action in {"START", "FIND"}:
+                lines = safe_colors(
+                    [c for c in bpy.data.collections
+                     if c == garment or (c.get("cp77_auto") and not c.hide_viewport)], read_config())
+                for color in colors:
+                    refresh_swatch(color)
+                show = next((x.strip() for x in lines if garment.get("cp77_item", "") in x), "")
+                self.report({"INFO"}, show or "Click + to make a colour")
+            elif self.action == "ADD":
+                new_color(garment)
+                refresh_swatch(colors[-1])
+            elif self.action == "REMOVE":
+                if len(colors) < 2:
+                    raise ValueError("A garment needs at least one colour.")
+                colors.remove(number)
+                number = max(0, min(number, len(colors) - 1))
+                show_color(garment, colors[number])
+                pick_color(garment, number)
+            else:
+                for place, color in enumerate(colors):
+                    color.use = self.action == "ALL" or place == number
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class CP77_OT_bridge_poster(ExportOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.poster"
+    bl_label = "Make poster"
+    bl_description = ("Render V's body with the clothing in all colours, 1920 x 1080, for the page of "
+                      "your mod. Takes a minute or so")
+
+    def work(self, _context, settings):
+        garments, config = self.garments(settings), read_config()
+        saved = config["settings"]
+        if not saved.get("mod_name", "").strip():
+            raise ValueError("Type a mod name first.")
+        folder = project_root(config) / "release"
+        count = make_poster(garments, settings.body, with_prefix(saved, saved["mod_name"].strip()),
+                            saved.get("author", "").strip(), folder / "poster.png")
+        open_folder(folder)
+        return f"Poster with {count} colours saved in {folder}"
+
+
+class CP77_OT_bridge_release(bpy.types.Operator):
+    bl_idname = "cp77bridge.release"
+    bl_label = "Make ZIP for Nexus"
+    bl_description = ("Pack the last export to a ZIP that mod managers can install, with a draft of the "
+                      "description and the requirements")
+
+    def execute(self, _context):
+        try:
+            config = read_config()
+            root = project_root(config)
+            if not config["settings"].get("mod_name", "").strip() or not root.is_dir():
+                raise ValueError("Click 'Export .archive' first.")
+            target = make_release(open_project(config), config, read_state(root))
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        open_folder(target.parent)
+        self.report({"INFO"}, f"{target.name} and nexus_description.txt saved in {target.parent}")
+        return {"FINISHED"}
+
+
 class WeightOperator(BridgeOperator):
     """Returns to the previous mode (e.g. Weight Paint) afterwards."""
 
@@ -6600,6 +8147,11 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
                         column.prop(garment, "cp77_price")
                 if s.support:
                     column.prop(garment, "cp77_press")
+                column.prop(garment, "cp77_sheer")
+                if garment.cp77_outfit_slot == "Feet":
+                    column.prop(garment, "cp77_feet")
+                    column.prop(garment, "cp77_heel")
+                draw_colors(box, garment)
         if garments and s.item_files:
             box = layout.box()
             box.prop(s, "atelier")
@@ -6619,6 +8171,17 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
         column.operator("cp77bridge.build", icon="PACKAGE").install = False
 
 
+class CP77_PT_bridge_share(BridgePanel, bpy.types.Panel):
+    bl_label = "6. Share"
+    bl_idname = "CP77_PT_bridge_share"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(context.scene.cp77_bridge, "version")
+        layout.operator("cp77bridge.poster", icon="IMAGE_DATA")
+        layout.operator("cp77bridge.release", icon="PACKAGE")
+
+
 class CP77_PT_bridge_project_more(BridgePanel, bpy.types.Panel):
     bl_label = "Project settings"
     bl_idname = "CP77_PT_bridge_project_more"
@@ -6627,7 +8190,7 @@ class CP77_PT_bridge_project_more(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("item_files", "appearance", "projects", "cli", "game"):
+        for name in ("daz_colors", "item_files", "appearance", "projects", "cli", "game"):
             layout.prop(s, name)
 
 
@@ -6643,7 +8206,8 @@ class CP77_PT_bridge_credits(BridgePanel, bpy.types.Panel):
 
 CLASSES = [item for name, item in list(globals().items()) if name.startswith("CP77_OT_")]
 CLASSES += [item for name, item in list(globals().items()) if name.startswith(("CP77_PT_", "CP77_MT_"))]
-CLASSES = [CP77BridgePreferences, CP77BridgeSettings, *CLASSES]
+CLASSES += [CP77_UL_bridge_colors]
+CLASSES = [CP77ColorPart, CP77Color, CP77BridgePreferences, CP77BridgeSettings, *CLASSES]
 
 
 def garment_props():
@@ -6670,6 +8234,23 @@ def garment_props():
                 ("AUTO", "Automatic", "Pressed down, except under see-through fabric"),
                 ("ON", "Press down", "Nothing pokes through, but tight layers may sink into the skin"),
                 ("OFF", "Leave as it is", "For see-through or very open clothing")]),
+        "cp77_colors": CollectionProperty(type=CP77Color),
+        "cp77_color": IntProperty(update=change_color),
+        "cp77_open": BoolProperty(name="Colours", description="Show the colours of this garment"),
+        "cp77_sheer": EnumProperty(
+            name="Sheer", description="Soft layer for lace, net and other thin fabric", items=[
+                ("AUTO", "Automatic", "Only when a good part of the fabric is half see-through"),
+                ("ON", "On", "Also for small parts"),
+                ("OFF", "Off", "Only holes and solid fabric, as in older versions")]),
+        "cp77_feet": EnumProperty(
+            name="Feet", description="Feet that V gets with these shoes", items=[
+                ("AUTO", "Automatic", "Chosen from the name"),
+                ("NORMAL", "Normal", "V's normal feet, slightly on tiptoe"),
+                ("HIGH", "High heels", "ArchiveXL's high heels feet"),
+                ("FLAT", "Flat", "ArchiveXL's flat feet, for sneakers")]),
+        "cp77_heel": FloatProperty(
+            name="Angle", min=0, max=45, precision=0,
+            description="Extra degrees to turn the shoes. 0 = measured from the game"),
         "cp77_outfit_slot": EnumProperty(
             name="Slot", description="Slot in the Equipment-EX wardrobe",
             items=[("AUTO", "Automatic", "Chosen from the name, or the height on the body"),

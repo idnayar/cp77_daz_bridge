@@ -7,7 +7,9 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 - Weight painting, pose tests and cloth bones for skirts and dresses
 - Exports `.glb` files for WolvenKit with GarmentSupport and textures
 - Builds and installs a complete ArchiveXL item mod through WolvenKit.CLI
+- Finds the other colours of a DAZ product, recolours fabric and exports every colour as an item
 - Makes inventory icons and a Virtual Atelier store
+- Renders a poster and packs a ZIP for Nexus Mods
 - Opens its WolvenKit projects again, also when the `.blend` file was never saved
 
 Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
@@ -35,13 +37,19 @@ Later versions can be installed with the update button in that tab.
 
    **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Save a store with **+** to choose it in other mods; mods with the same store name share one store. Without Virtual Atelier the game ignores that file.
 
+   **Colours:** the material presets of the product in your DAZ library become a list of colours. Click one to see it on the garment, untick the ones you do not want, or press **+** to make your own with a colour picker. Every ticked colour becomes an item with its own icon.
+
+   **Sheer** adds a soft layer for lace and net. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
+
    **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Below**.
 
    **Open project** opens the `.cpmodproj` of an earlier mod. It uses the last safety copy, which is saved every two minutes and when Blender closes. If there is none, the clothing is rebuilt from the project's meshes and textures.
 
    This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
-   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons and the store have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
+   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the store, the colours, the soft layer and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
+
+6. **Share:** **Make poster** renders a picture with all colours. **Make ZIP for Nexus** packs the last export and writes a draft of the description with the requirements.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.
 
