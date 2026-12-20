@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 0, 1),
+    "version": (5, 0, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3052,14 +3052,27 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             sColor + "}" + sEnd);
     }
 
-    function writeItem(oFile, oNode, sBase, sEnd) {
+    // The garment a loose part (bow, button, buckle) is attached to, or null.
+    function garmentOf(oNode, oFigure) {
+        var oParent = oNode.inherits("DzSkeleton") ? null : oNode.getNodeParent();
+        while (oParent && !oParent.inherits("DzSkeleton") && !meshOf(oParent)) {
+            oParent = oParent.getNodeParent(); // bones and rigid follow nodes
+        }
+        if (oParent && !oParent.inherits("DzSkeleton")) {
+            return garmentOf(oParent, oFigure) || oParent;
+        }
+        return oParent && oParent.elementID !== oFigure.elementID ? oParent : null;
+    }
+
+    function writeItem(oFile, oNode, sBase, nOwner, sEnd) {
         var i, uv, f, bQuad;
         var oObject = meshOf(oNode);
         var oGeom = baseGeometry(oNode, oObject);
         var oUVs = oGeom.getUVs();
         var aUVs = [];
         var aFaces = [];
-        oFile.writeLine("{\"label\":" + text(oNode.getLabel()) + ",\"materials\":[");
+        oFile.writeLine("{\"label\":" + text(oNode.getLabel()) + ",\"part_of\":" + nOwner +
+            ",\"materials\":[");
         var nGroups = oGeom.getNumMaterialGroups();
         for (i = 0; i < nGroups; i++) {
             writeMaterial(oFile, oObject.getCurrentShape(), groupName(oGeom.getMaterialGroup(i)),
@@ -3109,7 +3122,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function send(aRestore) {
-        var i, oNode, oObject, oFigure = null, oMorph = null;
+        var i, k, nOwner, oOwner, oNode, oObject, oFigure = null, oMorph = null;
         var aAll = [], aPicked = [], aBase = [], sFigure, aItems, aPose = [], lBones, sJob, oFile, oStart;
 
         function setFor(oControl, nValue) {
@@ -3140,7 +3153,8 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             oNode = Scene.getNode(i);
             if (!oNode.inherits("DzBone") && oNode.elementID !== oFigure.elementID && oNode.isVisible() &&
                 meshOf(oNode) && belongsTo(oNode, oFigure)) {
-                if (oNode.isSelected()) {
+                oOwner = garmentOf(oNode, oFigure);
+                if (oNode.isSelected() || (oOwner && oOwner.isSelected())) {
                     aPicked.push(oNode);
                 }
                 if (!oSkip.test(oNode.getLabel())) {
@@ -3180,6 +3194,12 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         // Clothing follows a moment later than Genesis, so ask for an update each time.
         function refresh() {
             var k, aNodes = [oFigure].concat(aItems);
+            for (k = 0; k < aItems.length; k++) { // a rigid follow node moves its part
+                if (!aItems[k].inherits("DzSkeleton") && aItems[k].getNodeParent()) {
+                    aNodes.push(aItems[k].getNodeParent());
+                    aNodes.push(aItems[k]);
+                }
+            }
             for (k = 0; k < aNodes.length; k++) {
                 try {
                     aNodes[k].update();
@@ -3217,7 +3237,12 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         writeVertices(oFile, baseGeometry(oFigure, oObject));
         oFile.writeLine("},\"items\":[");
         for (i = 0; i < aItems.length; i++) {
-            writeItem(oFile, aItems[i], aBase[i], i < aItems.length - 1 ? "," : "");
+            oOwner = garmentOf(aItems[i], oFigure);
+            nOwner = -1;
+            for (k = 0; oOwner && k < aItems.length; k++) {
+                nOwner = aItems[k].elementID === oOwner.elementID ? k : nOwner;
+            }
+            writeItem(oFile, aItems[i], aBase[i], nOwner, i < aItems.length - 1 ? "," : "");
         }
         oFile.writeLine("]}");
         oFile.close();
@@ -6252,6 +6277,30 @@ def finished(path):
         return handle.read().rstrip().endswith(b"]}")
 
 
+def join_parts(items):
+    """Add bows, buttons and buckles to the garment they hang on. Returns (items, names)."""
+    kept, names = [], {}
+    for number, item in enumerate(items):
+        owner, seen = number, set()
+        while items[owner].get("part_of", -1) >= 0 and owner not in seen:
+            seen.add(owner)
+            owner = items[owner]["part_of"]
+        if owner == number or owner in seen:
+            kept.append(item)
+            continue
+        target = items[owner]
+        corner, uv = len(target["vertices"]) // 3, len(target["uvs"]) // 2
+        slot = len(target["materials"])
+        for face in item["faces"]:
+            half = 1 + (len(face) - 1) // 2
+            target["faces"].append([face[0] + slot, *(v + corner for v in face[1:half]),
+                                    *(v + uv for v in face[half:])])
+        for field in ("materials", "uvs", "vertices", "base"):
+            target[field] = target[field] + item[field]
+        names.setdefault(target["label"], []).append(decode(item["label"]))
+    return kept, names
+
+
 def open_job(job):
     """Open a DAZ job for tweaking. Returns (garments, body, report, failures)."""
     config = read_config()
@@ -6269,10 +6318,13 @@ def open_job(job):
     lines, garments, failed = [note] if note else [], [], 0
     body = load_body(profile["body"])
     body.hide_viewport = False
-    for number, item in enumerate(data["items"], 1):
+    items, joined = join_parts(data["items"])
+    for number, item in enumerate(items, 1):
         label = decode(item["label"])
-        print(f"[CP77] {number}/{len(data['items'])} {label} ...", flush=True)
+        print(f"[CP77] {number}/{len(items)} {label} ...", flush=True)
         lines.append(label)
+        if item["label"] in joined:
+            lines.append(f"  with its loose parts: {', '.join(joined[item['label']])}")
         try:
             garment, notes = open_item(item, fix, body, key, options, shapes)
             garments.append(garment)
