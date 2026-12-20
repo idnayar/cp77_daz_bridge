@@ -33,7 +33,7 @@ Later versions can be installed with the update button in that tab.
 
    Textures come from the Principled BSDF of each material. Pictures are used as they are; anything else, such as noise, mixes, mapping or bump, is baked to a texture first.
 
-   **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Without Virtual Atelier the game ignores that file.
+   **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Save a store with **+** to choose it in other mods; mods with the same store name share one store. Without Virtual Atelier the game ignores that file.
 
    **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Below**.
 
