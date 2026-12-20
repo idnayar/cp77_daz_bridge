@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 2, 0),
+    "version": (5, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1413,6 +1413,179 @@ def crumpled(rest, moved, faces):
     return bad
 
 
+# ------------------------------------------------- chains, beads, buckles and cords
+
+class SmallParts:
+    """Chain links, beads, buttons, cords and other parts that are not fabric.
+
+    Fabric may bend at every vertex. These parts have to keep their shape, and a chain has to
+    move as one piece, or its links fall apart.
+    """
+    LINK, CORD, NEAR = 0.05, 0.05, 0.02  # metres: longest link, girth of a cord, reach
+
+    def __init__(self, co, tris):
+        first, self.inverse = weld(co)
+        self.start, self.first = co[first], first
+        faces = proper(self.inverse[tris])
+        label = connected(len(first), unique_edges(faces))
+        names, self.part = np.unique(label, return_inverse=True)
+        self.part = self.part.reshape(-1)
+        low, high = np.full((len(names), 3), np.inf), np.full((len(names), 3), -np.inf)
+        np.minimum.at(low, self.part, self.start)
+        np.maximum.at(high, self.part, self.start)
+        long = np.linalg.norm(high - low, axis=1)
+        a, b, c = (self.start[faces[:, k]] for k in range(3))
+        area = np.bincount(self.part[faces[:, 0]], np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2,
+                           minlength=len(names))
+        edge, uses = np.unique(np.sort(np.concatenate(
+            [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1), axis=0, return_counts=True)
+        open_part = np.zeros(len(names), bool)
+        open_part[self.part[edge[uses == 1, 0]]] = True
+        self.rigid = (long < self.LINK) & ~open_part | (long < 0.02)
+        cord = ~self.rigid & ~open_part & (area < self.CORD * long)
+        self.mine = np.flatnonzero((self.rigid | cord)[self.part])
+        if not len(self.mine):
+            return
+        # Everything is averaged over cells of a few millimetres, across the gaps between links.
+        cell = np.round(self.start[self.mine] / 0.004).astype(np.int64)
+        _, self.cell = np.unique(cell, axis=0, return_inverse=True)
+        self.cell = self.cell.reshape(-1)
+        self.count = np.bincount(self.cell)
+        centre = self.mean(self.start[self.mine])
+        tree = KDTree(len(centre))
+        for number, place in enumerate(centre):
+            tree.insert(Vector(place), number)
+        tree.balance()
+        pairs = [(number, other, 1 - (away / self.NEAR) ** 2) for number, place in enumerate(centre)
+                 for _co, other, away in tree.find_range(Vector(place), self.NEAR * 0.999)]
+        self.a, self.b = (np.array([p[k] for p in pairs]) for k in (0, 1))
+        self.share = np.array([p[2] for p in pairs]) ** 2
+        self.reach = []  # the cells around every vertex
+        for place in self.start[self.mine]:
+            found = tree.find_n(Vector(place), 6)
+            near = np.array([item[2] for item in found])
+            share = np.exp(-(near / 0.004) ** 2)
+            self.reach.append(([item[1] for item in found] + [0] * (6 - len(found)),
+                               list(share) + [0.0] * (6 - len(found))))
+        self.reach = (np.array([row[0] for row in self.reach]),
+                      np.array([row[1] for row in self.reach]))
+        self.reach[1][:] /= self.reach[1].sum(1, keepdims=True)
+
+    def mean(self, values):
+        return np.stack([np.bincount(self.cell, values[:, k]) for k in range(values.shape[1])],
+                        axis=1) / self.count[:, None]
+
+    def spread(self, values, rounds=10):
+        """Values per vertex of these parts -> the same, even along the whole chain."""
+        cells = self.mean(values)
+        total = np.bincount(self.a, self.share, minlength=len(cells))[:, None]
+        for _ in range(rounds):
+            cells = np.stack([np.bincount(self.a, self.share * cells[self.b, k], minlength=len(cells))
+                              for k in range(cells.shape[1])], axis=1) / total
+        return (cells[self.reach[0]] * self.reach[1][..., None]).sum(1)
+
+    def links(self):
+        """The vertices of every rigid part."""
+        here = self.mine[self.rigid[self.part[self.mine]]]
+        order = here[np.argsort(self.part[here], kind="stable")]
+        return np.split(order, np.flatnonzero(np.diff(self.part[order])) + 1) if len(order) else []
+
+    def stiff(self, place):
+        """Put the links back in shape: each one is only moved and turned."""
+        for link in self.links():
+            old, new = self.start[link], place[link]
+            middle, now = old.mean(0), new.mean(0)
+            u, size, v = np.linalg.svd((old - middle).T @ (new - now))
+            turn = np.eye(3)
+            if size[1] > 1e-12:
+                flip = np.diag([1, 1, np.sign(np.linalg.det(u @ v))])
+                turn = u @ flip @ v
+            place[link] = (old - middle) @ turn + now
+        return place
+
+    def keep(self, moved, body=None, gap=0.0):
+        """Correct a change of shape. body: lift the parts that ended up below gap."""
+        if not len(self.mine):
+            return moved
+        place = moved[self.first].copy()
+        place[self.mine] = self.start[self.mine] + self.spread((place - self.start)[self.mine])
+        place = self.stiff(place)
+        for _ in range(3 if body else 0):
+            away, _hit, outward = body.signed(place[self.mine])
+            short = np.clip(gap - away, 0, 0.02)
+            if short.max() < 2e-4:
+                break
+            need = np.zeros(len(self.count))
+            np.maximum.at(need, self.cell, short)
+            wide = np.zeros_like(need)
+            np.maximum.at(wide, self.a, need[self.b] * np.minimum(1, 1.6 * self.share))
+            lift = self.spread(outward * wide[self.cell][:, None], 3)
+            place[self.mine] += lift
+            place = self.stiff(place)
+        result = moved.copy()
+        touched = np.zeros(len(self.start), bool)
+        touched[self.mine] = True
+        touched = touched[self.inverse]
+        result[touched] = place[self.inverse][touched]
+        return result
+
+    def weights(self, table):
+        """The same weights for a whole link, and nearly the same for its neighbours."""
+        if not len(self.mine):
+            return table
+        rows = table[self.first].copy()
+        rows[self.mine] = self.spread(rows[self.mine])
+        for link in self.links():
+            rows[link] = rows[link].mean(0)
+        rows[self.mine] = limit_weights(rows[self.mine])
+        result = table.copy()
+        touched = np.zeros(len(self.start), bool)
+        touched[self.mine] = True
+        touched = touched[self.inverse]
+        result[touched] = rows[self.inverse][touched]
+        return result
+
+
+def lighter(meshes, budget):
+    """Fewer vertices. Small parts such as chain links lose fewer, fabric can spare more."""
+    kept, fabric, small = [], 0, 0
+    for mesh in meshes:
+        co = np.array([v.co for v in mesh.vertices])
+        mesh.calc_loop_triangles()
+        tris = np.array([t.vertices for t in mesh.loop_triangles])
+        parts = SmallParts(co, tris)
+        flags = np.zeros(len(parts.start), bool)
+        flags[parts.mine] = True
+        flags = flags[parts.inverse]
+        kept.append(flags)
+        small += int(flags.sum())
+        fabric += int((~flags).sum())
+    if small:
+        small_ratio = min(1, max(budget - fabric, 0.6 * budget) / small)
+        fabric_ratio = min(1, (budget - small * small_ratio) / fabric) if fabric else 1
+    else:
+        small_ratio, fabric_ratio = 1, budget / fabric
+    out = []
+    for mesh, flags in zip(meshes, kept):
+        pieces = []
+        for which, ratio in ((~flags, fabric_ratio), (flags, small_ratio)):
+            if not which.any():
+                continue
+            piece = mesh.copy()
+            keep_faces(piece, np.array([which[p.vertices[0]] for p in piece.polygons], bool))
+            pieces.append(decimated(piece, ratio) if ratio < 0.999 else piece)
+        if len(pieces) == 2:
+            bm = bmesh.new()
+            for piece in pieces:
+                bm.from_mesh(piece)
+            bm.to_mesh(pieces[0])
+            bm.free()
+            bpy.data.meshes.remove(pieces.pop())
+        bpy.data.meshes.remove(mesh)
+        out.append(pieces[0])
+    return out
+
+
 def calm(rest, moved, tris, body=None):
     """Smooth the movement where it crumpled the fabric. Returns (positions, vertices changed).
 
@@ -1521,7 +1694,8 @@ def refit(rest, tris, figure, target, figure_tris):
         lost = np.clip(gap - distance, -0.015, 0.015)[:, None] * (1 - loose)
         outward = unit(smooth(outward, edges, 6))
         move = move + smooth(outward * lost, edges, 3)
-    return calm(start, start + move, faces, is_now)[0][inverse]
+    moved = calm(start, start + move, faces, is_now)[0]
+    return SmallParts(start, faces).keep(moved, is_now, 0.0003)[inverse]
 
 
 def connected(count, edges):
@@ -1902,6 +2076,7 @@ def add_garment_support(objects, body_collection, offset, presses):
             away, _hit, normal = skin.signed(final)
             final = final + normal * np.maximum(gap - away, 0)[:, None]
     final = cover_tips(final[inverse], tris, body, 0.0005)
+    final = SmallParts(co, tris).keep(final, body, offset)
     for obj, part in zip(objects, parts):
         mesh = obj.data
         if not mesh.shape_keys:
@@ -1957,7 +2132,7 @@ def convert_garments(objects, body_collection, settings):
                          "and send it with the CP77 Send script.")
     total = len(corners)
     if total > settings["budget"]:
-        meshes = [decimated(m, settings["budget"] / total) for m in meshes]
+        meshes = lighter(meshes, settings["budget"])
     if settings["split"]:
         meshes = [part for m in meshes for part in split_by_material(m)]
 
@@ -1987,11 +2162,13 @@ def convert_garments(objects, body_collection, settings):
         pushed, left = push_out(co, tris, body, settings["gap"])
         pushed, _changed = calm(co, pushed, tris, body)
         pushed = cover_tips(pushed, tris, body, settings["gap"])
+        pushed = SmallParts(co, tris).keep(pushed, body, settings["gap"])
         move_garment(parts_made, parts, pushed - co)
         co = pushed
     weights = garment_weights(co, tris, skin, settings["weight_smooth"],
                               80 if settings["weights"] == "AUTO" else 0)
     weights, _changed = settle_weights(co, tris, weights, skin.names, body_collection, skin)
+    weights = SmallParts(co, tris).weights(weights)
     set_weights(parts_made, parts, weights, skin.names)
     return collection, {"before": total, "after": len(co),
                         "parts": len(meshes), "inside": left}
@@ -2290,6 +2467,7 @@ def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
             break
     if after is before:
         return before, before, 0.0
+    best = SmallParts(start, faces).keep(start + best) - start
     move_garment(objects, parts, best[inverse])
     return before, after, float(np.linalg.norm(best, axis=1).max())
 
@@ -2424,6 +2602,7 @@ def make_variant(collection, source_collection, target_collection, label, settin
     delta = (shift[corner] * bary[:, :, None]).sum(1)
     delta = smooth(delta, unique_edges(inverse[tris]), 6)[inverse]
     moved, left = push_out(co + delta, tris, target, settings["gap"], depth=0.04)
+    moved = SmallParts(co, tris).keep(moved, target, settings["gap"])
     move_garment(objects, parts, moved - co)
     if any(o.data.shape_keys for o in objects):
         add_garment_support(objects, target_collection,
@@ -6167,7 +6346,8 @@ def open_item(item, fix, body, key, options, shapes=None):
     garment["cp77_body_key"] = key
     before, after, _moved = pose_test(
         body_meshes(garment), body, options["repair"], options["loosen"])
-    lines = [f"  {info['parts']} submeshes, {info['after']} vertices, "
+    lines = [f"  {info['parts']} submeshes, {info['after']} vertices"
+             f"{' (simplified from %d)' % info['before'] if info['before'] > info['after'] * 1.05 else ''}, "
              f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
              f"(was {sum(before.values())})"]
     if fitted:
@@ -8145,6 +8325,7 @@ class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
         new = garment_weights(co, tris, skin, settings.weight_smooth,
                               80 if settings.weights == "AUTO" else 0)
         new, _changed = settle_weights(co, tris, new, skin.names, source, skin)
+        new = SmallParts(co, tris).weights(new)
         order = {n: k for k, n in enumerate(names)}
         for name in skin.names:
             order.setdefault(name, len(order))
