@@ -26,7 +26,7 @@ Later versions can be installed with the update button in that tab.
 2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
 3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
 4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit. Or let step 5 do that.
-5. **Mod project:** type a mod name and author. Each garment has its own name, file name and slot; the list has every [Equipment-EX](https://github.com/psiberx/cp2077-equipment-ex) slot. Then click one of these:
+5. **Mod project:** type a mod name and author. The prefix is put before the mod, item and store names (`ryb VP` in the game, `ryb_VP` in file names and item IDs); change it to your own. Each garment has its own name, file name and slot; the list has every [Equipment-EX](https://github.com/psiberx/cp2077-equipment-ex) slot. Then click one of these:
 
    - **Export .archive** makes the `.mesh`, `.xbm` and ArchiveXL item files and packs them. The result is in the `packed` folder of the project.
    - **Export and install** also copies the mod to the game.

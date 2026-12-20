@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 7, 0),
+    "version": (4, 7, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -78,7 +78,8 @@ DEFAULTS = {
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
           "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files",
-          "store_name", "store_icon")
+          "store_name", "store_icon", "prefix")
+PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
 
 
@@ -3696,12 +3697,42 @@ def projects_folder(config):
     return Path(config["settings"].get("projects") or output_folder(config) / "WolvenKit projects")
 
 
+def mod_names(saved):
+    """(prefix for files, mod name without prefix, name of the project and the .archive)"""
+    name, prefix = saved.get("mod_name", "").strip(), saved.get("prefix", PREFIX)
+    tag = safe_name(prefix) if re.search("[A-Za-z0-9]", prefix) else ""
+    plain = safe_name(name)
+    if tag and plain.lower().startswith(f"{tag}_".lower()):  # typed by hand
+        plain = plain[len(tag) + 1:]
+    return tag, plain, f"{tag}_{plain}" if tag else plain
+
+
+def with_prefix(saved, text):
+    """Text shown in the game, such as 'ryb VP Red dress'."""
+    prefix = saved.get("prefix", PREFIX).strip()
+    if not prefix or safe_name(text).lower().startswith(safe_name(prefix).lower()):
+        return text
+    return f"{prefix} {text}"
+
+
 def project_root(config):
-    name = config["settings"].get("mod_name", "").strip()
-    folder = projects_folder(config)
-    # A project made in WolvenKit itself may have spaces in its name.
-    known = name and not re.search(r'[\\/:*?"<>|]', name) and any((folder / name).glob("*.cpmodproj"))
-    return folder / (name if known else safe_name(name))
+    folder, name = projects_folder(config), config["settings"].get("mod_name", "").strip()
+    full = mod_names(config["settings"])[2]
+    # Projects from before the prefix, or made in WolvenKit itself, keep their folder.
+    known = [full, safe_name(name)] + ([name] if not re.search(r'[\\/:*?"<>|]', name) else [])
+    return folder / next((n for n in known if n and any((folder / n).glob("*.cpmodproj"))), full)
+
+
+def name_project_file(root, full):
+    """WolvenKit names the .archive after this file, so an older project gets the new name."""
+    files = list(root.glob("*.cpmodproj"))
+    if len(files) != 1 or files[0].stem == full or not (root / "blender" / "made.json").is_file():
+        return
+    text = files[0].read_text(encoding="utf-8-sig")
+    for tag in ("Name", "ModName"):
+        text = re.sub(f"<{tag}>.*?</{tag}>", f"<{tag}>{full}</{tag}>", text, count=1)
+    files[0].write_text(text, encoding="utf-8")
+    files[0].rename(root / f"{full}.cpmodproj")
 
 
 def open_project(config):
@@ -3710,23 +3741,34 @@ def open_project(config):
     name, author = saved.get("mod_name", "").strip(), saved.get("author", "").strip()
     if not re.search("[A-Za-z0-9]", name):
         raise ValueError("Type a mod name first (letters and digits).")
+    tag, plain, full = mod_names(saved)
     root = project_root(config)
     for part in ("archive", "raw", "resources"):
         (root / "source" / part).mkdir(parents=True, exist_ok=True)
+    name_project_file(root, full)
     if not any(root.glob("*.cpmodproj")):
-        tags = {"Name": safe_name(name), "ModName": safe_name(name), "Author": author,
-                "Version": "1.0.0"}
+        tags = {"Name": full, "ModName": full, "Author": author, "Version": "1.0.0"}
         body = "".join(f"  <{tag}>{escape(text)}</{tag}>\n" for tag, text in tags.items())
-        (root / f"{safe_name(name)}.cpmodproj").write_text(
+        (root / f"{full}.cpmodproj").write_text(
             f'<?xml version="1.0" encoding="utf-8"?>\n<CP77Mod>\n{body}</CP77Mod>\n',
             encoding="utf-8")
-    parts = [safe_name(p).lower() for p in (author, name) if re.search("[A-Za-z0-9]", p)]
+    legacy = [safe_name(p).lower() for p in (author, name) if re.search("[A-Za-z0-9]", p)]
+    parts = [tag.lower(), plain.lower()] if tag else legacy
     cli, problem = wolvenkit_cli(saved.get("cli", ""))
-    return {"root": root, "parts": parts, "cli": cli, "problem": problem,
+    return {"root": root, "parts": parts, "tag": tag, "legacy": legacy, "saved": saved,
+            "cli": cli, "problem": problem,
             "appearance": saved.get("appearance", "").strip() or "default",
             "game": game_folder(saved.get("game", "")) if cli else None,
-            "items": saved.get("item_files", True), "meshes": [], "spawn": [], "written": [], "wanted": [], "made": {},
+            "items": saved.get("item_files", True), "meshes": [], "spawn": [], "written": [],
+            "wanted": [], "made": {},
             "notes": [f"No .mesh and .xbm files were made: {problem}"] if problem else []}
+
+
+def earlier_names(project):
+    """The same project with the prefixes it had before, to find files with old names."""
+    used = [{"tag": "", "parts": project["legacy"]}, *read_state(project["root"]).get("ids", ())]
+    return [{**project, **ids} for number, ids in enumerate(used) if ids not in used[:number]
+            and ids != {"tag": project["tag"], "parts": project["parts"]}]
 
 
 def in_project(project, kind, *more):
@@ -4150,46 +4192,146 @@ def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appea
 
 ICON, STORE_ICON = 160, 200  # pixels, the sizes that the game and Virtual Atelier use
 STORE_PICTURE = """
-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
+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
+//+h/7n/gv8CP/9N/xYCTP///////wT/GP/4AwD+//7//f8M///////+/v//////EP///////////////8r///v/Lf////8P
+/////////////w4B////E//+bv///////////v/+////////////////LP///////v////////8o//+P0Gv///////z/Af//
+cLL//////wv//07////6//////////////////8Hsf/O/////1iP//n//v//hv9Oja////5Q///S//////////84////ZUcd
+8gAAIs5JREFUeNrVnQtgU+W9wGPLG8dDLwLzzrk55937bnfbfb8fTU5okyZp0qRJU0ofS1tqI0tbarGUSktLK9An0Aq1Qybo
+FKzARMvzKjJQFBVUwAtjTDd1Op2PTTfv//89zvnOI2lCEwZ/JW2Tc77v+53/4/t/j5Njyki1zM0DmZvyakypriArKysvD16u
+cJCsvKwDdz/4YHpeVl76FQxyNWjj7gclkAfvBpSsKxSEGNVjD0mS2SxJD30uL7UoplRyHHjnccRAkaTH30mpq5hS5xzEqsyy
+EPvKS5lSTKnCyMp7jGFI5H+C8ljq7MuUGqPKynviIcohSbUnT9by3x96Bz/LujJADmCsepw3PecLYY/HMzOH//34E6CtA1cA
+iMo5JPNH4b3H1wFJ+CPZvlLjKqZkY4CAc7DL/9ntFRWeNRvXbfR4bNvHSypXmXs5g6idI3I7qMJms2WuWbeuK9y+7nbFVZJv
+X8kEwUSEO4dZyvkTYmRm2hDlD4Di8az8Uw5XyuPpWcntVUypco7xA5Qjk6FkZm5cF1a7SlJRTEnEYPkIcY6TMgYn2fiHzEx4
+8+RnZftKaq9iSlrIPfCEHHIjD4sYFGXNRvILfHB7RHSVZJGYkm9VOX8KM+8wAEGSsOAqScuKTckJVXc/xq+yefx2GqsEEUEI
+SuF4Mz8eE/ysqy8DENRG1ueoc0jmydQ5DEQBQZQ1Jz87mbg9S/DH7vWmJCTrsnPkTJs3b1eFIQeACJa2xrNr3rxpOZKc4OeN
+mcQ05o5cCLnAASSZxiBdLAoT2YVHThOzlrG6SjwgN7+0bNmyJUteemnJzUuW/M2SJeohoJx4jP/lPCIzPZlRQSiMZyY9cqBV
+Mk7wSTU3Y41LoOqXbk4OCJSGxSHLEv4rlD7p+v9MTxeS9Yc9FbR5kyFTzLRxT/FQsXm66F+Zmc6PzJPpkRV2IcF/Ij09/fpJ
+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
+RU5ErkJggg==
 """
 
 
@@ -4369,31 +4511,55 @@ def write_state(project, config):
     items = {**state.get("items", {}), **project["made"]}
     state = {**{k: saved.get(k, "") for k in ("mod_name", "author", "appearance", "store_name",
                                               "store_icon")},
-             "items": {k: v for k, v in items.items() if item_id(project, k)[1].is_file()
-                       or in_project(project, "raw", k).is_dir()}}
+             "prefix": saved.get("prefix", PREFIX),
+             "ids": [{k: p[k] for k in ("tag", "parts")} for p in (*earlier_names(project), project)],
+             "items": {k: v for k, v in items.items()
+                       if any(item_id(p, k)[1].is_file() or in_project(p, "raw", k).is_dir()
+                              for p in (project, *earlier_names(project)))}}
     path = project["root"] / "blender" / "project.json"
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
     return state
 
 
+def store_places(project):
+    """The script of the store and its folders for .png and .xbm."""
+    name = project["tag"] or project["parts"][0]
+    stem = "_".join([name, *project["parts"][1:]])
+    return (project["root"] / "source" / "resources" / "r6" / "scripts" / name
+            / f"{stem}_atelier.reds",
+            in_project(project, "raw", "store"), in_project(project, "archive", "store"))
+
+
+def remove_store(project):
+    script, raw, folder = store_places(project)
+    for path in (script, folder / "store_icon.inkatlas",
+                 *(where / f"store_icon{size}.{kind}" for size in ("", "_1080p")
+                   for where, kind in ((raw, "png"), (folder, "xbm")))):
+        if path.is_file() and may_write(project, path):
+            path.unlink()
+        clear_folders(path.parent)
+
+
+def clear_folders(folder):
+    """Delete a folder and the ones around it while they are empty."""
+    while folder.is_dir() and folder.name not in (
+            "archive", "raw", "tweaks", "scripts", "resources") and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
 def make_store(project, config, state):
     """A shop with all garments of the mod for Virtual Atelier. Returns report lines."""
     saved = config["settings"]
-    script = (project["root"] / "source" / "resources" / "r6" / "scripts" / project["parts"][0]
-              / f"{'_'.join(project['parts'])}_atelier.reds")
-    raw, folder = in_project(project, "raw", "store"), in_project(project, "archive", "store")
+    for old in earlier_names(project):
+        remove_store(old)
+    script, raw, folder = store_places(project)
     atlas = folder / "store_icon.inkatlas"
     items = [(item_id(project, item)[0], int(info.get("price", 0)))
              for item, info in state["items"].items() if item_id(project, item)[1].is_file()]
     if not saved.get("atelier", DEFAULTS["atelier"]) or not items:
-        for path in (script, atlas, *(where / f"store_icon{size}.{kind}" for size in ("", "_1080p")
-                                      for where, kind in ((raw, "png"), (folder, "xbm")))):
-            if path.is_file() and may_write(project, path):
-                path.unlink()
-        for path in (raw, folder):
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
+        remove_store(project)
         return []
     project["written"], lines = [], []
     pixels, chosen = None, bpy.path.abspath(saved.get("store_icon", "").strip())
@@ -4418,7 +4584,7 @@ def make_store(project, config, state):
             raise ValueError(f"{atlas.name} was not created: {said}")
         shutil.copy2(Path(work) / atlas.name, atlas)
     project["written"].append(atlas)
-    name = (saved.get("store_name", "").strip() or saved.get("mod_name", "").strip())
+    name = with_prefix(saved, saved.get("store_name", "").strip() or saved["mod_name"].strip())
     name = name.replace("\\", "/").replace('"', "'")
     number = "".join(part.capitalize() for part in re.findall("[a-z0-9]+", "_".join(project["parts"])))
     listed = ",\n      ".join(f'"Items.{uid}"' for uid, _price in items)
@@ -4472,9 +4638,14 @@ def mark_made(project, paths):
 def item_id(project, item):
     """Name of the item in the game and its two text files."""
     # 'maskini_top' already contains the mod name, so it is not repeated
-    uid = "_".join([*(p for p in project["parts"] if not item.startswith(p)), item])
+    tag, parts = project["tag"], project["parts"]
+    if tag:
+        item = item.removeprefix(f"{parts[0]}_")
+        uid = "_".join([tag, *(p for p in parts[1:] if not item.startswith(p)), item])
+    else:
+        uid = "_".join([*(p for p in parts if not item.startswith(p)), item])
     folder = project["root"] / "source" / "resources"
-    return (uid, folder / "r6" / "tweaks" / project["parts"][0] / f"{uid}.yaml",
+    return (uid, folder / "r6" / "tweaks" / (tag or parts[0]) / f"{uid}.yaml",
             folder / f"{uid}.archive.xl")
 
 
@@ -4495,9 +4666,9 @@ def sweep(project, item, wanted=()):
         del known[key]
     made.write_text(json.dumps(known, indent=1), encoding="utf-8")
     for folder in folders:
-        for path in (folder / "textures", folder):
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
+        clear_folders(folder / "textures")
+        clear_folders(folder)
+    clear_folders(item_id(project, item)[1].parent)
 
 
 def make_item(project, item, title, slot, meshes):
@@ -4506,6 +4677,7 @@ def make_item(project, item, title, slot, meshes):
     base, source = AREAS[area]
     folder = in_project(project, "archive", item)
     uid, yaml, xl = item_id(project, item)
+    key_name, title = uid.lower(), with_prefix(project["saved"], title)
     files = {"root": f"{item}_root.ent", "app": f"{item}.app", "entity": f"{item}_mesh.ent",
              "factory": f"{item}_factory.csv", "texts": f"{item}_texts.json",
              "icon": f"{item}_icon.inkatlas"}
@@ -4530,7 +4702,7 @@ def make_item(project, item, title, slot, meshes):
         if not all(path.is_file() for path in texts):
             raise ValueError(f"The game files could not be opened: {said}")
         data = item_data(*(json.loads(p.read_text(encoding="utf-8-sig")) for p in texts),
-                         paths, uid, title, prefix, mesh, dynamic, project["appearance"],
+                         paths, key_name, title, prefix, mesh, dynamic, project["appearance"],
                          atlas_chunk(project, folder, f"{item}_icon", "icon", ICON))
         project["header"] = data["root"]["Header"]
         out = work / "out"
@@ -4547,10 +4719,10 @@ def make_item(project, item, title, slot, meshes):
         files["yaml"], files["xl"] = yaml, xl
         (out / files["yaml"].name).write_text(f"""Items.{uid}:
   $base: Items.Generic{base}Clothing
-  entityName: {uid}_factory
-  appearanceName: {uid}_!{project["appearance"]}
-  displayName: LocKey#{uid}_name
-  localizedDescription: LocKey#{uid}_text
+  entityName: {key_name}_factory
+  appearanceName: {key_name}_!{project["appearance"]}
+  displayName: LocKey#{key_name}_name
+  localizedDescription: LocKey#{key_name}_text
   icon:
     atlasResourcePath: {paths["icon"]}
     atlasPartName: icon
@@ -4733,9 +4905,12 @@ def finish_item(garment, body, config, folder, project=None):
     if project and good:
         mark_made(project, project["written"])
         sweep(project, name, {*project["written"], *project["wanted"]})
+        for older in earlier_names(project):
+            sweep(older, name)
         root, _bar, old = garment.get("cp77_built", "").rpartition("|")
         if root == str(project["root"]) and old != name and old not in project["names"]:
-            sweep(project, old)
+            for place in (project, *earlier_names(project)):
+                sweep(place, old)
             lines.append(f"  renamed: the files of '{old}' were removed")
         garment["cp77_built"] = f"{project['root']}|{name}"
         project["made"][name] = {
@@ -4928,7 +5103,11 @@ def adopt_project(root):
     if root.parent != projects_folder(read_config()):
         settings.projects = str(root.parent)
     name = state.get("mod_name", "")
-    settings.mod_name = name if safe_name(name) == root.name else root.name
+    if "prefix" in state:
+        settings.prefix = state["prefix"]
+    names = mod_names({"mod_name": name or root.name, "prefix": settings.prefix})
+    known = root.name in (safe_name(name), names[2])
+    settings.mod_name = name if name and known else names[1] if known else root.name
     settings.author = state.get("author", author)
     settings.store_name = state.get("store_name", "")
     for key in ("appearance", "store_icon"):
@@ -5332,10 +5511,15 @@ def saved_props():
         "output": StringProperty(
             name="Output folder", subtype="DIR_PATH",
             description="Empty = Documents/CP77 Clothing"),
+        "prefix": StringProperty(
+            name="Prefix", default=PREFIX,
+            description="Put before the name of the mod, the items and the store. File names "
+                        "and item IDs use _ instead of spaces"),
         "mod_name": StringProperty(
-            name="Mod name", description="Name of the WolvenKit project and of its folder"),
+            name="Mod name", description="Name of the mod, without the prefix"),
         "author": StringProperty(
-            name="Author", description="First folder inside the mod, so mods never overlap"),
+            name="Author", description="Written in the project. Without a prefix it is also the "
+                                       "first folder inside the mod"),
         "appearance": StringProperty(
             name="Appearance", default="default",
             description="Appearance name in the .mesh; must match the one in your item files"),
@@ -6152,7 +6336,7 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
                 config_folder() / "autosave.blend").is_file():
             layout.operator("cp77bridge.open_project", text="Recover unsaved clothing",
                             icon="RECOVER_LAST").recover = True
-        for name in ("mod_name", "author"):
+        for name in ("prefix", "mod_name", "author"):
             layout.prop(s, name)
         garments = [c for c in bpy.data.collections if c.get("cp77_auto") and not c.hide_viewport]
         for garment in garments:
