@@ -7,6 +7,8 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 - Weight painting, pose tests and cloth bones for skirts and dresses
 - Exports `.glb` files for WolvenKit with GarmentSupport and textures
 - Builds and installs a complete ArchiveXL item mod through WolvenKit.CLI
+- Makes inventory icons and a Virtual Atelier store
+- Opens its WolvenKit projects again, also when the `.blend` file was never saved
 
 Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
 
@@ -31,9 +33,15 @@ Later versions can be installed with the update button in that tab.
 
    Textures come from the Principled BSDF of each material. Pictures are used as they are; anything else, such as noise, mixes, mapping or bump, is baked to a texture first.
 
+   **Icons and store:** every garment gets an inventory icon, rendered by Blender or from your own picture. The mod also gets a store for [Virtual Atelier](https://www.nexusmods.com/cyberpunk2077/mods/2987) with a name, an icon and prices. Without Virtual Atelier the game ignores that file.
+
+   **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Below**.
+
+   **Open project** opens the `.cpmodproj` of an earlier mod. It uses the last safety copy, which is saved every two minutes and when Blender closes. If there is none, the clothing is rebuilt from the project's meshes and textures.
+
    This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
-   The file formats follow WolvenKit's source code. This step has not been tested with the real WolvenKit.CLI or in the game yet. Items are for female V, and cloth physics still has to be added by hand.
+   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons and the store have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.
 

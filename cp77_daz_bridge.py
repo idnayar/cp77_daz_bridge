@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (4, 6, 1),
+    "version": (4, 7, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -28,6 +28,7 @@ bl_info = {
 }
 
 import ast
+import base64
 import datetime
 import gzip
 import hashlib
@@ -45,7 +46,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote, unquote
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 import bmesh
 import bpy
@@ -72,11 +73,12 @@ DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
-    "all_bodies": False,
+    "all_bodies": False, "atelier": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game",
-          "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files")
+          "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files",
+          "store_name", "store_icon")
 HOME = Path.home()
 
 
@@ -1831,11 +1833,46 @@ def squeezed_body(collection):
     return Surface(co, tris), np.concatenate(shifts)[weld(co)[0]]
 
 
+def opacity_of(obj):
+    """Opacity of the fabric around every vertex, 0 to 1. Lace counts as see-through."""
+    mesh, count = obj.data, 64
+    found = np.ones(len(mesh.vertices))
+    corner, uv = np.empty(len(mesh.loops), int), np.zeros(len(mesh.loops) * 2, np.float32)
+    mesh.loops.foreach_get("vertex_index", corner)
+    if mesh.uv_layers.active:
+        mesh.uv_layers.active.uv.foreach_get("vector", uv)
+    column, row = ((uv.reshape(-1, 2) % 1) * count).astype(int).clip(0, count - 1).T
+    slot = np.zeros(len(mesh.polygons), int)
+    mesh.polygons.foreach_get("material_index", slot)
+    slot = np.repeat(slot, [p.loop_total for p in mesh.polygons])
+    for number, material in enumerate(mesh.materials):
+        shader = principled(material) if material else None
+        if not shader:
+            continue
+        alpha, here = shader.inputs["Alpha"], slot == number
+        value = np.full(here.sum(), alpha.default_value)
+        if alpha.links:
+            picture = material_textures(material).get("Opacity")
+            pixels = read_picture(picture, 512) if picture else None
+            if pixels is None:
+                value[:] = 0  # made with nodes: it is there to be see-through
+            else:
+                high, wide = pixels.shape[0] // count, pixels.shape[1] // count
+                if not high or not wide:
+                    value[:] = pixels[..., 0].mean()
+                else:
+                    mean = pixels[..., 0].reshape(count, high, count, wide).mean((1, 3))
+                    value = mean[row[here], column[here]]
+        np.minimum.at(found, corner[here], value)
+    return found
+
+
 def add_garment_support(objects, body_collection, offset, presses):
     """Create the GarmentSupport shape key and its colour attributes.
 
-    The garment shrinks onto the body that is ALREADY squeezed, because bodies like Angel
-    shrink at the chest too. A small gap between layers keeps their order.
+    The shape key is the garment while other clothing is worn over it. It stays outside the
+    skin, and also outside the skin that is squeezed itself, because bodies like Angel shrink
+    at the chest. 'presses': AUTO (not under see-through fabric), ON or OFF.
     """
     body, shift = squeezed_body(body_collection)
     co, tris, parts = pack(objects)
@@ -1851,10 +1888,13 @@ def add_garment_support(objects, body_collection, offset, presses):
     squeezed.co, squeezed.tris = body.co + shift, body.tris
     squeezed.refresh()
     final = start + moved
+    # Closer than this, skin shows through between the vertices and when V moves.
+    keep = np.minimum(np.maximum(body.signed(start)[0], offset), max(offset, 0.0015))
     for _ in range(3):
-        away, _hit, normal = squeezed.signed(final)
-        final = final + normal * np.maximum(offset - away, 0)[:, None]
-    final = final[inverse]
+        for skin, gap in ((squeezed, offset), (body, keep)):
+            away, _hit, normal = skin.signed(final)
+            final = final + normal * np.maximum(gap - away, 0)[:, None]
+    final = cover_tips(final[inverse], tris, body, 0.0005)
     for obj, part in zip(objects, parts):
         mesh = obj.data
         if not mesh.shape_keys:
@@ -1868,16 +1908,22 @@ def add_garment_support(objects, body_collection, offset, presses):
         key.data.foreach_set("co", local.astype(np.float32).ravel())
         key.value = 0
         red, black = (1.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)
+        # Red in the cap: this part does not press on the layers below.
+        if presses == "AUTO":
+            cap = np.where(opacity_of(obj)[:, None] < 0.9, red, black)
+        else:
+            cap = black if presses == "ON" else red
         for name, kind, domain, color in (
             ("Color", "BYTE_COLOR", "CORNER", black),
             ("_GARMENTSUPPORTWEIGHT", "FLOAT_COLOR", "POINT", red),
-            ("_GARMENTSUPPORTCAP", "FLOAT_COLOR", "POINT", black if presses else red),
+            ("_GARMENTSUPPORTCAP", "FLOAT_COLOR", "POINT", cap),
         ):
             layer = mesh.color_attributes.get(name)
             if layer:
                 mesh.color_attributes.remove(layer)
             layer = mesh.color_attributes.new(name, kind, domain)
-            layer.data.foreach_set("color", np.tile(color, len(layer.data)))
+            color = np.broadcast_to(np.array(color, np.float32), (len(layer.data), 4))
+            layer.data.foreach_set("color", np.ascontiguousarray(color).ravel())
         mesh.update()
 
 
@@ -2333,6 +2379,11 @@ def light_body(surface, limit=16000):
     return co, tris
 
 
+def presses_of(garment, settings):
+    chosen = getattr(garment, "cp77_press", "AUTO")
+    return chosen if chosen != "AUTO" or settings["presses"] else "OFF"
+
+
 def make_variant(collection, source_collection, target_collection, label, settings):
     """Copy a Cyberpunk garment and refit it from one V body to another."""
     target = Surface(*body_geometry(target_collection))
@@ -2368,7 +2419,7 @@ def make_variant(collection, source_collection, target_collection, label, settin
     move_garment(objects, parts, moved - co)
     if any(o.data.shape_keys for o in objects):
         add_garment_support(objects, target_collection,
-                            settings["support_offset"], settings["presses"])
+                            settings["support_offset"], presses_of(collection, settings))
     return new, left
 
 
@@ -3645,13 +3696,21 @@ def projects_folder(config):
     return Path(config["settings"].get("projects") or output_folder(config) / "WolvenKit projects")
 
 
+def project_root(config):
+    name = config["settings"].get("mod_name", "").strip()
+    folder = projects_folder(config)
+    # A project made in WolvenKit itself may have spaces in its name.
+    known = name and not re.search(r'[\\/:*?"<>|]', name) and any((folder / name).glob("*.cpmodproj"))
+    return folder / (name if known else safe_name(name))
+
+
 def open_project(config):
     """Create the project folders, or add to a project that already exists."""
     saved = config["settings"]
     name, author = saved.get("mod_name", "").strip(), saved.get("author", "").strip()
     if not re.search("[A-Za-z0-9]", name):
         raise ValueError("Type a mod name first (letters and digits).")
-    root = projects_folder(config) / safe_name(name)
+    root = project_root(config)
     for part in ("archive", "raw", "resources"):
         (root / "source" / part).mkdir(parents=True, exist_ok=True)
     if not any(root.glob("*.cpmodproj")):
@@ -3666,7 +3725,7 @@ def open_project(config):
     return {"root": root, "parts": parts, "cli": cli, "problem": problem,
             "appearance": saved.get("appearance", "").strip() or "default",
             "game": game_folder(saved.get("game", "")) if cli else None,
-            "items": saved.get("item_files", True), "meshes": [], "spawn": [], "written": [], "wanted": [],
+            "items": saved.get("item_files", True), "meshes": [], "spawn": [], "written": [], "wanted": [], "made": {},
             "notes": [f"No .mesh and .xbm files were made: {problem}"] if problem else []}
 
 
@@ -3751,6 +3810,29 @@ def bake_material(project, material, objects, folder, name, size, lines):
     return {"files": files, "masked": masked}
 
 
+def make_xbm(project, paths, kind, target, **more):
+    """.png -> .xbm. 'kind' = texture group, format, compression, sRGB. Returns warnings."""
+    group, form, packing, gamma = kind
+    target.mkdir(parents=True, exist_ok=True)
+    lines = []
+    with tempfile.TemporaryDirectory(prefix="cp77_xbm_") as work:
+        _failed, said = run_cli(
+            project["cli"], "import", *paths, "-o", work, XbmImportArgs__TextureGroup=group,
+            XbmImportArgs__RawFormat=form, XbmImportArgs__Compression=packing,
+            XbmImportArgs__IsGamma=gamma, **more)
+        for path in paths:
+            made = Path(work) / f"{path.stem}.xbm"
+            if not made.is_file():
+                raise ValueError(f"{made.name} was not created: {said}")
+            # WolvenKit stores the names of the settings inside the file.
+            if group != "TEXG_Generic_Color" and group.encode() not in made.read_bytes():
+                lines.append(f"  Warning: {made.name} was not imported as {group}. "
+                             "Import it again in WolvenKit.")
+            shutil.copy2(made, target / made.name)
+            project["written"].append(target / made.name)
+    return lines
+
+
 def import_textures(project, item, materials):
     """.png -> .xbm with the settings that WolvenKit itself picks for each kind of texture."""
     target, lines = in_project(project, "archive", item, "textures"), []
@@ -3759,22 +3841,8 @@ def import_textures(project, item, materials):
     for material in materials:
         for channel, path in material["files"].items():
             groups.setdefault(MOD_TEXTURES[channel][1:], []).append(path)
-    with tempfile.TemporaryDirectory(prefix="cp77_xbm_") as work:
-        for (group, form, packing, gamma), paths in groups.items():
-            _failed, said = run_cli(
-                project["cli"], "import", *paths, "-o", work, XbmImportArgs__TextureGroup=group,
-                XbmImportArgs__RawFormat=form, XbmImportArgs__Compression=packing,
-                XbmImportArgs__IsGamma=gamma)
-            for path in paths:
-                made = Path(work) / f"{path.stem}.xbm"
-                if not made.is_file():
-                    raise ValueError(f"{made.name} was not created: {said}")
-                # WolvenKit stores the names of the settings inside the file.
-                if group != "TEXG_Generic_Color" and group.encode() not in made.read_bytes():
-                    lines.append(f"  Warning: {made.name} was not imported as {group}. "
-                                 "Import it again in WolvenKit.")
-                shutil.copy2(made, target / made.name)
-                project["written"].append(target / made.name)
+    for kind, paths in groups.items():
+        lines += make_xbm(project, paths, kind, target)
     lines.append(f"  {sum(map(len, groups.values()))} .xbm files")
     return lines
 
@@ -4025,7 +4093,8 @@ def set_tags(data, tags):
     schema["visualTags"] = {"$type": "redTagList", "tags": [cname(tag) for tag in tags]}
 
 
-def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appearance):
+def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appearance,
+              atlas=None):
     """Fill the five item files. The first three start as copies of game files."""
     main = root["Data"]["RootChunk"]
     main["appearances"] = [{
@@ -4071,7 +4140,315 @@ def item_data(root, app, entity, paths, uid, title, prefix, mesh, dynamic, appea
             {"$type": "localizationPersistenceOnScreenEntry", "femaleVariant": text,
              "maleVariant": "", "primaryKey": "0", "secondaryKey": f"{uid}_{key}"}
             for key, text in (("name", title), ("text", title))]}}})
-    return {"root": root, "app": app, "entity": entity, "factory": factory, "texts": texts}
+    made = {"root": root, "app": app, "entity": entity, "factory": factory, "texts": texts}
+    if atlas:
+        made["icon"] = new_file(atlas)
+    return made
+
+
+# ---------------------------------------------------------- icons and Virtual Atelier
+
+ICON, STORE_ICON = 160, 200  # pixels, the sizes that the game and Virtual Atelier use
+STORE_PICTURE = """
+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
+"""
+
+
+def fit_icon(path, size):
+    """Any picture -> a square icon with a transparent border, as pixels."""
+    try:
+        image = bpy.data.images.load(str(path))
+    except RuntimeError:
+        raise ValueError(f"{Path(path).name} is not a picture.") from None
+    try:
+        if not all(image.size):
+            raise ValueError(f"{Path(path).name} is not a picture.")
+        big = size * 4
+        scale = big / max(image.size)
+        wide, high = (max(1, round(side * scale)) for side in image.size)
+        image.scale(wide, high)
+        pixels = np.empty(wide * high * 4, dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+        pixels = pixels.reshape(high, wide, 4)
+        if image.is_float:
+            pixels[..., :3] = srgb(pixels[..., :3])
+    finally:
+        bpy.data.images.remove(image)
+    square = np.zeros((big, big, 4), dtype=np.float32)
+    top, left = (big - high) // 2, (big - wide) // 2
+    square[top:top + high, left:left + wide] = pixels
+    return half_icon(square, 4)
+
+
+def half_icon(pixels, step=2):
+    """Smaller version; clear pixels do not darken the edges."""
+    size = len(pixels) // step
+    pixels = pixels.copy()
+    pixels[..., :3] *= pixels[..., 3:]
+    pixels = pixels.reshape(size, step, size, step, 4).mean((1, 3))
+    pixels[..., :3] /= np.maximum(pixels[..., 3:], 1e-4)
+    return pixels
+
+
+def render_icon(objects, body, path, back=False):
+    """Picture of a garment alone, from the front and slightly from above."""
+    scene, folder = bpy.data.scenes.new("cp77_icon"), path.parent
+    world, camera = bpy.data.worlds.new("cp77_icon"), bpy.data.cameras.new("cp77_icon")
+    lights, meshes, made = [], [], []
+
+    def put(name, data, matrix=None):
+        made.append(bpy.data.objects.new(name, data))
+        if matrix is not None:
+            made[-1].matrix_world = matrix
+        scene.collection.objects.link(made[-1])
+        return made[-1]
+
+    try:
+        corners = []
+        for obj in objects:  # copies without rig and shape keys: the garment at rest
+            copy = put("cp77_icon", obj.data.copy(), obj.matrix_world)
+            copy.shape_key_clear()
+            meshes.append(copy.data)
+            co = np.empty(len(copy.data.vertices) * 3, np.float32)
+            copy.data.vertices.foreach_get("co", co)
+            matrix = np.array(obj.matrix_world)
+            corners.append(co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])
+        corners = np.concatenate(corners)
+        forward = np.array([0.0, -1, 0]) @ facing_turn(cyberpunk_joints(body))
+        if back:
+            forward = -forward
+        turned = Matrix.Rotation(np.radians(22), 3, "Z") @ Vector(forward)
+        eye = (turned + Vector((0, 0, 0.18))).normalized()
+        view = eye.to_track_quat("Z", "Y").to_matrix()
+        flat = corners @ np.array(view)
+        low, high = flat.min(0), flat.max(0)
+        camera.type, camera.ortho_scale = "ORTHO", float(max(high[:2] - low[:2])) * 1.06
+        camera.clip_end = 20
+        middle = np.array([*(low + high)[:2] / 2, high[2] + 2])
+        scene.camera = put("cp77_icon", camera, Matrix.LocRotScale(
+            Vector(np.array(view) @ middle), view, None))
+        for (x, y, z), power in (((-0.8, 0.9, 1), 3.2), ((1, 0.2, 0.7), 1.2), ((0.6, 0.8, -0.9), 2.5)):
+            light = bpy.data.lights.new("cp77_icon", "SUN")
+            light.energy, light.angle = power, 0.35
+            lights.append(light)
+            way = view @ Vector((x, y, z))
+            put("cp77_icon", light, way.to_track_quat("Z", "Y").to_matrix().to_4x4())
+        scene.world = world
+        world.use_nodes = True
+        shade = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None)
+        if shade:
+            shade.inputs["Color"].default_value = (1, 1, 1, 1)
+            shade.inputs["Strength"].default_value = 0.45
+        render = scene.render
+        render.engine, render.film_transparent = "CYCLES", True
+        scene.cycles.samples, scene.cycles.device = 24, "CPU"
+        scene.cycles.use_denoising, scene.cycles.transparent_max_bounces = False, 24
+        scene.view_settings.view_transform = "Standard"
+        render.resolution_x = render.resolution_y = ICON * 4
+        render.resolution_percentage = 100
+        render.use_compositing = render.use_sequencer = False
+        render.image_settings.file_format = "PNG"
+        render.image_settings.color_mode = "RGBA"
+        render.filepath, render.use_file_extension = str(folder / path.name), False
+        bpy.ops.render.render(write_still=True, scene=scene.name)
+    finally:
+        for obj in made:
+            bpy.data.objects.remove(obj)
+        for mesh in meshes:
+            bpy.data.meshes.remove(mesh)
+        for light in lights:
+            bpy.data.lights.remove(light)
+        bpy.data.cameras.remove(camera)
+        bpy.data.worlds.remove(world)
+        bpy.data.scenes.remove(scene)
+
+
+def save_icon(project, pixels, raw, target, name):
+    """Write an icon as .png and .xbm, for 4K and for 1080p. Returns warnings."""
+    raw.mkdir(parents=True, exist_ok=True)
+    paths = [raw / f"{name}.png", raw / f"{name}_1080p.png"]
+    for path, picture in zip(paths, (pixels, half_icon(pixels))):
+        write_picture(picture, path, True)
+        project["written"].append(path)
+    return make_xbm(
+        project, paths, ("TEXG_Generic_UI", "TRF_TrueColor", "TCM_QualityColor", "true"), target,
+        XbmImportArgs__GenerateMipMaps="false", XbmImportArgs__IsStreamable="false",
+        XbmImportArgs__PremultiplyAlpha="true")
+
+
+def atlas_chunk(project, folder, name, part, size):
+    """Contents of an .inkatlas with one icon that fills the texture."""
+    def slot(suffix, size):
+        return {"$type": "inkTextureSlot", "parts": [{
+            "$type": "inkTextureAtlasMapper",
+            "clippingRectInPixels": {
+                "$type": "Rect", "bottom": size, "left": 0, "right": size, "top": 0},
+            "clippingRectInUVCoords": {
+                "$type": "RectF", "Bottom": 1, "Left": 0, "Right": 1, "Top": 0},
+            "partName": cname(part)}], "slices": [],
+            "texture": {**resource(game_path(project, folder / f"{name}{suffix}.xbm")),
+                        "Flags": "Soft"}}
+
+    return {"$type": "inkTextureAtlas", "activeTexture": "StaticTexture",
+            "isSingleTextureMode": 1, "parts": [], "slices": [],
+            "slots": {"Elements": [slot("", size), slot("_1080p", size // 2)]},
+            "textureResolution": "UltraHD_3840_2160"}
+
+
+def garment_icon(project, garment, objects, body, item, slot):
+    """Icon of one garment: the chosen picture, else a render. Returns report lines."""
+    chosen, lines = bpy.path.abspath(garment.cp77_icon.strip()), []
+    pixels = None
+    if chosen:
+        try:
+            pixels, source = fit_icon(chosen, ICON), Path(chosen).name
+        except ValueError as error:
+            lines.append(f"  Warning: the icon is rendered instead: {error}")
+    if pixels is None:
+        with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
+            picture = Path(work) / "icon.png"
+            render_icon(objects, body, picture, back=slot == "Back")
+            pixels, source = fit_icon(picture, ICON), "rendered"
+    lines += save_icon(project, pixels, in_project(project, "raw", item),
+                       in_project(project, "archive", item), f"{item}_icon")
+    return [*lines, f"  icon: {source}"]
+
+
+def read_state(root):
+    """What the add-on remembers about a project: its names, store and garments."""
+    path = Path(root) / "blender" / "project.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_state(project, config):
+    """Remember the garments, including those of earlier exports that still exist."""
+    saved = config["settings"]
+    state = read_state(project["root"])
+    items = {**state.get("items", {}), **project["made"]}
+    state = {**{k: saved.get(k, "") for k in ("mod_name", "author", "appearance", "store_name",
+                                              "store_icon")},
+             "items": {k: v for k, v in items.items() if item_id(project, k)[1].is_file()
+                       or in_project(project, "raw", k).is_dir()}}
+    path = project["root"] / "blender" / "project.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
+    return state
+
+
+def make_store(project, config, state):
+    """A shop with all garments of the mod for Virtual Atelier. Returns report lines."""
+    saved = config["settings"]
+    script = (project["root"] / "source" / "resources" / "r6" / "scripts" / project["parts"][0]
+              / f"{'_'.join(project['parts'])}_atelier.reds")
+    raw, folder = in_project(project, "raw", "store"), in_project(project, "archive", "store")
+    atlas = folder / "store_icon.inkatlas"
+    items = [(item_id(project, item)[0], int(info.get("price", 0)))
+             for item, info in state["items"].items() if item_id(project, item)[1].is_file()]
+    if not saved.get("atelier", DEFAULTS["atelier"]) or not items:
+        for path in (script, atlas, *(where / f"store_icon{size}.{kind}" for size in ("", "_1080p")
+                                      for where, kind in ((raw, "png"), (folder, "xbm")))):
+            if path.is_file() and may_write(project, path):
+                path.unlink()
+        for path in (raw, folder):
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+        return []
+    project["written"], lines = [], []
+    pixels, chosen = None, bpy.path.abspath(saved.get("store_icon", "").strip())
+    if chosen:
+        try:
+            pixels = fit_icon(chosen, STORE_ICON)
+        except ValueError as error:
+            lines.append(f"  Warning: the standard store icon is used: {error}")
+    if pixels is None:
+        with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
+            picture = Path(work) / "store.png"
+            picture.write_bytes(base64.b64decode(STORE_PICTURE))
+            pixels = fit_icon(picture, STORE_ICON)
+    lines += save_icon(project, pixels, raw, folder, "store_icon")
+    with tempfile.TemporaryDirectory(prefix="cp77_store_") as work:
+        text = Path(work) / f"{atlas.name}.json"
+        text.write_text(json.dumps({"Header": project["header"], "Data": {
+            "Version": 195, "BuildVersion": 0, "EmbeddedFiles": [], "RootChunk": atlas_chunk(
+                project, folder, "store_icon", "slot_01", STORE_ICON)}}), encoding="utf-8")
+        _failed, said = run_cli(project["cli"], "convert", "deserialize", text, "-o", work)
+        if not (Path(work) / atlas.name).is_file():
+            raise ValueError(f"{atlas.name} was not created: {said}")
+        shutil.copy2(Path(work) / atlas.name, atlas)
+    project["written"].append(atlas)
+    name = (saved.get("store_name", "").strip() or saved.get("mod_name", "").strip())
+    name = name.replace("\\", "/").replace('"', "'")
+    number = "".join(part.capitalize() for part in re.findall("[a-z0-9]+", "_".join(project["parts"])))
+    listed = ",\n      ".join(f'"Items.{uid}"' for uid, _price in items)
+    prices = ", ".join(str(price) for _uid, price in items)
+    quality = ", ".join(['"Legendary"'] * len(items))
+    made = f'''// Made by CP77 DAZ Bridge. Without Virtual Atelier this file does nothing.
+@if(ModuleExists("VirtualAtelier.Systems"))
+@addMethod(gameuiInGameMenuGameController)
+protected cb func Register{number}Store(event: ref<VirtualShopRegistration>) -> Bool {{
+  event.AddStore(
+    n"{number}",
+    "{name}",
+    [
+      {listed}
+    ],
+    [{prices}],
+    r"{game_path(project, atlas).replace(chr(92), "/")}",
+    n"slot_01",
+    [{quality}]
+  );
+}}
+'''
+    if may_write(project, script):
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(made, encoding="utf-8")
+        project["written"].append(script)
+    else:
+        lines.append(f"  kept your own changes in {script.name}")
+    mark_made(project, project["written"])
+    return ["", f"Virtual Atelier store '{name}', {len(items)} items", *lines]
 
 
 def may_write(project, path):
@@ -4130,7 +4507,8 @@ def make_item(project, item, title, slot, meshes):
     folder = in_project(project, "archive", item)
     uid, yaml, xl = item_id(project, item)
     files = {"root": f"{item}_root.ent", "app": f"{item}.app", "entity": f"{item}_mesh.ent",
-             "factory": f"{item}_factory.csv", "texts": f"{item}_texts.json"}
+             "factory": f"{item}_factory.csv", "texts": f"{item}_texts.json",
+             "icon": f"{item}_icon.inkatlas"}
     files = {key: folder / name for key, name in files.items()}
     paths = {key: game_path(project, path) for key, path in files.items()}
     # Several bodies: ArchiveXL picks the file, and falls back to base_body.
@@ -4152,7 +4530,9 @@ def make_item(project, item, title, slot, meshes):
         if not all(path.is_file() for path in texts):
             raise ValueError(f"The game files could not be opened: {said}")
         data = item_data(*(json.loads(p.read_text(encoding="utf-8-sig")) for p in texts),
-                         paths, uid, title, prefix, mesh, dynamic, project["appearance"])
+                         paths, uid, title, prefix, mesh, dynamic, project["appearance"],
+                         atlas_chunk(project, folder, f"{item}_icon", "icon", ICON))
+        project["header"] = data["root"]["Header"]
         out = work / "out"
         out.mkdir()
         for key, content in data.items():
@@ -4171,6 +4551,9 @@ def make_item(project, item, title, slot, meshes):
   appearanceName: {uid}_!{project["appearance"]}
   displayName: LocKey#{uid}_name
   localizedDescription: LocKey#{uid}_text
+  icon:
+    atlasResourcePath: {paths["icon"]}
+    atlasPartName: icon
   quality: Quality.Legendary
   appearanceSuffixes: []
   statModifiers:
@@ -4272,7 +4655,8 @@ def finish_item(garment, body, config, folder, project=None):
     if filled:
         lines.append(f"  {filled} vertices without weights were filled from neighbours")
     if options["support"]:
-        add_garment_support(objects, body, options["support_offset"], options["presses"])
+        add_garment_support(objects, body, options["support_offset"],
+                            presses_of(garment, options))
     for number, part in enumerate(objects):
         slots = part.data.materials
         material = slots[0].get("cp77_name", slots[0].name) if slots and slots[0] else "-"
@@ -4340,6 +4724,7 @@ def finish_item(garment, body, config, folder, project=None):
                      "_mesh.ent file in WolvenKit")
     if project and good and project["cli"] and project["items"]:
         try:
+            lines += garment_icon(project, garment, objects, body, name, slot)
             lines += make_item(project, name, title, slot, project["meshes"])
         except FileNotFoundError as error:  # no game folder: the meshes are still useful
             project["notes"].append(str(error))
@@ -4353,6 +4738,10 @@ def finish_item(garment, body, config, folder, project=None):
             sweep(project, old)
             lines.append(f"  renamed: the files of '{old}' were removed")
         garment["cp77_built"] = f"{project['root']}|{name}"
+        project["made"][name] = {
+            "title": title, "slot": slot, "price": garment.cp77_price, "icon": garment.cp77_icon,
+            "press": garment.cp77_press, "code": profile["code"], "materials": chunks,
+            "drape": bool(garment.get("cp77_drape"))}
     return lines, good
 
 
@@ -4463,6 +4852,242 @@ def run_job(job):
     return folder, done, failed
 
 
+# ------------------------------------------------------- safety copies, open a project
+
+BACKUP = {"changed": False, "project": None}
+BACKUP_SECONDS = 120
+
+
+def my_garments():
+    if not bpy.data:  # Blender is already closing
+        return []
+    return [c for c in bpy.data.collections if c.get("cp77_auto") and body_meshes(c)]
+
+
+def backup_file():
+    """The project's folder once the clothing was exported, before that the config folder."""
+    root = project_root(read_config())
+    ours = any(c.get("cp77_built", "").rpartition("|")[0] == str(root) for c in my_garments())
+    if ours and root.is_dir():
+        (root / "blender").mkdir(exist_ok=True)
+        return root / "blender" / "autosave.blend"
+    return config_folder() / "autosave.blend"
+
+
+def keep_copy():
+    """Save a copy of the scene, so nothing is lost when Blender closes or crashes."""
+    if not BACKUP["changed"] or not my_garments():
+        return None
+    try:
+        path = backup_file()
+        fresh = path.with_name("autosave_new.blend")  # a crash never leaves half a file
+        bpy.ops.wm.save_as_mainfile(filepath=str(fresh), copy=True, check_existing=False)
+        os.replace(fresh, path)
+        BACKUP["changed"] = False
+        return path
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"[CP77] Safety copy not saved: {error}")
+        return None
+
+
+@bpy.app.handlers.persistent
+def note_change(*_args):
+    BACKUP["changed"] = True
+
+
+@bpy.app.handlers.persistent
+def before_leaving(*_args):
+    keep_copy()
+
+
+def backup_timer():
+    if bpy.app.is_job_running("RENDER") or any(
+            window.modal_operators for window in bpy.context.window_manager.windows):
+        return 10  # not in the middle of a brush stroke
+    keep_copy()
+    return BACKUP_SECONDS
+
+
+def load_blend(path):
+    try:
+        return "FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+    except RuntimeError as error:
+        print(f"[CP77] {path.name} could not be opened: {error}")
+        return False
+
+
+def adopt_project(root):
+    """Point the panel at this project, so the next export goes back into it."""
+    settings, state = bpy.context.scene.cp77_bridge, read_state(root)
+    try:
+        text = next(root.glob("*.cpmodproj")).read_text(encoding="utf-8-sig")
+        author = re.search("<Author>(.*?)</Author>", text, re.S)
+        author = unescape(author[1].strip()) if author else ""
+    except (StopIteration, OSError):
+        author = ""
+    if root.parent != projects_folder(read_config()):
+        settings.projects = str(root.parent)
+    name = state.get("mod_name", "")
+    settings.mod_name = name if safe_name(name) == root.name else root.name
+    settings.author = state.get("author", author)
+    settings.store_name = state.get("store_name", "")
+    for key in ("appearance", "store_icon"):
+        if key in state:
+            setattr(settings, key, state[key])
+    for garment in my_garments():  # the folder may have been moved
+        old = garment.get("cp77_built", "").rpartition("|")[2]
+        if old:
+            garment["cp77_built"] = f"{root}|{old}"
+
+
+def material_from_files(material, folder, stem):
+    """Principled BSDF from the .png files that the add-on made for this material."""
+    files = {channel: folder / f"{stem}_{suffix}.png" for channel, suffix in (
+        ("BaseColor", "d"), ("Normal", "n"), ("Roughness", "r"), ("Metalness", "m"))}
+    show_textures(material, {channel: str(path) for channel, path in files.items()})
+    material["cp77_name"] = stem
+    shader, found = principled(material), [c for c, path in files.items() if path.is_file()]
+    if "BaseColor" in found:
+        node = shader.inputs["Base Color"].links[0].from_node
+        pixels = np.empty(node.image.size[0] * node.image.size[1] * 4, np.float32)
+        node.image.pixels.foreach_get(pixels)
+        if pixels[3::4].min() < 0.99:
+            material.node_tree.links.new(node.outputs["Alpha"], shader.inputs["Alpha"])
+    if "Normal" in found:  # the game uses DirectX normals, Blender OpenGL
+        image = shader.inputs["Normal"].links[0].from_node.inputs["Color"].links[0].from_node.image
+        pixels = np.empty(image.size[0] * image.size[1] * 4, np.float32)
+        image.pixels.foreach_get(pixels)
+        pixels[1::4] = 1 - pixels[1::4]
+        image.pixels.foreach_set(pixels)
+        image.pack()
+    return bool(found)
+
+
+def material_names(root, item, count, folder):
+    """Material of every submesh. The .glb has no materials, so look where they were noted."""
+    names = read_state(root).get("items", {}).get(item, {}).get("materials")
+    report = root / "blender" / "REPORT.txt"
+    if not names and report.is_file():  # exported before version 4.7
+        lines, names = report.read_text(encoding="utf-8").splitlines(), []
+        start = next((n for n, line in enumerate(lines) if line.lower() == item), len(lines))
+        for line in lines[start + 1:]:
+            if not line.startswith("  "):
+                break
+            found = re.match(r"  submesh_\d+ = material (.+)", line)
+            names += [safe_name(found[1]).lower()] if found else []
+    if not names or len(names) != count:
+        stems = [p.name[:-len("_d.png")] for p in sorted(folder.glob("*_d.png"))]
+        names = stems * count if len(stems) == 1 else [f"{item}_{n:02d}" for n in range(count)]
+    return names
+
+
+def garment_from_glb(path, body, key, item, info, names):
+    """A garment of an existing project, rebuilt from its exported .glb."""
+    known = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=str(path), merge_vertices=True)
+    added = [o for o in bpy.data.objects if o not in known]
+    parts = sorted((o for o in added if o.type == "MESH" and o.vertex_groups and o.data.polygons
+                    and not re.search("LOD_[^1]", o.name)), key=lambda o: o.name)
+    rigs = [o for o in added if o.type == "ARMATURE"]
+    if not parts or not rigs:
+        for obj in added:
+            bpy.data.objects.remove(obj)
+        raise ValueError("this file contains no weighted mesh.")
+    main, base = armature_of(body), body_meshes(body)[0]
+    bones = {b.name for b in main.data.bones}
+    own = any(g.name not in bones for o in parts for g in o.vertex_groups)  # moving cloth
+    collection = bpy.data.collections.new(f"{item}_CP77")
+    bpy.context.scene.collection.children.link(collection)
+    rig = rigs[0].copy() if own else main.copy()
+    rig.data = rig.data.copy()
+    collection.objects.link(rig)
+    to_local = np.linalg.inv(np.array(base.matrix_world))
+    made = []
+    for number, part in enumerate(parts):
+        mesh = part.data
+        obj = bpy.data.objects.new(f"submesh_{number:02d}_LOD_1", mesh)
+        obj.shape_key_clear()
+        mesh.transform(Matrix((to_local @ np.array(part.matrix_world)).tolist()))
+        clean_layers(mesh)
+        collection.objects.link(obj)
+        obj.parent = rig
+        obj.matrix_parent_inverse = base.matrix_parent_inverse.copy()
+        obj.matrix_basis = base.matrix_basis.copy()
+        obj.modifiers.new("Armature", "ARMATURE").object = rig
+        made.append(obj)
+    for obj in added:
+        bpy.data.objects.remove(obj)
+    bpy.context.view_layer.update()
+    missing, materials = [], {}
+    for obj, name in zip(made, names(len(made))):
+        if name not in materials:
+            materials[name] = bpy.data.materials.new(name)
+            if not material_from_files(materials[name], path.parent / "textures", name):
+                missing.append(name)
+        obj.data.materials.clear()
+        obj.data.materials.append(materials[name])
+    collection["cp77_auto"], collection["cp77_body_key"] = True, key
+    if own:
+        collection["cp77_drape"] = True
+    label_garment(collection, item, info.get("title", ""))
+    if info.get("slot") in SLOTS:
+        collection.cp77_outfit_slot = info["slot"]
+    collection.cp77_price = int(info.get("price", collection.cp77_price))
+    collection.cp77_icon = info.get("icon", "")
+    if info.get("press") in ("AUTO", "ON", "OFF"):
+        collection.cp77_press = info["press"]
+    return collection, missing
+
+
+def rebuild_project(root):
+    """Open a project without a .blend file, from its meshes. Returns (garments, report)."""
+    config, state = read_config(), read_state(root)
+    if not config["bodies"]:
+        raise ValueError("Do step 1 first: the clothing needs V's body.")
+    codes = {body["code"]: key for key, body in config["bodies"].items()}
+    raw, archive = root / "source" / "raw", root / "source" / "archive"
+    files = {path.relative_to(raw).with_suffix(""): path for path in sorted(raw.rglob("*.glb"))}
+    for path in sorted(archive.rglob("*.mesh")):  # made in WolvenKit, never exported to .glb
+        files.setdefault(path.relative_to(archive).with_suffix(""), path)
+    chosen = {}
+    for place, path in files.items():
+        code = next((c for c in sorted(codes, key=len, reverse=True)
+                     if place.name.endswith(f"_{c}")), None)
+        item = place.name[:-len(code) - 1] if code else place.name
+        if not code and place.name.endswith("_base_body"):
+            item = place.name[:-len("_base_body")]
+        if item not in chosen or (code and not chosen[item][1]):  # one body is enough
+            chosen[item] = path, code
+    for old in bpy.data.collections:
+        if old.get("cp77_auto") or old.get("cp77_body"):
+            old.hide_viewport = True
+    garments, lines, shown = [], [], None
+    for item, (path, code) in chosen.items():
+        lines.append(item)
+        try:
+            key = codes.get(code) or next(iter(config["bodies"]))
+            body = load_body(body_profile(config, key)["body"])
+            body.hide_viewport = False
+            shown = body
+            if path.suffix == ".mesh":
+                path = mesh_to_glb(path, bpy.context.scene.cp77_bridge)
+            garment, missing = garment_from_glb(
+                path, body, key, item, state.get("items", {}).get(item, {}),
+                lambda count, item=item, folder=path.parent / "textures": material_names(
+                    root, item, count, folder))
+            garments.append(garment)
+            if state.get("items", {}).get(item):
+                garment["cp77_built"] = f"{root}|{item}"
+            lines.append(f"  opened from {path.name}")
+            lines += [f"  no textures found for material {name}" for name in missing]
+        except (ValueError, RuntimeError, OSError) as error:
+            lines.append(f"  FAILED: {error}")
+    if garments:
+        settings = bpy.context.scene.cp77_bridge
+        settings.body, settings.garment = shown, garments[-1]
+    return garments, lines
+
+
 def open_folder(folder):
     if hasattr(os, "startfile"):
         os.startfile(folder)  # Windows only
@@ -4558,6 +5183,10 @@ def load_settings(scene):
 def on_load(_file=None):
     for scene in bpy.data.scenes:
         load_settings(scene)
+    root, BACKUP["project"] = BACKUP["project"], None
+    if root:
+        adopt_project(root)
+    BACKUP["changed"] = False
 
 
 def first_load():
@@ -4718,6 +5347,15 @@ def saved_props():
             name="Make item files", default=True,
             description="Also make the .ent, .app, .csv, .json, .yaml and .xl files. Turn off if "
                         "you made them yourself in WolvenKit"),
+        "atelier": BoolProperty(
+            name="Virtual Atelier store",
+            description="Add a shop with the garments of this mod. Without the mod Virtual "
+                        "Atelier the game ignores it"),
+        "store_name": StringProperty(
+            name="Store", description="Name of the shop. Empty = the mod name"),
+        "store_icon": StringProperty(
+            name="Icon", subtype="FILE_PATH",
+            description="Picture of the shop, square, at least 200 x 200. Empty = standard icon"),
         "cli": StringProperty(
             name="WolvenKit.CLI.exe", subtype="FILE_PATH",
             description="Optional. Reads and writes .mesh files without opening WolvenKit"),
@@ -4756,7 +5394,7 @@ def saved_props():
             name="Offset", min=0, max=0.01, precision=4, subtype="DISTANCE"),
         "presses": BoolProperty(
             name="Compress layers below",
-            description="Turn off for open jackets, so skin does not show behind them"),
+            description="For all garments. Per garment it can be set in 5. Mod project, 'Below'"),
         "textures": BoolProperty(name="Save textures"),
         "texture_size": EnumProperty(name="Max texture size", items=[
             (size, size, "") for size in ("1024", "2048", "4096")]),
@@ -4892,6 +5530,27 @@ def game_folder(value):
     return None
 
 
+def mesh_to_glb(path, settings):
+    twin = exported_glb(path)
+    if twin:
+        return twin
+    cli, problem = wolvenkit_cli(settings.cli)
+    game = game_folder(settings.game)
+    if not problem and not game:
+        problem = ("The game folder in the add-on preferences is not right. "
+                   "Pick the folder that contains 'bin' and 'archive'.")
+    if problem:
+        raise ValueError(
+            f"You picked '{path.name}', a .mesh file. Pick its .glb instead, usually in "
+            f"source/raw of the WolvenKit project. Or: {problem}")
+    out = Path(tempfile.mkdtemp(prefix="cp77_bridge_"))
+    _failed, said = run_cli(cli, "export", path, "-o", out, "-gp", game)
+    found = sorted(out.rglob("*.glb"))
+    if not found:
+        raise ValueError(f"WolvenKit.CLI failed: {said}")
+    return found[0]
+
+
 class BodyFiles(BridgeOperator):
     """File picker for body meshes, shared by several buttons."""
 
@@ -4909,7 +5568,7 @@ class BodyFiles(BridgeOperator):
         chosen = paths = chosen or [Path(self.filepath)]
         if not all(p.is_file() for p in paths):
             raise ValueError("File not found.")
-        paths = [self.to_glb(context, p) if p.suffix.lower() == ".mesh" else p for p in paths]
+        paths = [mesh_to_glb(p, context.scene.cp77_bridge) if p.suffix.lower() == ".mesh" else p for p in paths]
         paths = list(dict.fromkeys(paths))  # a .mesh and its .glb count once
         before = set(bpy.data.objects)
         folders = set(bpy.data.collections)
@@ -4963,27 +5622,6 @@ class BodyFiles(BridgeOperator):
                 bpy.data.collections.remove(empty)
         return chosen, collection
 
-    def to_glb(self, context, path):
-        twin = exported_glb(path)
-        if twin:
-            return twin
-        settings = context.scene.cp77_bridge
-        cli, problem = wolvenkit_cli(settings.cli)
-        game = game_folder(settings.game)
-        if not problem and not game:
-            problem = ("The game folder in the add-on preferences is not right. "
-                       "Pick the folder that contains 'bin' and 'archive'.")
-        if problem:
-            raise ValueError(
-                f"You picked '{path.name}', a .mesh file. Pick its .glb instead, usually in "
-                f"source/raw of the WolvenKit project. Or: {problem}")
-        out = Path(tempfile.mkdtemp(prefix="cp77_bridge_"))
-        _failed, said = run_cli(cli, "export", path, "-o", out, "-gp", game)
-        found = sorted(out.rglob("*.glb"))
-        if not found:
-            raise ValueError(f"WolvenKit.CLI failed: {said}")
-        return found[0]
-
 
 class CP77_OT_bridge_prepare(BodyFiles, bpy.types.Operator):
     bl_idname = "cp77bridge.prepare"
@@ -5015,8 +5653,11 @@ class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
             if not jobs:
                 raise ValueError("The last job from DAZ was cut off. Run CP77 Send again.")
             job = str(max(jobs, key=lambda p: p.stat().st_mtime).parent)
+        keep_copy()
         clear_start_scene()
         garments, _body, lines, failed = open_job(job)
+        BACKUP["changed"] = True
+        keep_copy()
         show_report("Clothing from DAZ", lines)
         if not garments:
             raise ValueError(next((x.strip() for x in lines if "FAILED" in x), "No garments."))
@@ -5029,6 +5670,79 @@ class CP77_OT_bridge_open_job(BridgeOperator, bpy.types.Operator):
             if area.type == "VIEW_3D":
                 area.spaces.active.shading.color_type = "OBJECT"
         return f"{len(garments)} garments ready to tweak" + (f", {failed} failed." if failed else ".")
+
+
+class CP77_OT_bridge_open_project(bpy.types.Operator):
+    bl_idname = "cp77bridge.open_project"
+    bl_label = "Open project"
+    bl_description = ("Open a WolvenKit project (.cpmodproj) to edit its clothing again, also when the "
+                      ".blend file was never saved. Your current work is kept as a safety copy")
+
+    filepath: StringProperty(subtype="FILE_PATH")
+    filter_glob: StringProperty(default="*.cpmodproj", options={"HIDDEN"})
+    recover: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.recover:
+            return "Open the safety copy of clothing that was never exported"
+        return cls.bl_description
+
+    def invoke(self, context, _event):
+        if self.recover:
+            return self.execute(context)
+        self.filepath = str(projects_folder(read_config())) + os.sep
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        # Nothing of 'self' or 'context' may be used after another file was opened.
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        if self.recover:
+            copy = config_folder() / "autosave.blend"
+            if not copy.is_file():
+                self.report({"ERROR"}, "There is no safety copy.")
+                return {"CANCELLED"}
+            # Moved, so that saving the file later never ends up in the next safety copy.
+            folder = result_folder(read_config())
+            shutil.move(copy, folder / "recovered.blend")
+            if load_blend(folder / "recovered.blend"):
+                return {"FINISHED"}
+            self.report({"ERROR"}, f"The safety copy is damaged: {folder / 'recovered.blend'}")
+            return {"CANCELLED"}
+        path = Path(bpy.path.abspath(self.filepath))
+        root = path if path.is_dir() else path.parent
+        if not any(root.glob("*.cpmodproj")):
+            self.report({"ERROR"}, "Pick the .cpmodproj file of a WolvenKit project.")
+            return {"CANCELLED"}
+        keep_copy()
+        folder = root / "blender"
+        edit, newer, older = (folder / f"{n}.blend" for n in ("edit", "autosave", "edit_previous"))
+        if newer.is_file() and (
+                not edit.is_file() or newer.stat().st_mtime >= edit.stat().st_mtime):
+            if edit.is_file():
+                os.replace(edit, older)
+            os.replace(newer, edit)
+        for copy in (path for path in (edit, older) if path.is_file()):
+            BACKUP["project"] = root
+            if load_blend(copy):  # on_load adopts the project
+                return {"FINISHED"}
+        BACKUP["project"] = None
+        try:
+            clear_start_scene()
+            adopt_project(root)
+            garments, lines = rebuild_project(root)
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        show_report("Opened project", lines)
+        if not garments:
+            failed = next((x.strip() for x in lines if "FAILED" in x), "")
+            self.report({"ERROR"}, failed or "This project contains no clothing.")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{len(garments)} garments opened from the project's meshes")
+        return {"FINISHED"}
 
 
 class CP77_OT_bridge_split(BridgeOperator, bpy.types.Operator):
@@ -5116,6 +5830,12 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
         garments, config = self.garments(settings), read_config()
         project = open_project(config)
         _raw, lines, done, failed = finish_all(garments, settings.body, config, project)
+        state = write_state(project, config)
+        if project.get("header"):
+            try:
+                lines += make_store(project, config, state)
+            except (ValueError, OSError) as error:
+                lines += ["", f"The Virtual Atelier store was not made: {error}"]
         lines += ["", *project["notes"][:1]]
         packed = None
         if not failed and not project["notes"]:
@@ -5137,6 +5857,10 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
         write_report(folder, lines, done, failed)
         show_report("Mod project", lines)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
+        if not failed:
+            for copy in (folder, config_folder()):  # the scene is in the project now
+                (copy / "autosave.blend").unlink(missing_ok=True)
+        BACKUP["changed"] = False
         if failed:
             raise ValueError(f"{done} done, {failed} failed. See REPORT.txt in {folder}")
         if project["notes"]:
@@ -5423,6 +6147,11 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
 
     def draw(self, context):
         s, layout = context.scene.cp77_bridge, self.layout
+        layout.operator("cp77bridge.open_project", icon="FILE_FOLDER")
+        if not any(c.get("cp77_auto") for c in bpy.data.collections) and (
+                config_folder() / "autosave.blend").is_file():
+            layout.operator("cp77bridge.open_project", text="Recover unsaved clothing",
+                            icon="RECOVER_LAST").recover = True
         for name in ("mod_name", "author"):
             layout.prop(s, name)
         garments = [c for c in bpy.data.collections if c.get("cp77_auto") and not c.hide_viewport]
@@ -5435,6 +6164,19 @@ class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
                     column.prop(garment, "cp77_title")
                     column.prop(garment, "cp77_outfit_slot")
                 column.prop(garment, "cp77_file")
+                if s.item_files:
+                    column.prop(garment, "cp77_icon")
+                    if s.atelier:
+                        column.prop(garment, "cp77_price")
+                if s.support:
+                    column.prop(garment, "cp77_press")
+        if garments and s.item_files:
+            box = layout.box()
+            box.prop(s, "atelier")
+            if s.atelier:
+                column = box.column(align=True)
+                column.prop(s, "store_name")
+                column.prop(s, "store_icon")
         if not wolvenkit_cli(s.cli)[0]:
             layout.label(text="WolvenKit.CLI is needed:", icon="ERROR")
             layout.prop(s, "cli")
@@ -5484,6 +6226,17 @@ def garment_props():
         "cp77_file": StringProperty(
             name="File name", get=lambda garment: garment.get("cp77_item", ""), set=rename,
             description="Name of the folder and files, and the last part of the item ID"),
+        "cp77_icon": StringProperty(
+            name="Icon", subtype="FILE_PATH",
+            description="Picture for the inventory and the shop. Empty = rendered automatically"),
+        "cp77_price": IntProperty(
+            name="Price", default=1000, min=0, soft_max=100000,
+            description="Price in the Virtual Atelier store"),
+        "cp77_press": EnumProperty(
+            name="Below", description="What happens to the clothing under this garment", items=[
+                ("AUTO", "Automatic", "Pressed down, except under see-through fabric"),
+                ("ON", "Press down", "Nothing pokes through, but tight layers may sink into the skin"),
+                ("OFF", "Leave as it is", "For see-through or very open clothing")]),
         "cp77_outfit_slot": EnumProperty(
             name="Slot", description="Slot in the Equipment-EX wardrobe",
             items=[("AUTO", "Automatic", "Chosen from the name, or the height on the body"),
@@ -5492,19 +6245,30 @@ def garment_props():
     }
 
 
+HANDLERS = (("load_post", on_load), ("load_pre", before_leaving), ("exit_pre", before_leaving),
+            ("depsgraph_update_post", note_change))
+
+
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.cp77_bridge = PointerProperty(type=CP77BridgeSettings)
     for name, prop in garment_props().items():
         setattr(bpy.types.Collection, name, prop)
-    bpy.app.handlers.load_post.append(on_load)
+    for name, handler in HANDLERS:
+        if hasattr(bpy.app.handlers, name):
+            getattr(bpy.app.handlers, name).append(handler)
     bpy.app.timers.register(first_load, first_interval=0.1)
+    if not bpy.app.background:
+        bpy.app.timers.register(backup_timer, first_interval=BACKUP_SECONDS, persistent=True)
 
 
 def unregister():
-    if on_load in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(on_load)
+    for name, handler in HANDLERS:
+        if handler in getattr(bpy.app.handlers, name, ()):
+            getattr(bpy.app.handlers, name).remove(handler)
+    if bpy.app.timers.is_registered(backup_timer):
+        bpy.app.timers.unregister(backup_timer)
     del bpy.types.Scene.cp77_bridge
     for name in garment_props():
         delattr(bpy.types.Collection, name)
