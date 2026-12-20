@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 6, 1),
+    "version": (5, 6, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1809,7 +1809,7 @@ NECK_BEND = np.array((
     ((0, 0, 100), (0, 0, 100), (3, 16, 82), (4, 36, 59), (2, 31, 67), (1, 29, 70), (1, 29, 70)),
     ((0, 0, 100), (0, 0, 100), (1, 9, 90), (2, 23, 74), (0, 16, 84), (0, 15, 85), (0, 15, 85)))) / 100
 NECK_NAME = "submesh_99_LOD_1_neck"
-NECK_STAMP = 2  # 1: weights by height only, 2: the weights of V's head mesh
+NECK_STAMP = 3  # 1: weights by height only, 2: the weights of V's head mesh, 3: V's head mesh itself
 HEAD_MESH = "h0_000_pwa_c__basehead.mesh"
 
 
@@ -2038,6 +2038,9 @@ def add_neck(collection, genesis):
     if abs(co[:, 2].max() - base.z - 0.28) > 0.12:
         return  # another figure: rather no neck than a wrong one
     plain = co
+    head = game_head({bone.name for bone in rig.data.bones})
+    if head and all(name in rig.data.bones for name in head["names"]):
+        return real_neck(collection, rig, co, tris, base, head)
     edges = unique_edges(tris)
     shift = neck_correction(co, base)
     touched = np.linalg.norm(shift, axis=1) > 1e-6
@@ -2059,16 +2062,32 @@ def add_neck(collection, genesis):
     used, tris = np.unique(tris, return_inverse=True)
     co, plain, tris = co[used], plain[used], tris.reshape(-1, 3)
     weights = neck_weights(co - np.array(base))
-    head = game_head({bone.name for bone in rig.data.bones})
-    if head and all(name in rig.data.bones for name in head["names"]):
-        place = head["co"] + np.array(base)
-        hit, corner, bary, _normal = Surface(place, head["tris"]).closest(co)
-        table = head["weights"][weld(place)[0]]  # in the order of the Surface
-        weights, names = (table[corner] * bary[:, :, None]).sum(1), list(head["names"])
-        # The neck itself too. The face and ears only have to be about right.
-        share = np.clip((base.z + 0.10 - co[:, 2]) / 0.03, 0, 1)
-        share *= np.linalg.norm(hit - co, axis=1) < 0.012
-        co = co + (hit - co) * share[:, None]
+    make_neck(collection, co, tris, plain, weights, names, "table")
+
+
+def real_neck(collection, rig, genesis, tris, base, head):
+    """The neck and head: V's own head mesh, so they join the body as in the game.
+
+    The shape key "Genesis" says where each point is on the fitted Genesis, so that clothing
+    made for that neck can be moved to V's neck (see follow_neck).
+    """
+    co = head["co"] + np.array(base)
+    upper = (genesis[:, 2] > base.z - 0.06) & (np.abs(genesis[:, 0] - base.x) < 0.14)
+    tris = tris[upper[tris].all(1)]
+    label = connected(len(genesis), unique_edges(tris))
+    largest = np.bincount(label[tris[:, 0]]).argmax()
+    skin = Surface(genesis, tris[label[tris[:, 0]] == largest])
+    hit = skin.closest(co)[0]
+    # The face of Genesis is another face, and only the neck has to match closely.
+    away = np.linalg.norm(hit - co, axis=1)
+    share = np.clip((0.025 - away) / 0.010, 0, 1)
+    share = smooth(share[:, None], unique_edges(head["tris"]), 3)[:, 0]
+    plain = co + (hit - co) * share[:, None]
+    make_neck(collection, co, head["tris"], plain, head["weights"], list(head["names"]),
+              head_source())
+
+
+def make_neck(collection, co, tris, plain, weights, names, source):
     mesh = bpy.data.meshes.new(NECK_NAME)
     mesh.from_pydata(co.tolist(), [], tris.tolist())
     obj = bpy.data.objects.new(NECK_NAME, mesh)
@@ -2080,7 +2099,7 @@ def add_neck(collection, genesis):
     bpy.context.view_layer.update()
     set_weights([obj], [slice(0, len(co))], weights, names)
     obj.hide_render, obj["cp77_stamp"] = True, NECK_STAMP
-    obj["cp77_head"] = head_source() if head else "table"
+    obj["cp77_head"] = source
 
 
 def refresh_neck(garment, objects, body, profile, options):
