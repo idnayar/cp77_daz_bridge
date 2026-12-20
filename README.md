@@ -40,7 +40,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    **Colours:** the material presets of the product in your DAZ library become a list of colours. Click one to see it on the garment, untick the ones you do not want, or press **+** to make your own with a colour picker. Every ticked colour becomes an item with its own icon.
 
-   **Sheer** adds a soft layer for lace and net. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
+   **Sheer** turns half see-through fabric, such as lace and net, into a fine weave, because the game's normal shader only knows fabric and holes. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
 
    **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**.
 
@@ -50,7 +50,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
-   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the store, the colours, the soft layer and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
+   The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the colours and the store work there too. The weave and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
 
 5. **Mod > Share:** **Poster** renders a picture with all colours. **ZIP for Nexus** packs the last export and writes a draft of the description with the requirements.
 
