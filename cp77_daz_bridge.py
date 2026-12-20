@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 0, 2),
+    "version": (5, 0, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3238,7 +3238,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         oFile.writeLine("},\"items\":[");
         for (i = 0; i < aItems.length; i++) {
             oOwner = garmentOf(aItems[i], oFigure);
-            nOwner = -1;
+            nOwner = aItems[i].inherits("DzSkeleton") ? -1 : -2; // -2 = loose, on Genesis itself
             for (k = 0; oOwner && k < aItems.length; k++) {
                 nOwner = aItems[k].elementID === oOwner.elementID ? k : nOwner;
             }
@@ -6277,8 +6277,36 @@ def finished(path):
         return handle.read().rstrip().endswith(b"]}")
 
 
+LOOSE_PART = re.compile(
+    r"(?<![a-z])(bow|button|buckle|zip|zipper|ribbon|clasp|rivet|stud)s?(?![a-z])", re.I)
+
+
+def find_owners(items):
+    """Parts that hang on Genesis instead of on a garment belong to the garment they touch."""
+    loose = [n for n, item in enumerate(items) if item.get("part_of") == -2
+             or "part_of" not in item and LOOSE_PART.search(decode(item["label"]))]
+    trees = {}
+    for number, item in enumerate(items):
+        if loose and number not in loose and item.get("part_of", -1) < 0 and item["faces"]:
+            co = np.array(item["vertices"], dtype=float).reshape(-1, 3)
+            middle = [co[face[1:1 + (len(face) - 1) // 2]].mean(0) for face in item["faces"]]
+            points = np.concatenate([co, middle])
+            trees[number] = tree = KDTree(len(points))
+            for index, point in enumerate(points):
+                tree.insert(point, index)
+            tree.balance()
+    for number in loose:
+        part = np.array(items[number]["vertices"], dtype=float).reshape(-1, 3)
+        part = part[::max(1, len(part) // 500)]
+        near = {n: np.percentile([tree.find(p)[2] for p in part], 10)
+                for n, tree in trees.items()} if len(part) else {}
+        best = min(near, key=near.get, default=None)
+        items[number]["part_of"] = best if best is not None and near[best] < 3 else -1  # cm
+
+
 def join_parts(items):
     """Add bows, buttons and buckles to the garment they hang on. Returns (items, names)."""
+    find_owners(items)
     kept, names = [], {}
     for number, item in enumerate(items):
         owner, seen = number, set()
