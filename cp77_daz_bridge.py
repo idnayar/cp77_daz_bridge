@@ -5,12 +5,12 @@ Made by ryourbee (https://instagram.com/rayandiakhmad).
 Install: Edit > Preferences > Add-ons > Install from Disk, then pick this file.
 Panel:   3D Viewport > press N > "CP77 DAZ" tab.
 
-1. Body    Pick the .glb files of V's body. The add-on writes morph sliders for Genesis
+Setup      Pick the .glb files of V's body. The add-on writes morph sliders for Genesis
            and a "CP77 Send" script for DAZ Studio.
-2. Open    Dress Genesis in DAZ Studio and run that script. Blender opens with the
+Clothes    Dress Genesis in DAZ Studio and run that script. Blender opens with the
            clothing already fitted and weighted to V's body.
-3. Tweak   Edit the shape, paint weights, test poses, add cloth bones.
-4. Export  Weights, GarmentSupport and textures are finished and saved with the .glb,
+Fit        Edit the shape, paint weights, test poses, add cloth bones.
+Mod        Weights, GarmentSupport and textures are finished and saved with the .glb,
            or built as a complete mod and installed, without opening WolvenKit.
 
 Original DAZ files are never changed. To remove a morph, delete its .dsf file.
@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 0, 3),
+    "version": (5, 1, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -56,6 +56,7 @@ from xml.sax.saxutils import escape, unescape
 
 import bmesh
 import bpy
+import bpy.utils.previews
 import numpy as np
 from bpy.props import (
     BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
@@ -3331,6 +3332,7 @@ def read_config():
             **config.pop("options", {}),
             **{k: str(config.pop(k)) for k in ("output", "cli", "texture_size") if config.get(k)}}
     config.setdefault("bodies", {})
+    STATUS["bodies"] = list(config["bodies"])
     return config
 
 
@@ -3338,6 +3340,7 @@ def write_config(config):
     path = config_folder() / "config.json"
     fresh = path.with_suffix(".new")
     fresh.write_text(json.dumps(config, indent=1), encoding="utf-8")
+    STATUS["bodies"] = list(config["bodies"])
     os.replace(fresh, path)  # a crash while saving never leaves half a file
     shutil.copy2(path, path.with_suffix(".bak"))
 
@@ -3422,7 +3425,7 @@ def save_body(collection, name):
 def body_profile(config, name):
     profile = config.get("bodies", {}).get(name)
     if not profile:
-        raise ValueError(f"Body '{name}' is not prepared yet. Do step 1 in Blender first.")
+        raise ValueError(f"Body '{name}' is not prepared yet. Open Setup in the CP77 DAZ tab first.")
     return profile
 
 
@@ -3434,7 +3437,7 @@ def load_body(entry):
     with bpy.data.libraries.load(entry["file"], link=False) as (source, target):
         target.collections = [n for n in source.collections if n == entry["collection"]]
     if not target.collections or not target.collections[0]:
-        raise ValueError("The saved body is damaged. Repeat step 1 in Blender.")
+        raise ValueError("The saved body is damaged. Create the morph in Setup again.")
     collection = target.collections[0]
     collection["cp77_body"] = stamp
     bpy.context.scene.collection.children.link(collection)
@@ -3700,8 +3703,8 @@ def shape_correction(figure, shapes, method="DAZ", roots=()):
             expected = " or ".join(f"{k} ({len(known[k])} vertices)" for k in known)
             raise ValueError(
                 f"'{decode(figure.get('label', 'Genesis'))}' was sent with {sent} vertices, but "
-                f"step 1 was made for {expected}, and its shape is different too. Use that "
-                "figure in its zero pose, or repeat step 1 for this figure.")
+                f"Setup was done for {expected}, and its shape is different too. Use that "
+                "figure in its zero pose, or create the morph for this figure in Setup.")
         best, index, ordered = found
         actual = actual[index]
         note = (f"Genesis was sent with {sent} vertices instead of {len(known[best])}, because of "
@@ -6908,7 +6911,7 @@ def rebuild_project(root):
     """Open a project without a .blend file, from its meshes. Returns (garments, report)."""
     config, state = read_config(), read_state(root)
     if not config["bodies"]:
-        raise ValueError("Do step 1 first: the clothing needs V's body.")
+        raise ValueError("Open Setup first: the clothing needs V's body.")
     codes = {body["code"]: key for key, body in config["bodies"].items()}
     raw, archive = root / "source" / "raw", root / "source" / "archive"
     files = {path.relative_to(raw).with_suffix(""): path for path in sorted(raw.rglob("*.glb"))}
@@ -6968,17 +6971,18 @@ def command_line():
         folder, _done, _failed = run_job(job)
         open_folder(folder)
         return True
-    if not hasattr(bpy.types, "CP77_PT_bridge_body"):
+    if not hasattr(bpy.types, "CP77_PT_bridge_top"):
         register()
 
     def start():  # wait until the Blender window is ready
         try:
             bpy.ops.cp77bridge.open_job(job=job)
         except RuntimeError as error:  # the operator's own message, without a traceback
-            print(f"[CP77] {error}")
+            text = str(error).strip().removeprefix("Error: ")
+            print(f"[CP77] {text}")
 
             def message(popup, _context):
-                for line in textwrap.wrap(str(error).strip().removeprefix("Error: "), 90):
+                for line in textwrap.wrap(text, 90):
                     popup.layout.label(text=line)
 
             for window in bpy.context.window_manager.windows[:1]:
@@ -6991,6 +6995,12 @@ def command_line():
 
 
 # ------------------------------------------------------------------ settings
+
+TABS = (("CLOTHES", "Clothes", "Open clothing from DAZ Studio and choose its name, slot and colours"),
+        ("FIT", "Fit", "Test poses, weights and moving cloth"),
+        ("MOD", "Mod", "Name the mod, export it and share it"),
+        ("SETUP", "Setup", "V's body, folders and updates"))
+STATUS = {"bodies": None}  # prepared bodies, so drawing does not have to read a file
 
 FIGURES = (
     ("Genesis 8/Female/Genesis8Female.dsf", "Genesis 8 Female"),
@@ -7165,16 +7175,15 @@ class CP77BridgePreferences(bpy.types.AddonPreferences):
 
     def draw(self, context):
         settings, layout = context.scene.cp77_bridge, self.layout
-        for name in ("library", "output", "cli", "game", "repo", "auto_check"):
+        layout.label(text="In the 3D Viewport, press N and open the CP77 DAZ tab.", icon="INFO")
+        layout.use_property_split = True
+        for name in ("library", "game", "cli", "projects", "output", "repo"):
             layout.prop(settings, name)
-        layout.operator("cp77bridge.update", icon="FILE_REFRESH")
-        draw_credits(layout)
+        draw_about(layout, settings, context)
 
 
 def draw_credits(layout):
-    row = layout.row()
-    row.label(text=f"CP77 DAZ Bridge {version_text(bl_info['version'])} by {AUTHOR}")
-    row.operator("wm.url_open", text="Instagram", icon="URL").url = AUTHOR_URL
+    layout.operator("wm.url_open", text=f"Made by {AUTHOR}", icon="URL").url = AUTHOR_URL
 
 
 def change_pose(settings, _context):
@@ -7256,7 +7265,7 @@ def saved_props():
             name="Update from", default="idnayar/cp77_daz_bridge",
             description="Public GitHub repository that contains cp77_daz_bridge.py"),
         "auto_check": BoolProperty(
-            name="Check for updates on startup", default=True,
+            name="Check at startup", default=True,
             description="Only tells you. Nothing is installed until you click the button"),
         "budget": IntProperty(
             name="Max vertices", min=1000, max=400000,
@@ -7284,13 +7293,13 @@ def saved_props():
             name="Offset", min=0, max=0.01, precision=4, subtype="DISTANCE"),
         "presses": BoolProperty(
             name="Compress layers below",
-            description="For all garments. Per garment it can be set in 5. Mod project, 'Below'"),
+            description="For all garments. Per garment it can be set in Clothes > More > Below"),
         "textures": BoolProperty(name="Save textures"),
         "texture_size": EnumProperty(name="Max texture size", items=[
             (size, size, "") for size in ("1024", "2048", "4096")]),
         "all_bodies": BoolProperty(
             name="Export for every prepared body",
-            description="Also refit the garment to the other bodies from step 1"),
+            description="Also refit the garment to the other bodies from Setup"),
     }
     for name, prop in made.items():
         prop.keywords["update"] = remember(name)
@@ -7323,8 +7332,30 @@ class CP77Color(bpy.types.PropertyGroup):
     parts: CollectionProperty(type=CP77ColorPart)
 
 
+def garment_index(settings):
+    return next((n for n, c in enumerate(bpy.data.collections) if c == settings.garment), -1)
+
+
+def pick_garment(settings, number):
+    """Click on a garment in the list: work on it and select it in the viewport."""
+    if not 0 <= number < len(bpy.data.collections):
+        return
+    settings.garment = garment = bpy.data.collections[number]
+    layer = bpy.context.view_layer
+    if bpy.context.mode != "OBJECT" or not layer:
+        return
+    for obj in list(layer.objects.selected):
+        obj.select_set(False)
+    for obj in body_meshes(garment):
+        if obj.name in layer.objects:
+            obj.select_set(True)
+            layer.objects.active = obj
+
+
 class CP77BridgeSettings(bpy.types.PropertyGroup):
     loaded: BoolProperty(options={"HIDDEN"})
+    tab: EnumProperty(name="Tab", items=TABS)
+    garment_index: IntProperty(get=garment_index, set=pick_garment, options={"HIDDEN"})
     body: PointerProperty(
         name="V body", type=bpy.types.Collection, description="Collection with V's body")
     garment: PointerProperty(
@@ -7333,7 +7364,7 @@ class CP77BridgeSettings(bpy.types.PropertyGroup):
         name="Cloth rig", type=bpy.types.Collection,
         description="Cyberpunk skirt or coat that already has physics bones")
     only_selected: BoolProperty(
-        name="Selected vertices only",
+        name="Selected only",
         description="Transfer and Smooth only change vertices selected in Edit Mode")
     pose: EnumProperty(
         name="Pose", update=change_pose,
@@ -7413,7 +7444,7 @@ def exported_glb(mesh):
 def wolvenkit_cli(value):
     """Returns (path, problem). A folder that contains WolvenKit.CLI.exe works too."""
     if not value.strip():
-        return None, "WolvenKit.CLI.exe is not set in the add-on preferences."
+        return None, "WolvenKit.CLI.exe is not set. Pick it in Setup > Folders."
     path = Path(bpy.path.abspath(value.strip().strip('"')))
     if path.is_dir():
         path = path / "WolvenKit.CLI.exe"
@@ -7451,7 +7482,7 @@ def mesh_to_glb(path, settings):
     cli, problem = wolvenkit_cli(settings.cli)
     game = game_folder(settings.game)
     if not problem and not game:
-        problem = ("The game folder in the add-on preferences is not right. "
+        problem = ("The game folder in Setup > Folders is not right. "
                    "Pick the folder that contains 'bin' and 'archive'.")
     if problem:
         raise ValueError(
@@ -7751,7 +7782,7 @@ class ExportOperator(BridgeOperator):
                     and not c.hide_viewport and c.cp77_export and body_meshes(c)]
         if not garments:
             raise ValueError("No garments. Click 'Open last sent clothing' first, or tick a garment "
-                             "in 5. Mod project.")
+                             "in the list.")
         names = [c.get("cp77_item", "").lower() for c in garments]
         double = next((name for name in names if names.count(name) > 1), None)
         if double:
@@ -7846,56 +7877,65 @@ def garment_named(name):
     return garment
 
 
+class CP77_UL_bridge_garments(bpy.types.UIList):
+    """One line per garment: in the mod or not, its colour and its name."""
+
+    def filter_items(self, _context, data, name):
+        shown = [self.bitflag_filter_item if is_garment(c) else 0 for c in getattr(data, name)]
+        return shown, []
+
+    def draw_filter(self, _context, _layout):
+        pass
+
+    def draw_item(self, _context, layout, _data, garment, _icon, _active, _name):
+        layout.use_property_split = False
+        row = layout.row(align=True)
+        row.prop(garment, "cp77_export", text="")
+        if garment.cp77_color < len(garment.cp77_colors):
+            draw_swatch(row, garment.cp77_colors[garment.cp77_color])
+        row.prop(garment, "cp77_title", text="", emboss=False)
+        count = sum(color.use for color in garment.cp77_colors)
+        if count > 1:
+            side = row.row()
+            side.alignment = "RIGHT"
+            side.enabled = False
+            side.label(text=str(count))
+
+
 class CP77_UL_bridge_colors(bpy.types.UIList):
     def draw_item(self, _context, layout, _data, color, _icon, _active, _name):
+        layout.use_property_split = False
         row = layout.row(align=True)
         row.prop(color, "use", text="")
-        swatch = row.row(align=True)
-        swatch.ui_units_x = 1.2
-        swatch.enabled = False
-        swatch.prop(color, "swatch", text="")
+        draw_swatch(row, color)
         row.prop(color, "label", text="", emboss=False)
 
 
-def draw_colors(layout, garment):
-    """Colours of one garment, under a small arrow."""
-    count = sum(color.use for color in garment.cp77_colors)
-    row = layout.row()
-    row.prop(garment, "cp77_open", icon="DOWNARROW_HLT" if garment.cp77_open else "RIGHTARROW",
-             emboss=False, text=f"Colours ({count})" if count else "Colours")
-    if not garment.cp77_open:
-        return
+class CP77_MT_bridge_colors(bpy.types.Menu):
+    bl_idname = "CP77_MT_bridge_colors"
+    bl_label = "More"
 
-    def button(where, action, icon, text=""):
-        made = where.operator("cp77bridge.color", text=text, icon=icon)
-        made.action, made.garment = action, garment.name
+    def draw(self, context):
+        for action, icon, text in (("FIND", "VIEWZOOM", "Find colours in DAZ library"),
+                                   ("ALL", "CHECKBOX_HLT", "Tick all"),
+                                   ("NONE", "CHECKBOX_DEHLT", "Only the selected one")):
+            color_button(self.layout, context.scene.cp77_bridge.garment, action, icon, text)
 
-    if not garment.cp77_colors:
-        button(layout, "START", "COLOR", "Find or make colours")
-        return
-    row = layout.row()
-    row.template_list("CP77_UL_bridge_colors", garment.name, garment, "cp77_colors",
-                      garment, "cp77_color", rows=4)
-    side = row.column(align=True)
-    button(side, "ADD", "ADD")
-    button(side, "REMOVE", "REMOVE")
-    side.separator()
-    button(side, "ALL", "CHECKBOX_HLT")
-    button(side, "NONE", "CHECKBOX_DEHLT")
-    button(layout, "FIND", "VIEWZOOM", "Find colours in DAZ library")
-    if garment.cp77_color < len(garment.cp77_colors):
-        shown, drawn = garment.cp77_colors[garment.cp77_color], []
-        for part in shown.parts:
-            if not part.material or part.material in drawn:
-                continue
-            drawn.append(part.material)
-            column = layout.column(align=True)
-            row = column.row(align=True)
-            row.prop(part, "recolor", text=part.material.get("cp77_name", part.material.name))
-            if part.recolor:
-                row.prop(part, "tint", text="")
-                column.prop(part, "neutral")
-                column.prop(part, "light")
+
+def is_garment(collection):
+    return bool(collection.get("cp77_auto")) and not collection.hide_viewport
+
+
+def draw_swatch(row, color):
+    swatch = row.row(align=True)
+    swatch.ui_units_x = 1.2
+    swatch.enabled = False
+    swatch.prop(color, "swatch", text="")
+
+
+def color_button(layout, garment, action, icon, text=""):
+    made = layout.operator("cp77bridge.color", text=text, icon=icon)
+    made.action, made.garment = action, garment.name
 
 
 class CP77_OT_bridge_color(bpy.types.Operator):
@@ -8154,198 +8194,312 @@ class CP77_OT_bridge_pose(BridgeOperator, bpy.types.Operator):
         return f"Poking through: {sum(before.values())} points, most in pose {worst}."
 
 
-class BridgePanel:
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "CP77 DAZ"
+# ------------------------------------------------------------------- panels
+
+PICTURES = {}
 
 
-class CP77_PT_bridge_body(BridgePanel, bpy.types.Panel):
-    bl_label = "1. Body to DAZ morph"
-    bl_idname = "CP77_PT_bridge_body"
+def make_logo(size=64):
+    """A clothes hanger on a yellow tile with cut corners, drawn here so no file is needed."""
+    y, x = (np.mgrid[0:size, 0:size] + 0.5) / size
+    x, soft = x - 0.5, 1.5 / size
 
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        if not s.loaded:  # drawing may not change settings, so do it right after
-            bpy.app.timers.register(on_load)
-        draw_update(layout)
-        for name in ("library", "figure", *(["figure_file"] if s.figure == "CUSTOM" else []),
-                     "label", "code"):
-            layout.prop(s, name)
-        layout.operator("cp77bridge.prepare", icon="SHAPEKEY_DATA")
+    def line(ax, ay, bx, by, width):
+        t = np.clip(((x - ax) * (bx - ax) + (y - ay) * (by - ay))
+                    / ((bx - ax) ** 2 + (by - ay) ** 2), 0, 1)
+        return np.hypot(x - ax - t * (bx - ax), y - ay - t * (by - ay)) - width
 
-
-class CP77_PT_bridge_open(BridgePanel, bpy.types.Panel):
-    bl_label = "2. Open clothing from DAZ"
-    bl_idname = "CP77_PT_bridge_open"
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        layout.operator("cp77bridge.open_job", icon="IMPORT")
-        layout.prop(s, "body")
-        layout.prop(s, "garment")
-        layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
+    tile = np.maximum.reduce([np.abs(x) - 0.47, np.abs(y - 0.5) - 0.47, (x + y - 1.27) * 0.707,
+                              (-x - y - 0.27) * 0.707])
+    hook = np.abs(np.hypot(x, y - 0.735) - 0.075) - 0.035
+    hook = np.where((x < 0) & (y < 0.735), 1, hook)
+    hanger = np.minimum.reduce([hook, line(0, 0.66, 0, 0.58, 0.035), line(0, 0.58, 0.31, 0.33, 0.04),
+                                line(0, 0.58, -0.31, 0.33, 0.04), line(-0.31, 0.33, 0.31, 0.33, 0.04)])
+    inside, mark = (np.clip(0.5 - d / soft, 0, 1)[..., None] for d in (tile, hanger))
+    color = np.array([0.99, 0.87, 0.05]) * (1 - mark) + np.array([0.05, 0.05, 0.07]) * mark
+    return np.concatenate([color, inside], axis=2).astype(np.float32)
 
 
-class CP77_PT_bridge_shape(BridgePanel, bpy.types.Panel):
-    bl_label = "Conversion settings"
-    bl_idname = "CP77_PT_bridge_shape"
-    bl_parent_id = "CP77_PT_bridge_open"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("shape", "budget", "split", "push", "gap", "repair", "loosen"):
-            layout.prop(s, name)
-        layout.operator("cp77bridge.reset", icon="LOOP_BACK")
+def load_pictures():
+    try:
+        PICTURES["all"] = made = bpy.utils.previews.new()
+        logo = made.new("logo")
+        logo.icon_size = logo.image_size = (64, 64)
+        logo.icon_pixels_float = logo.image_pixels_float = make_logo().ravel()
+        PICTURES["logo"] = logo.icon_id
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        print(f"[CP77] No logo: {error}")  # only decoration
 
 
-class CP77_PT_bridge_weight(BridgePanel, bpy.types.Panel):
-    bl_label = "3. Tweak and weights"
-    bl_idname = "CP77_PT_bridge_weight"
+def drop_pictures():
+    if "all" in PICTURES:
+        bpy.utils.previews.remove(PICTURES["all"])
+    PICTURES.clear()
 
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        layout.prop(s, "pose")
-        layout.operator("cp77bridge.paint", icon="WPAINT_HLT")
+
+def big_button(layout, operator, highlight=True, **options):
+    row = layout.row()
+    row.scale_y = 1.6
+    return row.operator(operator, depress=highlight, **options)
+
+
+def hint(layout, *lines, icon="INFO"):
+    column = layout.column(align=True)
+    column.enabled = False
+    for number, line in enumerate(lines):
+        column.label(text=line, icon=icon if not number else "BLANK1")
+
+
+def fields(layout, data, *names):
+    column = layout.column()
+    for name in names:
+        column.prop(data, name)
+    return column
+
+
+def draw_top(layout, s, context):
+    if not s.loaded:  # drawing may not change settings, so do it right after
+        bpy.app.timers.register(on_load)
+    row = layout.row()
+    row.label(text="CP77 DAZ Bridge", **(
+        {"icon_value": PICTURES["logo"]} if PICTURES.get("logo") else {"icon": "MATCLOTH"}))
+    version = row.row()
+    version.alignment, version.enabled = "RIGHT", False
+    version.label(text=version_text(bl_info["version"]))
+    draw_update(layout)
+    row = layout.row(align=True)
+    row.scale_y = 1.3
+    for key, label, _description in TABS:
+        if key == "SETUP":
+            row.prop_enum(s, "tab", key, text="", icon="PREFERENCES")
+        else:
+            row.prop_enum(s, "tab", key, text=label)
+    if s.tab in {"CLOTHES", "MOD"}:  # the part that is always open
+        layout.separator(factor=0.5)
+        (draw_clothes if s.tab == "CLOTHES" else draw_mod)(layout, s, context)
+    elif s.tab == "FIT" and not s.garment:
+        hint(layout, "Open clothing first.")
+
+
+def draw_clothes(layout, s, _context):
+    if STATUS["bodies"] == []:
+        hint(layout, "First turn V's body into", "a slider for DAZ Studio.")
+        button = big_button(layout, "wm.context_set_enum", text="Set up V's body", icon="FORWARD")
+        button.data_path, button.value = "scene.cp77_bridge.tab", "SETUP"
+        return
+    garments = [c for c in bpy.data.collections if is_garment(c)]
+    big_button(layout, "cp77bridge.open_job", highlight=not garments, icon="IMPORT")
+    row = layout.row(align=True)
+    row.operator("cp77bridge.open_project", icon="FILE_FOLDER")
+    if not garments and (config_folder() / "autosave.blend").is_file():
+        row.operator("cp77bridge.open_project", text="Recover", icon="RECOVER_LAST").recover = True
+    if garments:
+        layout.template_list("CP77_UL_bridge_garments", "", bpy.data, "collections",
+                             s, "garment_index", rows=min(max(len(garments), 2), 6))
+    else:
+        hint(layout, "Dress Genesis in DAZ Studio,", "then run Scripts > CP77 > Send.")
+
+
+def draw_details(layout, s, _context):
+    garment = s.garment
+    fields(layout, garment, *(("cp77_title", "cp77_outfit_slot") if s.item_files else ("cp77_file",)))
+    if garment.cp77_outfit_slot == "Feet":
+        fields(layout, garment, "cp77_feet", "cp77_heel")
+
+
+def draw_colors(layout, s, _context):
+    garment = s.garment
+    if not garment.cp77_colors:
+        color_button(layout, garment, "START", "COLOR", "Find or make colours")
+        return
+    row = layout.row()
+    row.template_list("CP77_UL_bridge_colors", garment.name, garment, "cp77_colors",
+                      garment, "cp77_color", rows=min(max(len(garment.cp77_colors), 3), 6))
+    side = row.column(align=True)
+    color_button(side, garment, "ADD", "ADD")
+    color_button(side, garment, "REMOVE", "REMOVE")
+    side.separator()
+    side.menu("CP77_MT_bridge_colors", text="", icon="DOWNARROW_HLT")
+    if garment.cp77_color >= len(garment.cp77_colors):
+        return
+    drawn = []
+    for part in garment.cp77_colors[garment.cp77_color].parts:
+        if not part.material or part.material in drawn:
+            continue
+        drawn.append(part.material)
+        column = layout.column(align=True)
+        column.use_property_split = False
+        row = column.row(align=True)
+        row.prop(part, "recolor", text=part.material.get("cp77_name", part.material.name))
+        if part.recolor:
+            row.prop(part, "tint", text="")
+            column.prop(part, "neutral", slider=True)
+            column.prop(part, "light", slider=True)
+
+
+def draw_garment_more(layout, s, _context):
+    garment = s.garment
+    if s.item_files:
+        fields(layout, garment, "cp77_file", "cp77_icon", *(["cp77_price"] if s.atelier else []))
+    fields(layout, garment, *(["cp77_press"] if s.support else []), "cp77_sheer")
+    layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
+
+
+def draw_motion(layout, s, _context):
+    layout.prop(s, "pose")
+    row = layout.row(align=True)
+    row.scale_y = 1.3
+    row.operator("cp77bridge.pose", text="Test").repair = False
+    row.operator("cp77bridge.pose", text="Test and fix", depress=True).repair = True
+
+
+def draw_weights(layout, s, _context):
+    layout.operator("cp77bridge.paint", icon="WPAINT_HLT")
+    fields(layout, s, "weights", "weight_smooth", "only_selected")
+    column = layout.column(align=True)
+    column.operator("cp77bridge.weights", text="Transfer from body")
+    row = column.row(align=True)
+    row.operator("cp77bridge.smooth_weights")
+    row.operator("cp77bridge.tidy_weights")
+    row = column.row(align=True)
+    row.operator("cp77bridge.mirror_weights", text="Left to right").from_left = True
+    row.operator("cp77bridge.mirror_weights", text="Right to left").from_left = False
+
+
+def draw_cloth(layout, s, _context):
+    layout.operator("cp77bridge.import_base", icon="IMPORT")
+    layout.prop(s, "base")
+    layout.operator("cp77bridge.drape", icon="MOD_CLOTH")
+
+
+def draw_conversion(layout, s, _context):
+    hint(layout, "Used when clothing is opened.")
+    fields(layout, s, "body", "shape", "budget", "split", "push", "gap", "repair", "loosen")
+    layout.operator("cp77bridge.reset", icon="LOOP_BACK")
+
+
+def draw_mod(layout, s, _context):
+    layout.use_property_split = True
+    garments = any(is_garment(c) for c in bpy.data.collections)
+    fields(layout, s, "mod_name", "author")
+    if not wolvenkit_cli(s.cli)[0]:
         box = layout.box()
-        box.prop(s, "weights")
-        box.prop(s, "weight_smooth")
-        box.prop(s, "only_selected")
-        box.operator("cp77bridge.weights", icon="MOD_VERTEX_WEIGHT")
-        row = box.row(align=True)
-        row.operator("cp77bridge.smooth_weights")
-        row.operator("cp77bridge.tidy_weights")
-        row = box.row(align=True)
-        row.operator("cp77bridge.mirror_weights", text="Left to right").from_left = True
-        row.operator("cp77bridge.mirror_weights", text="Right to left").from_left = False
-        row = layout.row(align=True)
-        row.operator("cp77bridge.pose", icon="ARMATURE_DATA").repair = False
-        row.operator("cp77bridge.pose", text="Test and fix").repair = True
+        box.label(text="WolvenKit.CLI is needed", icon="ERROR")
+        box.prop(s, "cli", text="")
+    column = layout.column(align=True)
+    big_button(column, "cp77bridge.build", text="Export and install", highlight=garments,
+               icon="PLAY").install = True
+    column.operator("cp77bridge.build", icon="PACKAGE").install = False
 
 
-class CP77_PT_bridge_drape(BridgePanel, bpy.types.Panel):
-    bl_label = "Moving cloth (skirts, dresses)"
-    bl_idname = "CP77_PT_bridge_drape"
-    bl_parent_id = "CP77_PT_bridge_weight"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        layout.operator("cp77bridge.import_base", icon="IMPORT")
-        layout.prop(context.scene.cp77_bridge, "base")
-        layout.operator("cp77bridge.drape", icon="MOD_CLOTH")
+def draw_store(layout, s, _context):
+    layout.active = s.atelier
+    row = layout.row(align=True)
+    row.prop(s, "store_name", text="Name")
+    row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
+    row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
+    layout.prop(s, "store_icon")
 
 
-class CP77_PT_bridge_export(BridgePanel, bpy.types.Panel):
-    bl_label = "4. Export"
-    bl_idname = "CP77_PT_bridge_export"
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        layout.prop(s, "support")
-        if s.support:
-            layout.prop(s, "support_offset")
-            layout.prop(s, "presses")
-        layout.prop(s, "textures")
-        if s.textures:
-            layout.prop(s, "texture_size")
-        layout.prop(s, "all_bodies")
-        layout.prop(s, "output")
-        row = layout.row()
-        row.scale_y = 1.5
-        row.operator("cp77bridge.finish", icon="EXPORT")
+def draw_share(layout, s, _context):
+    layout.prop(s, "version")
+    row = layout.row(align=True)
+    row.operator("cp77bridge.poster", text="Poster")
+    row.operator("cp77bridge.release", text="ZIP for Nexus")
 
 
-class CP77_PT_bridge_project(BridgePanel, bpy.types.Panel):
-    bl_label = "5. Mod project"
-    bl_idname = "CP77_PT_bridge_project"
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        layout.operator("cp77bridge.open_project", icon="FILE_FOLDER")
-        if not any(c.get("cp77_auto") for c in bpy.data.collections) and (
-                config_folder() / "autosave.blend").is_file():
-            layout.operator("cp77bridge.open_project", text="Recover unsaved clothing",
-                            icon="RECOVER_LAST").recover = True
-        for name in ("prefix", "mod_name", "author"):
-            layout.prop(s, name)
-        garments = [c for c in bpy.data.collections if c.get("cp77_auto") and not c.hide_viewport]
-        for garment in garments:
-            box = layout.box()
-            box.prop(garment, "cp77_export", text=garment.get("cp77_item", garment.name))
-            if garment.cp77_export:
-                column = box.column(align=True)
-                if s.item_files:
-                    column.prop(garment, "cp77_title")
-                    column.prop(garment, "cp77_outfit_slot")
-                column.prop(garment, "cp77_file")
-                if s.item_files:
-                    column.prop(garment, "cp77_icon")
-                    if s.atelier:
-                        column.prop(garment, "cp77_price")
-                if s.support:
-                    column.prop(garment, "cp77_press")
-                column.prop(garment, "cp77_sheer")
-                if garment.cp77_outfit_slot == "Feet":
-                    column.prop(garment, "cp77_feet")
-                    column.prop(garment, "cp77_heel")
-                draw_colors(box, garment)
-        if garments and s.item_files:
-            box = layout.box()
-            box.prop(s, "atelier")
-            if s.atelier:
-                column = box.column(align=True)
-                row = column.row(align=True)
-                row.prop(s, "store_name")
-                row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
-                row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
-                column.prop(s, "store_icon")
-        if not wolvenkit_cli(s.cli)[0]:
-            layout.label(text="WolvenKit.CLI is needed:", icon="ERROR")
-            layout.prop(s, "cli")
-        column = layout.column()
-        column.scale_y = 1.5
-        column.operator("cp77bridge.build", text="Export and install", icon="PLAY").install = True
-        column.operator("cp77bridge.build", icon="PACKAGE").install = False
+def draw_mod_more(layout, s, _context):
+    fields(layout, s, "prefix", "appearance", "item_files", "daz_colors", "all_bodies")
+    fields(layout, s, "support", *(["support_offset", "presses"] if s.support else []))
+    fields(layout, s, "textures", *(["texture_size"] if s.textures else []))
 
 
-class CP77_PT_bridge_share(BridgePanel, bpy.types.Panel):
-    bl_label = "6. Share"
-    bl_idname = "CP77_PT_bridge_share"
+def draw_glb(layout, s, _context):
+    hint(layout, "To build the mod in WolvenKit yourself.")
+    layout.prop(s, "output")
+    layout.operator("cp77bridge.finish", icon="EXPORT")
+
+
+def draw_body(layout, s, _context):
+    if STATUS["bodies"]:
+        hint(layout, f"Ready: {', '.join(STATUS['bodies'])}", icon="CHECKMARK")
+    fields(layout, s, "figure", *(["figure_file"] if s.figure == "CUSTOM" else []), "label", "code")
+    big_button(layout, "cp77bridge.prepare", highlight=not STATUS["bodies"])
+
+
+def draw_folders(layout, s, _context):
+    column = layout.column()
+    for name, label in (("library", "DAZ library"), ("game", "Game"), ("cli", "WolvenKit"),
+                        ("projects", "Projects"), ("output", "Output")):
+        column.prop(s, name, text=label)
+
+
+def draw_about(layout, s, _context):
+    layout.use_property_split = False
+    layout.prop(s, "auto_check")
+    layout.operator("cp77bridge.update", icon="FILE_REFRESH")
+    draw_credits(layout)
+
+
+def has_garment(s):
+    return bool(s.garment) and is_garment(s.garment)
+
+
+def is_open(s):
+    return bool(s.garment)
+
+
+def is_ready(s):
+    return STATUS["bodies"] != []
+
+
+PANELS = (  # tab, name, label ("" = no header), drawing, options
+    ("", "top", "", draw_top, {}),
+    ("CLOTHES", "details", "Garment", draw_details, {"when": has_garment}),
+    ("CLOTHES", "colors", "Colours", draw_colors, {"when": has_garment}),
+    ("CLOTHES", "garment_more", "More", draw_garment_more, {"when": has_garment, "closed": True}),
+    ("FIT", "motion", "Motion", draw_motion, {"when": is_open}),
+    ("FIT", "weights", "Weights", draw_weights, {"when": is_open}),
+    ("FIT", "cloth", "Moving cloth", draw_cloth, {"when": is_open, "closed": True}),
+    ("FIT", "conversion", "Conversion", draw_conversion, {"closed": True}),
+    ("MOD", "store", "Virtual Atelier store", draw_store, {
+        "toggle": "atelier", "when": lambda s: s.item_files}),
+    ("MOD", "share", "Share", draw_share, {}),
+    ("MOD", "mod_more", "Options", draw_mod_more, {"closed": True}),
+    ("MOD", "glb", "Export .glb only", draw_glb, {"closed": True}),
+    ("SETUP", "body", "V's body", draw_body, {}),
+    ("SETUP", "folders", "Folders", draw_folders, {"when": is_ready}),
+    ("SETUP", "about", "About", draw_about, {}),
+)
+
+
+def make_panel(order, tab, name, label, drawing, options):
+    when, toggle = options.get("when"), options.get("toggle")
+
+    def poll(_cls, context):
+        s = context.scene.cp77_bridge
+        return not tab or (s.tab == tab and (not when or when(s)))
 
     def draw(self, context):
-        layout = self.layout
-        layout.prop(context.scene.cp77_bridge, "version")
-        layout.operator("cp77bridge.poster", icon="IMAGE_DATA")
-        layout.operator("cp77bridge.release", icon="PACKAGE")
+        self.layout.use_property_split = bool(label)
+        self.layout.use_property_decorate = False
+        drawing(self.layout, context.scene.cp77_bridge, context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.cp77_bridge, toggle, text="")
+
+    made = f"CP77_PT_bridge_{name}"
+    return type(made, (bpy.types.Panel,), {
+        "bl_idname": made, "bl_label": label or name, "bl_space_type": "VIEW_3D",
+        "bl_region_type": "UI", "bl_category": "CP77 DAZ", "bl_order": order,
+        "bl_options": ({"DEFAULT_CLOSED"} if options.get("closed") else set()) if label
+        else {"HIDE_HEADER"},
+        "poll": classmethod(poll), "draw": draw, **({"draw_header": draw_header} if toggle else {})})
 
 
-class CP77_PT_bridge_project_more(BridgePanel, bpy.types.Panel):
-    bl_label = "Project settings"
-    bl_idname = "CP77_PT_bridge_project_more"
-    bl_parent_id = "CP77_PT_bridge_project"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        s, layout = context.scene.cp77_bridge, self.layout
-        for name in ("daz_colors", "item_files", "appearance", "projects", "cli", "game"):
-            layout.prop(s, name)
-
-
-class CP77_PT_bridge_credits(BridgePanel, bpy.types.Panel):
-    bl_label = "Credits"
-    bl_idname = "CP77_PT_bridge_credits"
-    bl_options = {"HIDE_HEADER"}
-
-    def draw(self, _context):
-        layout = self.layout
-        draw_credits(layout)
-
-
-CLASSES = [item for name, item in list(globals().items()) if name.startswith("CP77_OT_")]
-CLASSES += [item for name, item in list(globals().items()) if name.startswith(("CP77_PT_", "CP77_MT_"))]
-CLASSES += [CP77_UL_bridge_colors]
+CLASSES = [item for name, item in list(globals().items())
+           if name.startswith(("CP77_OT_", "CP77_MT_", "CP77_UL_"))]
+CLASSES += [make_panel(order, *row) for order, row in enumerate(PANELS)]
 CLASSES = [CP77ColorPart, CP77Color, CP77BridgePreferences, CP77BridgeSettings, *CLASSES]
 
 
@@ -8375,7 +8529,6 @@ def garment_props():
                 ("OFF", "Leave as it is", "For see-through or very open clothing")]),
         "cp77_colors": CollectionProperty(type=CP77Color),
         "cp77_color": IntProperty(update=change_color),
-        "cp77_open": BoolProperty(name="Colours", description="Show the colours of this garment"),
         "cp77_sheer": EnumProperty(
             name="Sheer", description="Soft layer for lace, net and other thin fabric", items=[
                 ("AUTO", "Automatic", "Only when a good part of the fabric is half see-through"),
@@ -8408,6 +8561,7 @@ def register():
     bpy.types.Scene.cp77_bridge = PointerProperty(type=CP77BridgeSettings)
     for name, prop in garment_props().items():
         setattr(bpy.types.Collection, name, prop)
+    load_pictures()
     for name, handler in HANDLERS:
         if hasattr(bpy.app.handlers, name):
             getattr(bpy.app.handlers, name).append(handler)
@@ -8422,6 +8576,7 @@ def unregister():
             getattr(bpy.app.handlers, name).remove(handler)
     if bpy.app.timers.is_registered(backup_timer):
         bpy.app.timers.unregister(backup_timer)
+    drop_pictures()
     del bpy.types.Scene.cp77_bridge
     for name in garment_props():
         delattr(bpy.types.Collection, name)

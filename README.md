@@ -24,11 +24,12 @@ Later versions can be installed with the update button in that tab.
 
 ## Use
 
-1. **Body to DAZ morph:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. Two sliders appear in **Parameters > Actor > CP77**: **CP77 _body_** for body and head with flat feet, and **CP77 _body_ Heels** to raise the heels.
-2. **Open clothing from DAZ:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing.
-3. **Tweak and weights:** edit the shape, test poses and paint weights. To turn a one-piece garment into a top and a bottom, select the faces of one part and click **Split off selected part**.
-4. **Export:** click **Finish and export**, then import the `.glb` in WolvenKit. Or let step 5 do that.
-5. **Mod project:** type a mod name and author. The prefix is put before the mod, item and store names (`ryb VP` in the game, `ryb_VP` in file names and item IDs); change it to your own. Each garment has its own name, file name and slot; the list has every [Equipment-EX](https://github.com/psiberx/cp2077-equipment-ex) slot. Then click one of these:
+The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**.
+
+1. **Setup:** click **Create morph from body .glb** and pick the body, both arms and optionally the head, exported with WolvenKit. Restart DAZ Studio. Two sliders appear in **Parameters > Actor > CP77**: **CP77 _body_** for body and head with flat feet, and **CP77 _body_ Heels** to raise the heels.
+2. **Clothes:** dress Genesis in DAZ Studio, then run **Scripts > CP77 > CP77 Send _body_**. Blender opens with the clothing. Bows, buttons and buckles are joined to the garment they hang on. Click a garment in the list to change its name, slot and colours; the rest is under **More**, such as **Split off selected part** to turn a one-piece garment into a top and a bottom.
+3. **Fit:** edit the shape, test poses and paint weights.
+4. **Mod:** type a mod name and author. The prefix is put before the mod, item and store names (`ryb VP` in the game, `ryb_VP` in file names and item IDs); change it to your own. Each garment has its own name, file name and slot; the list has every [Equipment-EX](https://github.com/psiberx/cp2077-equipment-ex) slot. Then click one of these:
 
    - **Export .archive** makes the `.mesh`, `.xbm` and ArchiveXL item files and packs them. The result is in the `packed` folder of the project.
    - **Export and install** also copies the mod to the game.
@@ -41,15 +42,17 @@ Later versions can be installed with the update button in that tab.
 
    **Sheer** adds a soft layer for lace and net. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
 
-   **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Below**.
+   **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**.
 
    **Open project** opens the `.cpmodproj` of an earlier mod. It uses the last safety copy, which is saved every two minutes and when Blender closes. If there is none, the clothing is rebuilt from the project's meshes and textures.
+
+   To build the mod in WolvenKit yourself, use **Export .glb only**.
 
    This step needs `WolvenKit.CLI.exe` (a separate download named WolvenKit.Console) and the game. In the game you need RED4ext, TweakXL, ArchiveXL and Cyber Engine Tweaks. Without Equipment-EX the items use the normal clothing slots.
 
    The file formats follow WolvenKit's source code. Clothing made this way has been worn in the game; the icons, the store, the colours, the soft layer and the feet have not been tested there yet. Items are for female V, and cloth physics still has to be added by hand.
 
-6. **Share:** **Make poster** renders a picture with all colours. **Make ZIP for Nexus** packs the last export and writes a draft of the description with the requirements.
+5. **Mod > Share:** **Poster** renders a picture with all colours. **ZIP for Nexus** packs the last export and writes a draft of the description with the requirements.
 
 Folders and settings are saved outside the add-on, so updates and new files do not reset them.
 
