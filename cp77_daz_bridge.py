@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 11, 2),
+    "version": (5, 11, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3694,9 +3694,23 @@ def restore_bone_axes(path):
     return True
 
 
+def drop_empty_groups(meshes):
+    """Remove vertex groups that hold no weight. WolvenKit refuses to export a mesh with them."""
+    removed = 0
+    for obj in meshes:
+        used = set()
+        for vertex in obj.data.vertices:
+            used.update(g.group for g in vertex.groups if g.weight > 1e-6)
+        for group in [g for g in obj.vertex_groups if g.index not in used]:
+            obj.vertex_groups.remove(group)
+            removed += 1
+    return removed
+
+
 def export_garment(context, collection, path):
     meshes = [o for o in collection.all_objects if o.type == "MESH"]
     rig = armature_of(collection)
+    drop_empty_groups(meshes)
     if path.exists():
         backup = path.with_suffix(".glb.bak")
         if not backup.exists():
