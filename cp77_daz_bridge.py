@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 20, 0),
+    "version": (5, 21, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -7680,9 +7680,10 @@ def look_materials(project, item, objects, size, made, seen, lines, garment):
                 raw, name, size, lines, seen,
                 style if style != "FILM" or slot_of(obj) in layered else "CUTOUT")}
         if obj.get("cp77_sheer"):
-            soft = f"{key}|sheer"
+            glass = obj["cp77_sheer"] == "glass"
+            soft = f"{key}|{'glass' if glass else 'sheer'}"
             if soft not in made:
-                made[soft] = sheer_material(made[key], glass_shader(project)[0])
+                made[soft] = sheer_material(made[key], glass)
             key = soft
         chunks.append(made[key]["name"])
     return chunks
@@ -7945,8 +7946,11 @@ def soft_faces(obj, count=128):
     return best > 0.02
 
 
-def add_sheer(garment, objects, colors, lines, project):
-    """A layer that really blends, for the thin parts. Returns (all objects, new objects)."""
+def add_sheer(garment, objects, colors, lines, project, body=None):
+    """Layers that really blend, for the thin parts. Returns (all objects, new objects).
+    Thin fabric that lies on the skin gets a decal layer: it shows the fabric's own colours and
+    pattern, but only where there is something right behind it. Thin fabric that hangs free
+    (a skirt) gets the game's see-through cloth (glass), which shows everywhere."""
     if thin_style(garment) != thin_style(garment, project):
         lines.append(f"  Film is used instead of Soft: {soft_shader(project)[1]}")
     if thin_style(garment, project) != "FILM":
@@ -7955,21 +7959,35 @@ def add_sheer(garment, objects, colors, lines, project):
     for color in colors:  # all colours share the mesh
         show_color(garment, color)
         flags = [old | soft_faces(obj) for old, obj in zip(flags, objects)]
+    skin = None
+    if body is not None and glass_shader(project)[0]:
+        skin = Surface(*pack(body_meshes(body))[:2])
     added = []
     for obj, thin in zip(objects, flags):
-        if thin.any():
-            slot_of(obj)
+        if not thin.any():
+            continue
+        slot_of(obj)
+        loose = np.zeros(len(thin), bool)
+        if skin is not None:
+            world = np.array(obj.matrix_world)
+            centers = np.array([f.center for f in obj.data.polygons]) @ world[:3, :3].T + world[:3, 3]
+            gap = np.linalg.norm(skin.closest(centers)[0] - centers, axis=1)
+            loose = thin & (gap > 0.012)
+        for faces, kind in ((thin & ~loose, "decal"), (loose, "glass")):
+            if not faces.any():
+                continue
             part = obj.copy()
             part.data = obj.data.copy()
-            part["cp77_sheer"] = True
+            part["cp77_sheer"] = kind
             garment.objects.link(part)
-            keep_faces(part.data, thin)
-            if glass_shader(project)[0]:
+            keep_faces(part.data, faces)
+            if kind == "glass":
                 add_back_side(part.data)
             added.append(part)
     for number, part in enumerate(added, len(objects)):
         part.name = f"submesh_{number:02d}_LOD_1"
-        lines.append(f"  submesh_{number:02d} = see-through layer")
+        lines.append(f"  submesh_{number:02d} = see-through layer, "
+                     + ("on the skin" if part["cp77_sheer"] == "decal" else "hanging free"))
     bpy.context.view_layer.update()
     return body_meshes(garment) if added else objects, added
 
@@ -7995,15 +8013,17 @@ def sheer_material(base, glass=False):
     """Material of the see-through layer, with the textures of the fabric it belongs to."""
     if glass:
         sheer = base["sheer"]
-        files = {"MaskTexture": sheer["mask"], "Roughness": base["files"]["Roughness"]}
+        files = {"MaskTexture": sheer["mask"]}
         if "Normal" in base["files"]:
             files["Normal"] = base["files"]["Normal"]
         tint = [int(round(255 * float(np.clip(value, 0, 1)))) for value in sheer["tint"]]
-        values = {"Opacity": 1.0, "IOR": 1.0, "BlurRadius": 0.0,
-                  "MaskOpacity": float(np.clip(sheer["opacity"] * 1.15, 0.15, 0.95)),
+        # the wiki's see-through cloth: fully rough (milky, not clear) and IOR 0.3
+        values = {"Opacity": 1.0, "IOR": 0.3, "BlurRadius": 0.0, "GlassRoughnessBias": 0.0,
+                  "MaskOpacity": float(np.clip(sheer["opacity"] * 1.3, 0.3, 0.95)),
                   "NormalStrength": 1.0 if "Normal" in base["files"] else 0.0}
-        return {"name": f"{base['name']}_sheer", "files": files, "masked": True,
-                "shader": GLASS_SHADER, "values": values, "colors": {"TintColor": tint}}
+        return {"name": f"{base['name']}_glass", "files": files, "masked": True,
+                "shader": GLASS_SHADER, "values": values, "colors": {"TintColor": tint},
+                "game_files": {"Roughness": "base\\materials\\placeholder\\white.xbm"}}
     files = {"DiffuseTexture": base["thin"], "RoughnessTexture": base["files"]["Roughness"],
              "MetalnessTexture": base["files"]["Metalness"]}
     if "Normal" in base["files"]:
@@ -8262,6 +8282,7 @@ def project_mesh(project, item, glb, container, materials, looks):
         folder = in_project(project, "archive", item, "textures")
         material["paths"] = {c: game_path(project, folder / f"{p.stem}.xbm")
                              for c, p in material["files"].items()}
+        material["paths"].update(material.get("game_files", {}))  # textures of the game itself
     with tempfile.TemporaryDirectory(prefix="cp77_mesh_") as work:
         work = Path(work)
         mesh, text = work / target.name, work / f"{target.name}.json"
@@ -9605,7 +9626,7 @@ def finish_item(garment, body, config, folder, project=None):
             if slot in COVER_GENITALS:  # else they poke through tight underwear and pants
                 tags = [*tags, "hide_Genitals"]
             with undo:
-                objects, extra = add_sheer(garment, objects, colors, lines, project)
+                objects, extra = add_sheer(garment, objects, colors, lines, project, body)
                 try:
                     return finish_project(garment, body, config, target, project, name, objects,
                                           lines + notes, slot, tags, colors)
