@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 14, 0),
+    "version": (5, 15, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -8398,6 +8398,29 @@ FABRIC_WORDS = (  # words in names of the item, its materials or textures -> wor
 SHAPE_WORDS = (("mini", "Mini"), ("micro", "Micro"), ("maxi", "Maxi"), ("long", "Long"),
                ("cropped", "Cropped"), ("pleated", "Pleated"), ("ruffled|ruffle|ruffles|frilly", "Ruffled"),
                ("strappy", "Strappy"), ("wrap", "Wrap"), ("open", "Open"), ("high waist|high waisted", "High-Waist"))
+# A catchy first word, picked from the product name, so every part of one set shares it. They
+# suit any clothing, so a thong, a necklace and shoes of one set can all be "Moonlit".
+THEMES = ("Moonlit", "Midnight", "Vixen", "Starlight", "Afterglow", "Twilight", "Siren", "Rose Noir",
+          "Black Orchid", "Eclipse", "Aurora", "Neon", "Chrome", "Nova", "Halo", "Mirage", "Muse",
+          "Allure", "Ember", "Stardust", "Obsidian", "Sapphire", "Crimson", "Ivory", "Phantom", "Lotus",
+          "Venom", "Paradise", "Daydream", "Wildfire")
+
+
+def product_key(label):
+    """The product part of a DAZ name: 'LA_Soft_Thong_G8' -> 'la soft'."""
+    own = name_words(label)
+    kind_words = {w for words, _n in KINDS if re.search(rf" ({words}) ", own)
+                  for w in words.replace("|", " ").split()}
+    fabric = {w for words, _n in (*FABRIC_WORDS, *SHAPE_WORDS) for w in words.replace("|", " ").split()}
+    return " ".join(sorted(set(own.split()) - kind_words - fabric - {
+        "g", "8", "9", "8f", "9f", "f", "genesis", "female", "male", "iray", "dforce"}))
+
+
+def theme_word(label, turn=0):
+    seed = int(hashlib.sha1(product_key(label).encode()).hexdigest(), 16)
+    return THEMES[(seed + turn) % len(THEMES)]
+
+
 SLOT_KINDS = {"LegsInner": "Panties", "TorsoUnder": "Bra", "LegsOuter": "Skirt", "LegsMiddle": "Pants",
               "TorsoOuter": "Jacket", "TorsoInner": "Top", "BodyInner": "Bodysuit", "BodyMiddle": "Jumpsuit",
               "Feet": "Shoes", "Hands": "Gloves", "Head": "Hat", "NecklaceShort": "Necklace",
@@ -8406,13 +8429,14 @@ SLOT_KINDS = {"LegsInner": "Panties", "TorsoUnder": "Bra", "LegsOuter": "Skirt",
 
 def name_words(text):
     """'LA_Soft_NightgownG8' -> 'la soft nightgown g 8'"""
+    text = unquote(text)
     text = re.sub(r"([a-z])([A-Z])|([A-Za-z])(\d)|(\d)([A-Za-z])", lambda m: " ".join(filter(None, (
         m[1], m[2])) if m[1] else filter(None, (m[3], m[4])) if m[3] else filter(None, (m[5], m[6]))), text)
     return " " + " ".join(re.findall("[a-z0-9]+", unquote(text).lower())) + " "
 
 
-def friendly_title(label, garment=None):
-    """A short name that describes the clothing: 'LA_Soft_Thong_G8' -> 'Lace Thong'."""
+def friendly_title(label, garment=None, turn=None):
+    """A catchy name that still says what it is: 'LA_Soft_Thong_G8' -> 'Moonlit Lace Thong'."""
     own = name_words(label)
     extra = ""
     if garment is not None:
@@ -8438,24 +8462,31 @@ def friendly_title(label, garment=None):
         if any("Opacity" in material_textures(m) for obj in body_meshes(garment)
                for m in obj.data.materials if m):
             picked.append("Sheer")
-    if kind and not picked:  # keep one word of the product name that is not a code: 'Soft Thong'
-        noise = {"genesis", "female", "male", "iray", "dforce", "outfit", "set", "for", "the", "and",
-                 "with", "base", "new", "my"}
-        kind_words = set(name_words(kind).split()) | {w for words, _n in KINDS if re.search(
-            rf" ({words}) ", own) for w in words.replace("|", " ").split()}
-        for word in re.findall("[A-Za-z]+", unquote(label).replace("_", " ")):
-            low = word.lower()
-            if (len(word) > 2 and not (word.isupper() and len(word) <= 4) and low not in noise
-                    and low not in kind_words):
-                picked.append(word[:1].upper() + word[1:].lower())
-                break
     if kind:
-        return " ".join([*picked, kind])
+        if turn is None:
+            turn = free_turn(label, garment)
+        theme = theme_word(label, turn)
+        room = max(0, 4 - len(theme.split()) - len(kind.split()))  # four words at most
+        return " ".join([theme, *picked[:room], kind])
     # no kind of clothing: the DAZ name without codes such as AH, BLO, G8
     left = [w for w in re.findall("[A-Za-z]+", unquote(label).replace("_", " "))
             if not (w.isupper() and len(w) <= 4) and w.lower() not in {"g", "genesis", "female", "male",
                                                                        "iray", "dforce", "gf"}]
     return " ".join(w[:1].upper() + w[1:] for w in left) or unquote(label).replace("_", " ")
+
+
+def free_turn(label, garment=None):
+    """0, unless another product in Blender already has this theme: then the next free one."""
+    taken = set()
+    for other in bpy.data.collections:
+        if other == garment or not other.get("cp77_auto") or not getattr(other, "cp77_title", ""):
+            continue
+        if product_key(other.get("cp77_daz_label", "")) != product_key(label):
+            taken.add(other.cp77_title.split(" ")[0])
+    for turn in range(len(THEMES)):
+        if theme_word(label, turn).split(" ")[0] not in taken:
+            return turn
+    return 0
 
 
 def label_garment(garment, name, title=""):
@@ -11587,14 +11618,15 @@ class CP77_OT_bridge_hollows(BridgeOperator, bpy.types.Operator):
 class CP77_OT_bridge_nice_name(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.nice_name"
     bl_label = "Suggest a name"
-    bl_description = ("Name the item after what it is, for example 'Sheer Lace Nightgown', instead of "
-                      "the product code from DAZ")
+    bl_description = ("A catchy name that says what the item is, for example 'Moonlit Lace Nightgown', "
+                      "instead of the product code from DAZ. Click again for another one")
 
     def work(self, _context, settings):
         garment = settings.garment
         label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
-        garment.cp77_title = friendly_title(label, garment)
-        return f"Name: {garment.cp77_title}"
+        garment["cp77_name_turn"] = garment.get("cp77_name_turn", free_turn(label, garment) - 1) + 1
+        garment.cp77_title = friendly_title(label, garment, garment["cp77_name_turn"])
+        return f"Name: {garment.cp77_title} (click again for another)"
 
 
 class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
