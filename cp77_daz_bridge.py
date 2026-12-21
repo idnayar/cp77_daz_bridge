@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 16, 0),
+    "version": (5, 17, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -85,7 +85,7 @@ DEFAULTS = {
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
-          "repo", "auto_check", "mod_name", "author", "appearance", "projects", "item_files",
+          "repo", "auto_check", "mod_name", "line_name", "author", "appearance", "projects", "item_files",
           "store_name", "store_icon", "prefix", "version")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
@@ -8503,10 +8503,10 @@ JEWEL_KINDS = {"Necklace", "Choker", "Earrings", "Bracelet"}
 DRESS_KINDS = {"Dress", "Gown", "Skirt", "Mini Skirt", "Blouse", "Heels"}
 
 
-def name_ideas(label, garment=None, round_=0, count=8):
+def name_ideas(label, garment=None, round_=0, count=8, kind=None):
     """[(first words, full name)]: a few theme words and a few moods, new ones every round."""
-    picked, kind = describe(label, garment)
-    kind = kind or "Outfit"
+    picked, found = describe(label, garment)
+    kind = kind or found or "Outfit"
     group = ("night" if kind in NIGHT_KINDS else "jewel" if kind in JEWEL_KINDS
              else "dress" if kind in DRESS_KINDS else "street")
     seed = int(hashlib.sha1(f"{product_key(label)}|{round_}".encode()).hexdigest(), 16)
@@ -9075,8 +9075,8 @@ def write_state(project, config):
     saved = config["settings"]
     state = read_state(project["root"])
     items = {**state.get("items", {}), **project["made"]}
-    state = {**{k: saved.get(k, "") for k in ("mod_name", "author", "appearance", "store_name",
-                                              "store_icon")},
+    state = {**{k: saved.get(k, "") for k in ("mod_name", "line_name", "author", "appearance",
+                                              "store_name", "store_icon")},
              "prefix": saved.get("prefix", PREFIX),
              "ids": [{k: p[k] for k in ("tag", "parts")} for p in (*earlier_names(project), project)],
              "items": {k: v for k, v in items.items()
@@ -9828,6 +9828,7 @@ def open_job(job):
                 lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
     if garments and options["daz_colors"] and hasattr(garments[0], "cp77_colors"):
         lines += ["", "Colours", *safe_colors(garments, config)]
+    give_line_name(garments)
     if hasattr(bpy.context.scene, "cp77_bridge"):
         settings = bpy.context.scene.cp77_bridge
         settings.body = body
@@ -10252,6 +10253,8 @@ def adopt_project(root):
     settings.mod_name = name if name and known else names[1] if known else root.name
     settings.author = state.get("author", author)
     settings.store_name = state.get("store_name", "")
+    if state.get("line_name"):
+        settings.line_name = state["line_name"]
     for key in ("appearance", "store_icon"):
         if key in state:
             setattr(settings, key, state[key])
@@ -10718,6 +10721,11 @@ def saved_props():
                         "and item IDs use _ instead of spaces"),
         "mod_name": StringProperty(
             name="Mod name", description="Name of the mod, without the prefix"),
+        "line_name": StringProperty(
+            name="Item name",
+            description="One catchy name for every item of this mod. Only the part of the clothing "
+                        "and the colour differ: Phantom gives 'Phantom Thong Black' and 'Phantom "
+                        "Necklace Red'. Empty: one is picked when clothing arrives"),
         "author": StringProperty(
             name="Author", description="Written in the project. Without a prefix it is also the "
                                        "first folder inside the mod"),
@@ -10824,6 +10832,30 @@ def saved_props():
         prop.keywords["update"] = remember(name)
         if name in DEFAULTS:
             prop.keywords["default"] = DEFAULTS[name]
+    saving, naming = made["line_name"].keywords["update"], made["mod_name"].keywords["update"]
+
+    def new_line_name(settings, context):
+        saving(settings, context)
+        if not _loading:
+            names = saved_line_names()
+            names[settings.mod_name.strip()] = settings.line_name
+            store({"line_names": names})  # one item name per mod
+            retitle_all(settings.line_name)
+
+    def new_mod_name(settings, context):
+        global _loading
+        naming(settings, context)
+        if _loading:
+            return
+        known = saved_line_names().get(settings.mod_name.strip(), "")
+        _loading = True  # the clothing keeps its names until a new item name is chosen
+        try:
+            settings.line_name = known
+        finally:
+            _loading = False
+        store({"line_name": known})
+    made["line_name"].keywords["update"] = new_line_name
+    made["mod_name"].keywords["update"] = new_mod_name
     return made
 
 
@@ -11675,6 +11707,46 @@ class CP77_OT_bridge_nice_name(BridgeOperator, bpy.types.Operator):
         return f"Name: {garment.cp77_title} (click again for another)"
 
 
+def garment_label(garment):
+    return garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
+
+
+def retitle_all(line):
+    """Every garment: '<item name> <part>'. Two parts of the same kind also get their fabric or a number."""
+    line = " ".join(line.split())
+    if not line:
+        return
+    garments = [g for g in my_garments() if hasattr(g, "cp77_title")]
+    described = {g: describe(garment_label(g), g) for g in garments}
+    titles = {g: f"{line} {kind or 'Outfit'}" for g, (_picked, kind) in described.items()}
+    plain = list(titles.values())
+    for g, (picked, kind) in described.items():
+        if plain.count(titles[g]) > 1 and picked:
+            titles[g] = f"{line} {' '.join(picked[:1])} {kind or 'Outfit'}"
+    seen = {}
+    for g in garments:
+        seen[titles[g]] = seen.get(titles[g], 0) + 1
+        g.cp77_title = titles[g] if seen[titles[g]] == 1 else f"{titles[g]} {seen[titles[g]]}"
+
+
+def saved_line_names():
+    try:
+        return dict(read_config()["settings"].get("line_names", {}))
+    except (ValueError, OSError, KeyError):
+        return {}
+
+
+def give_line_name(garments):
+    """Clothing that just arrived: the mod's item name, picked from the first one if there is none yet."""
+    if not garments or not hasattr(bpy.context.scene, "cp77_bridge"):
+        return
+    settings = bpy.context.scene.cp77_bridge
+    if not settings.line_name.strip():
+        settings.line_name = theme_word(garment_label(garments[0]))  # also renames every garment
+    else:
+        retitle_all(settings.line_name)
+
+
 NAME_IDEAS = []  # (first words, name); kept here because Blender needs the strings to live on
 
 
@@ -11686,51 +11758,37 @@ def name_idea_items(_self, _context):
 class CP77_OT_bridge_name_ideas(bpy.types.Operator):
     bl_idname = "cp77bridge.name_ideas"
     bl_label = "Name ideas"
-    bl_description = ("Suggest catchy names that still say what the item is, such as 'Moonlit Lace "
-                      "Thong' or 'Sultry Sheer Nightgown'. Click again for new ideas")
+    bl_description = ("Suggest a catchy item name for the whole mod, such as 'Phantom' or 'Sultry': every "
+                      "item becomes '<name> <part> <colour>'. Click again for new ideas")
     bl_options = {"REGISTER", "UNDO"}
 
     choice: EnumProperty(name="Name", items=name_idea_items)
-    whole_set: BoolProperty(
-        name="Same first word for the whole set", default=True,
-        description="Other parts of this product (same DAZ product name) get the same first word, "
-                    "so they look like one collection in the store")
 
     def invoke(self, context, _event):
-        garment = context.scene.cp77_bridge.garment
-        if not garment:
-            self.report({"ERROR"}, "Choose a garment first.")
-            return {"CANCELLED"}
-        label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
-        garment["cp77_idea_round"] = garment.get("cp77_idea_round", -1) + 1
-        NAME_IDEAS[:] = name_ideas(label, garment, garment["cp77_idea_round"])
-        return context.window_manager.invoke_props_dialog(self, width=380)
+        settings = context.scene.cp77_bridge
+        garments = my_garments()
+        kinds = [describe(garment_label(g), g)[1] or "Outfit" for g in garments] or ["Outfit"]
+        lead_kind = max(set(kinds), key=kinds.count)  # the moods follow the most common kind
+        label = garment_label(garments[0]) if garments else settings.mod_name
+        settings["cp77_idea_round"] = settings.get("cp77_idea_round", -1) + 1
+        ideas = name_ideas(label, None, settings["cp77_idea_round"], kind=lead_kind)
+        parts = sorted(set(kinds), key=kinds.index)[:3]
+        NAME_IDEAS[:] = [(lead, f"{lead}:  " + ", ".join(f"{lead} {kind}" for kind in parts))
+                         for lead, _name in ideas]
+        return context.window_manager.invoke_props_dialog(self, width=460)
 
     def draw(self, _context):
         layout = self.layout
-        layout.label(text="Pick a name:")
+        layout.label(text="One name for every item; only the part and the colour differ:")
         layout.column(align=True).prop(self, "choice", expand=True)
-        layout.prop(self, "whole_set")
         layout.label(text="Click the button again for new ideas.", icon="INFO")
 
     def execute(self, context):
-        garment = context.scene.cp77_bridge.garment
-        if not garment or not NAME_IDEAS:
+        if not NAME_IDEAS:
             return {"CANCELLED"}
-        lead, name = NAME_IDEAS[int(self.choice)]
-        garment.cp77_title = name
-        label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
-        others = 0
-        if self.whole_set:
-            for other in bpy.data.collections:
-                if other == garment or not other.get("cp77_auto") or not hasattr(other, "cp77_title"):
-                    continue
-                other_label = other.get("cp77_daz_label") or other.get("cp77_item", other.name)
-                if product_key(other_label) == product_key(label):
-                    picked, kind = describe(other_label, other)
-                    other.cp77_title = compose(lead, picked, kind or "Outfit")
-                    others += 1
-        self.report({"INFO"}, f"Name: {name}" + (f", and {others} more of the set" if others else ""))
+        lead = NAME_IDEAS[int(self.choice)][0]
+        context.scene.cp77_bridge.line_name = lead  # renames every garment
+        self.report({"INFO"}, f"Item name: {lead}")
         return {"FINISHED"}
 
 
@@ -11984,7 +12042,6 @@ def draw_details(layout, s, _context):
     if s.item_files:
         row = layout.row(align=True)
         row.prop(garment, "cp77_title")
-        row.operator("cp77bridge.name_ideas", text="Ideas", icon="FONTPREVIEW")
         fields(layout, garment, "cp77_outfit_slot")
     else:
         fields(layout, garment, "cp77_file")
@@ -12074,7 +12131,11 @@ def draw_conversion(layout, s, _context):
 def draw_mod(layout, s, _context):
     layout.use_property_split = True
     garments = any(is_garment(c) for c in bpy.data.collections)
-    fields(layout, s, "mod_name", "author")
+    fields(layout, s, "mod_name")
+    row = layout.row(align=True)
+    row.prop(s, "line_name")
+    row.operator("cp77bridge.name_ideas", text="Ideas", icon="FONTPREVIEW")
+    fields(layout, s, "author")
     if not wolvenkit_cli(s.cli)[0]:
         box = layout.box()
         box.label(text="WolvenKit.CLI is needed", icon="ERROR")
