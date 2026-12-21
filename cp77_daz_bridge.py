@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 13, 0),
+    "version": (5, 14, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -8365,6 +8365,99 @@ def guess_slot(name, objects):
     return "BodyInner" if low < 0.6 else "TorsoInner"
 
 
+# Names that anyone understands, instead of product codes like "AH_BLO_Dress_G8".
+KINDS = (  # (words in the DAZ name, name in the game); first match wins, longer names first
+    ("garter belt|garter|garters|suspender|suspenders", "Garter Belt"), ("crop top|croptop", "Crop Top"),
+    ("tank top|tanktop", "Tank Top"), ("tube top|tubetop|bandeau", "Tube Top"),
+    ("t shirt|tshirt|tee", "T-Shirt"), ("body suit|bodysuit", "Bodysuit"), ("cat suit|catsuit", "Catsuit"),
+    ("night gown|nightgown|nightie|nightdress", "Nightgown"), ("babydoll|baby doll", "Babydoll"),
+    ("negligee", "Negligee"), ("chemise", "Chemise"), ("camisole|cami", "Camisole"), ("teddy", "Teddy"),
+    ("bralette", "Bralette"), ("bra", "Bra"), ("thong|g string|gstring", "Thong"),
+    ("panty|panties|knickers", "Panties"), ("briefs|brief", "Briefs"), ("bikini", "Bikini"),
+    ("swimsuit|swim suit|monokini", "Swimsuit"), ("leotard", "Leotard"), ("lingerie", "Lingerie"),
+    ("pantyhose|tights", "Tights"), ("stockings|stocking|thigh highs", "Stockings"),
+    ("socks|sock", "Socks"), ("leggings", "Leggings"), ("jeans", "Jeans"), ("shorts", "Shorts"),
+    ("pants|trousers", "Pants"), ("miniskirt|mini skirt", "Mini Skirt"), ("skirt", "Skirt"),
+    ("gown", "Gown"), ("dress", "Dress"), ("corset", "Corset"), ("blouse", "Blouse"),
+    ("shirt", "Shirt"), ("sweater|jumper|pullover", "Sweater"), ("hoodie", "Hoodie"),
+    ("cardigan", "Cardigan"), ("jacket", "Jacket"), ("coat", "Coat"), ("vest", "Vest"),
+    ("robe|kimono", "Robe"), ("harness", "Harness"), ("choker", "Choker"), ("necklace|pendant", "Necklace"),
+    ("earrings|earring", "Earrings"), ("bracelet|bangle", "Bracelet"), ("gloves|glove", "Gloves"),
+    ("high heels|heels|pumps|stilettos", "Heels"), ("sandals|sandal", "Sandals"),
+    ("sneakers|sneaker", "Sneakers"), ("boots|boot", "Boots"), ("shoes|shoe", "Shoes"),
+    ("belt", "Belt"), ("hat", "Hat"), ("cap", "Cap"), ("mask", "Mask"), ("glasses|sunglasses", "Glasses"),
+    ("top", "Top"),
+)
+FABRIC_WORDS = (  # words in names of the item, its materials or textures -> word in the game name
+    ("fishnet", "Fishnet"), ("lace|lacy", "Lace"), ("latex", "Latex"), ("vinyl|pvc", "Vinyl"),
+    ("leather", "Leather"), ("satin", "Satin"), ("silk|silky", "Silk"), ("velvet", "Velvet"),
+    ("denim", "Denim"), ("chiffon", "Chiffon"), ("tulle", "Tulle"), ("mesh", "Mesh"),
+    ("sheer", "Sheer"), ("knit|knitted", "Knit"), ("wool", "Wool"), ("cotton", "Cotton"),
+    ("pearl|pearls", "Pearl"), ("chain|chains", "Chain"), ("crystal|crystals", "Crystal"),
+)
+SHAPE_WORDS = (("mini", "Mini"), ("micro", "Micro"), ("maxi", "Maxi"), ("long", "Long"),
+               ("cropped", "Cropped"), ("pleated", "Pleated"), ("ruffled|ruffle|ruffles|frilly", "Ruffled"),
+               ("strappy", "Strappy"), ("wrap", "Wrap"), ("open", "Open"), ("high waist|high waisted", "High-Waist"))
+SLOT_KINDS = {"LegsInner": "Panties", "TorsoUnder": "Bra", "LegsOuter": "Skirt", "LegsMiddle": "Pants",
+              "TorsoOuter": "Jacket", "TorsoInner": "Top", "BodyInner": "Bodysuit", "BodyMiddle": "Jumpsuit",
+              "Feet": "Shoes", "Hands": "Gloves", "Head": "Hat", "NecklaceShort": "Necklace",
+              "NecklaceTight": "Choker", "Waist": "Belt"}
+
+
+def name_words(text):
+    """'LA_Soft_NightgownG8' -> 'la soft nightgown g 8'"""
+    text = re.sub(r"([a-z])([A-Z])|([A-Za-z])(\d)|(\d)([A-Za-z])", lambda m: " ".join(filter(None, (
+        m[1], m[2])) if m[1] else filter(None, (m[3], m[4])) if m[3] else filter(None, (m[5], m[6]))), text)
+    return " " + " ".join(re.findall("[a-z0-9]+", unquote(text).lower())) + " "
+
+
+def friendly_title(label, garment=None):
+    """A short name that describes the clothing: 'LA_Soft_Thong_G8' -> 'Lace Thong'."""
+    own = name_words(label)
+    extra = ""
+    if garment is not None:
+        for obj in body_meshes(garment):
+            for material in obj.data.materials:
+                if not material:
+                    continue
+                extra += name_words(material.get("cp77_name", material.name))
+                for image, *_rest in material_textures(material).values():
+                    extra += name_words(Path(image.filepath).stem if image.filepath else image.name)
+    kind = next((name for words, name in KINDS if re.search(rf" ({words}) ", own)), None)
+    if not kind and garment is not None:
+        kind = SLOT_KINDS.get(guess_slot(label, body_meshes(garment)))
+    picked = []
+    for words, name in SHAPE_WORDS:
+        if re.search(rf" ({words}) ", own) and name not in (kind or "") and len(picked) < 1:
+            picked.append(name)
+    for words, name in FABRIC_WORDS:
+        if len(picked) < 2 and re.search(rf" ({words}) ", own + extra) and name not in (kind or ""):
+            picked.append(name)
+    if garment is not None and not any(p in ("Lace", "Fishnet", "Mesh", "Sheer", "Chiffon", "Tulle")
+                                       for p in picked) and len(picked) < 2:
+        if any("Opacity" in material_textures(m) for obj in body_meshes(garment)
+               for m in obj.data.materials if m):
+            picked.append("Sheer")
+    if kind and not picked:  # keep one word of the product name that is not a code: 'Soft Thong'
+        noise = {"genesis", "female", "male", "iray", "dforce", "outfit", "set", "for", "the", "and",
+                 "with", "base", "new", "my"}
+        kind_words = set(name_words(kind).split()) | {w for words, _n in KINDS if re.search(
+            rf" ({words}) ", own) for w in words.replace("|", " ").split()}
+        for word in re.findall("[A-Za-z]+", unquote(label).replace("_", " ")):
+            low = word.lower()
+            if (len(word) > 2 and not (word.isupper() and len(word) <= 4) and low not in noise
+                    and low not in kind_words):
+                picked.append(word[:1].upper() + word[1:].lower())
+                break
+    if kind:
+        return " ".join([*picked, kind])
+    # no kind of clothing: the DAZ name without codes such as AH, BLO, G8
+    left = [w for w in re.findall("[A-Za-z]+", unquote(label).replace("_", " "))
+            if not (w.isupper() and len(w) <= 4) and w.lower() not in {"g", "genesis", "female", "male",
+                                                                       "iray", "dforce", "gf"}]
+    return " ".join(w[:1].upper() + w[1:] for w in left) or unquote(label).replace("_", " ")
+
+
 def label_garment(garment, name, title=""):
     """Names of a new garment: the files, the name in the game, the slot and the rig."""
     garment["cp77_item"] = safe_name(name)
@@ -9357,6 +9450,9 @@ def open_item(item, fix, body, key, options, shapes=None):
     bpy.data.objects.remove(obj)
     garment["cp77_auto"] = True
     label_garment(garment, name, unquote(item["label"]))
+    garment["cp77_daz_label"] = unquote(item["label"])
+    if hasattr(garment, "cp77_title"):
+        garment.cp77_title = friendly_title(garment["cp77_daz_label"], garment)
     garment["cp77_body_key"] = key
     before, after, _moved = pose_test(
         body_meshes(garment), body, options["repair"] and options["auto_fit"], options["loosen"])
@@ -11488,6 +11584,19 @@ class CP77_OT_bridge_hollows(BridgeOperator, bpy.types.Operator):
                 if moved.max() > 0.001 else "Nothing sinks into a hollow.")
 
 
+class CP77_OT_bridge_nice_name(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.nice_name"
+    bl_label = "Suggest a name"
+    bl_description = ("Name the item after what it is, for example 'Sheer Lace Nightgown', instead of "
+                      "the product code from DAZ")
+
+    def work(self, _context, settings):
+        garment = settings.garment
+        label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
+        garment.cp77_title = friendly_title(label, garment)
+        return f"Name: {garment.cp77_title}"
+
+
 class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.loosen"
     bl_label = "Loosen"
@@ -11735,7 +11844,13 @@ def draw_clothes(layout, s, _context):
 
 def draw_details(layout, s, _context):
     garment = s.garment
-    fields(layout, garment, *(("cp77_title", "cp77_outfit_slot") if s.item_files else ("cp77_file",)))
+    if s.item_files:
+        row = layout.row(align=True)
+        row.prop(garment, "cp77_title")
+        row.operator("cp77bridge.nice_name", text="", icon="FONTPREVIEW")
+        fields(layout, garment, "cp77_outfit_slot")
+    else:
+        fields(layout, garment, "cp77_file")
     layout.prop(garment, "cp77_thin")
     if garment.cp77_thin:
         layout.row().prop(garment, "cp77_thin_mode", expand=True)
