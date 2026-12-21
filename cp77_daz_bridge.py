@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 8, 0),
+    "version": (5, 8, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2702,7 +2702,8 @@ def convert_garments(objects, body_collection, settings):
         pushed = SmallParts(co, tris).keep(pushed, body, settings["gap"])
         move_garment(parts_made, parts, pushed - co)
         co = pushed
-    amount = 0 if is_tight(objects[0].name) else settings.get("hollows", 0)
+    dforce = any(o.type == "MESH" and o.data.get("cp77_dforce") for o in objects)
+    amount = 0 if dforce or is_tight(objects[0].name) else settings.get("hollows", 0)
     if settings["push"] and amount > 0:
         spanned = span_hollows(co, tris, skin, amount, settings["gap"])
         spanned = SmallParts(co, tris).keep(spanned, body, settings["gap"])
@@ -3826,6 +3827,17 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             sColor + sOpacity + "}" + sEnd);
     }
 
+    // dForce clothing: its shape is the result of the simulation, so Blender keeps it.
+    function hasDForce(oObject) {
+        var i;
+        for (i = 0; oObject && i < oObject.getNumModifiers(); i++) {
+            if (oObject.getModifier(i).inherits("DzDForceModifier")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The garment a loose part (bow, button, buckle) is attached to, or null.
     function garmentOf(oNode, oFigure) {
         var oParent = oNode.inherits("DzSkeleton") ? null : oNode.getNodeParent();
@@ -3865,7 +3877,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 [f.uvwIdx1, f.uvwIdx2, f.uvwIdx3].join(",") + (bQuad ? "," + f.uvwIdx4 : "") + "]");
         }
         oFile.writeLine("\"faces\":[" + aFaces.join(",\n") + "],");
-        oFile.writeLine("\"base\":" + sBase + ",");
+        oFile.writeLine("\"base\":" + sBase + ",\"dforce\":" + hasDForce(oObject) + ",");
         writeVertices(oFile, oGeom);
         oFile.writeLine("}" + sEnd);
     }
@@ -4378,7 +4390,10 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
         raise ValueError(f"{label}: has no surface.")
     co = fix(co)
     base = np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3)
-    if shapes or item.get("base"):
+    if item.get("dforce"):
+        mesh["cp77_fit"] = "shape of the dForce simulation in DAZ Studio, kept as it is"
+        mesh["cp77_dforce"] = True
+    elif shapes or item.get("base"):
         tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
         base = daz_to_blender(base)
         if shapes:
@@ -8380,7 +8395,8 @@ def saved_props():
         "hollows": FloatProperty(
             name="Span hollows", min=0, max=1, subtype="FACTOR",
             description=("How far fabric spans the cleavage, the crease under the chest and between "
-                         "the buttocks instead of sinking in. Underwear, socks and gloves stay tight")),
+                         "the buttocks instead of sinking in. Underwear, socks, gloves and clothing "
+                         "simulated with dForce stay as they are")),
         "shape": EnumProperty(name="Fit to body", items=[
             ("BLENDER", "In Blender", "Fit the original clothing straight to V's body"),
             ("DAZ", "From DAZ", "Use the shape that DAZ Studio made with its morph")]),
