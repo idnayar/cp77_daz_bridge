@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 18, 0),
+    "version": (5, 18, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -10079,7 +10079,11 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         return put(mesh)
 
     try:
-        figure = surface("cp77_figure", (0.02, 0.018, 0.022), rough=0.42, coat=0.25)
+        # a mid-tone figure, so dark and light clothing both stand out; lighter for mostly dark clothing
+        shades = [float(np.dot(srgb(np.array(color.swatch[:3])), (0.2126, 0.7152, 0.0722)))
+                  for _label, wear in looks for color in wear.values() if color]
+        tone = 0.11 if shades and np.median(shades) < 0.18 else 0.05
+        figure = surface("cp77_figure", (tone, tone * 0.87, tone * 0.84), rough=0.48, coat=0.15)
         owners = {obj: garment for garment in garments for obj in body_meshes(garment)}
         spin = Matrix(turn.tolist()).to_4x4()
         shapes, tops, bottoms = [], [], []
@@ -10105,7 +10109,7 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
             shapes.append(meshes)
         # head to just below the clothing, and at least down to the knees
         top = max(tops) + 0.07
-        low = min(min(bottoms) - 0.14, top - 1.3)
+        low = min(min(bottoms) - 0.12, top - 1.15)
         low = -0.02 if low < 0.15 else low
         tall = top - low
         band = 0.24  # part of the picture under the figures, for the title
@@ -10159,8 +10163,8 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
               glow("cp77_small", (0.5, 0.47, 0.45)), spacing=1.6)
         # studio light: a big soft key, a fill, and two rims that draw the outline of the dark figures
         middle = foot + (total - foot) / 2
-        light("AREA", 120 * wide, (1.0, 0.95, 0.9), (-wide * 0.35, -6, middle + total * 0.45), (0, 0, middle), wide * 0.6)
-        light("AREA", 35 * wide, (0.9, 0.92, 1.0), (wide * 0.45, -5, middle), (0, 0, middle), wide * 0.5)
+        light("AREA", 220 * wide, (1.0, 0.96, 0.92), (-wide * 0.35, -6, middle + total * 0.45), (0, 0, middle), wide * 0.6)
+        light("AREA", 80 * wide, (0.92, 0.94, 1.0), (wide * 0.45, -5, middle), (0, 0, middle), wide * 0.5)
         light("AREA", 220 * wide, (1.0, 0.6, 0.66), (-wide * 0.6, 1.0, middle + total * 0.2), (0, 0, middle), 0.8)
         light("AREA", 220 * wide, (0.62, 0.72, 1.0), (wide * 0.6, 1.0, middle + total * 0.2), (0, 0, middle), 0.8)
         camera = bpy.data.cameras.new("cp77_poster")
@@ -10181,7 +10185,7 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         scene.cycles.use_denoising = can_denoise()
         try:
             scene.view_settings.view_transform = "AgX"
-            scene.view_settings.look = "AgX - Medium High Contrast"
+            scene.view_settings.look = "AgX - Punchy"
         except TypeError:
             scene.view_settings.view_transform = "Standard"
         render.resolution_x, render.resolution_y = size
