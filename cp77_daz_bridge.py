@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 9, 3),
+    "version": (5, 10, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4104,6 +4104,1375 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 })();
 """
 
+# Scripts > CP77 > CP77 dForce Helper: dForce setup with fabric presets and blowup checks.
+DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
+// CP77 dForce Helper by ryourbee (instagram.com/rayandiakhmad). Part of CP77 DAZ Bridge.
+// Sets up dForce on the clothing in the scene with fabric presets, picks which parts move,
+// and simulates with settings that avoid blowups. Works in DAZ Studio 4.x and 6.x.
+(function () {
+    var TITLE = "CP77 dForce Helper";
+    var VERSION = "1.0";
+    var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|hair|scalp|beard/i;
+    var NOISY = /eyelash|lashes|eyebrow|brows|tear|eye moisture|eyes$/i;
+    var LOOSE = /hair|scalp|beard|ponytail|earring|necklace|choker|piercing|jewel|bracelet|bangle|watch/i;
+
+    // Surface settings, found by their label in the Surfaces pane (Simulation group).
+    var SURFACE = {
+        dynamics: ["Dynamics Strength"],
+        friction: ["Friction"],
+        stretch: ["Stretch Stiffness"],
+        shear: ["Shear Stiffness"],
+        bend: ["Bend Stiffness"],
+        bucklingStiffness: ["Buckling Stiffness"],
+        bucklingRatio: ["Buckling Ratio"],
+        density: ["Density (g/m^2)", "Density"],
+        ratio: ["Contraction-Expansion Ratio", "Contraction Expansion Ratio"],
+        damping: ["Damping"],
+        layer: ["Collision Layer"],
+        offset: ["Collision Offset (cm)", "Collision Offset"],
+        selfCollide: ["Self Collide", "Self-Collide", "Self Collision"]
+    };
+
+    // Simulation Settings pane.
+    var GLOBAL = {
+        memorized: ["Start Bones From Memorized Pose"],
+        stabilize: ["Stabilization Time"],
+        frames: ["Frames To Simulate"],
+        fps: ["Frames Per Second (FPS) Multiplier", "FPS Multiplier", "Frames Per Second Multiplier"],
+        subframes: ["Subframes"],
+        collisionMode: ["Collision Mode"],
+        collisionIterations: ["Collision Iterations"],
+        collisionResolution: ["Collision Mesh Resolution"]
+    };
+
+    // name, values, tip. ratio is Contraction-Expansion (1 = 100%).
+    var FABRICS = [
+        ["Keep current", null, "Leave the fabric values as they are."],
+        ["Cotton", {friction: 0.25, stretch: 0.8, shear: 0.2, bend: 0.3, density: 150, damping: 0.1, ratio: 1.0},
+            "Everyday shirts, dresses and skirts."],
+        ["Silk / satin", {friction: 0.12, stretch: 0.7, shear: 0.1, bend: 0.05, density: 90, damping: 0.1, ratio: 1.0},
+            "Smooth and light, many soft folds."],
+        ["Chiffon / sheer", {friction: 0.1, stretch: 0.6, shear: 0.05, bend: 0.01, density: 45, damping: 0.15, ratio: 1.0},
+            "Very light and floaty."],
+        ["Lace", {friction: 0.2, stretch: 0.6, shear: 0.1, bend: 0.02, density: 60, damping: 0.15, ratio: 1.0},
+            "Thin lace and mesh."],
+        ["Knit / wool", {friction: 0.4, stretch: 0.4, shear: 0.2, bend: 0.4, density: 250, damping: 0.2, ratio: 1.0},
+            "Sweaters, soft and a little stretchy."],
+        ["Denim", {friction: 0.45, stretch: 0.9, shear: 0.5, bend: 1.2, density: 380, damping: 0.15, ratio: 1.0},
+            "Jeans and jackets, stiff folds."],
+        ["Leather", {friction: 0.5, stretch: 1.0, shear: 0.7, bend: 2.0, density: 550, damping: 0.25, ratio: 1.0},
+            "Heavy, holds its shape."],
+        ["Spandex / latex (hugs the body)", {friction: 0.6, stretch: 0.35, shear: 0.2, bend: 0.1, density: 140, damping: 0.15, ratio: 0.94},
+            "Shrinks a little so it follows chest and glutes instead of bridging over them."],
+        ["Elastic tube top", {friction: 0.7, stretch: 0.3, shear: 0.3, bend: 0.15, density: 160, damping: 0.15, ratio: 0.92},
+            "Tight band that grips the body and does not slide down."],
+        ["Loose / oversized", {friction: 0.3, stretch: 0.8, shear: 0.2, bend: 0.3, density: 180, damping: 0.1, ratio: 1.04},
+            "Grows a little so it hangs loosely."]
+    ];
+
+    var MODES = ["Auto", "Cloth", "Stiff", "Pinned", "Off"];
+    var MODE_TIPS = {
+        Auto: "Cloth, but tiny parts (buttons, buckles, studs) stay pinned.",
+        Cloth: "Moves with dForce.",
+        Stiff: "Moves, but keeps its shape: collars, cuffs, waistbands, straps.",
+        Pinned: "Follows the body exactly, no dForce motion (Dynamics Strength 0).",
+        Off: "Left out of the simulation; it does not collide either."
+    };
+
+    var QUALITY = [
+        ["Fast preview", {memorized: true, stabilize: 0.5, fps: 1, collisionMode: "good", collisionIterations: 2}],
+        ["Safe (recommended)", {memorized: true, stabilize: 1.0, fps: 2, collisionMode: "best", collisionIterations: 3}],
+        ["Max safety (slow)", {memorized: true, stabilize: 2.0, fps: 4, collisionMode: "best", collisionIterations: 5,
+            collisionResolution: "high"}]
+    ];
+
+    var oSettings = new DzAppSettings("CP77DAZBridge/dForceHelper");
+    var aItems = [];  // {node, obj, label, hasDForce, checked, layer, manualLayer, mats:[], row, stats}
+    var aRows = [];   // {item, mat} mat == null for an item row
+    var wDlg, wList, wLog, wFabric, wDefault, wQuality, wTop, wSoft, aChecks = {};
+
+    // ------------------------------------------------------------------ helpers
+    function log(sText) {
+        if (wLog) {
+            wLog.append(sText);
+        }
+        print("[CP77 dForce] " + sText);
+    }
+
+    function guard(fFunction) {
+        return function () {
+            try {
+                fFunction();
+            } catch (e) {
+                log("Error: " + e);
+                try {
+                    clearBusyCursor();
+                } catch (ignore) {}
+            }
+        };
+    }
+
+    function fn(oThing, sName) {
+        return oThing && typeof oThing[sName] === "function";
+    }
+
+    function round(n, nPlaces) {
+        var f = Math.pow(10, nPlaces || 2);
+        return Math.round(n * f) / f;
+    }
+
+    function groupName(oGroup) {
+        return oGroup.name !== undefined ? oGroup.name : oGroup.getName();
+    }
+
+    function meshOf(oNode) {
+        var oObject = oNode ? oNode.getObject() : null;
+        var oShape = oObject ? oObject.getCurrentShape() : null;
+        return oShape && oShape.inherits("DzFacetShape") ? oObject : null;
+    }
+
+    function topFigure(oNode) {
+        var oNext;
+        while (oNode) {
+            if (oNode.inherits("DzBone")) {
+                oNode = oNode.getSkeleton();
+                continue;
+            }
+            if (oNode.inherits("DzSkeleton") && oNode.getFollowTarget()) {
+                oNode = oNode.getFollowTarget();
+                continue;
+            }
+            oNext = oNode.getNodeParent();
+            if (!oNext) {
+                return oNode.inherits("DzSkeleton") ? oNode : null;
+            }
+            oNode = oNext;
+        }
+        return null;
+    }
+
+    function dforceOf(oObject) {
+        var i;
+        for (i = 0; oObject && i < oObject.getNumModifiers(); i++) {
+            if (oObject.getModifier(i).inherits("DzDForceModifier")) {
+                return oObject.getModifier(i);
+            }
+        }
+        return null;
+    }
+
+    // A property by its label (exact first, then the start of the label), or null.
+    function findProp(oElement, aLabels) {
+        var i, j, oProp, sLabel, oTree, aAll = [];
+        if (!oElement) {
+            return null;
+        }
+        for (i = 0; i < aLabels.length; i++) {
+            oProp = null;
+            if (fn(oElement, "findPropertyByLabel")) {
+                oProp = oElement.findPropertyByLabel(aLabels[i]);
+            }
+            if (!oProp && fn(oElement, "getPropertyGroups")) {
+                oTree = oElement.getPropertyGroups();
+                oProp = oTree && fn(oTree, "findPropertyByLabel") ? oTree.findPropertyByLabel(aLabels[i]) : null;
+            }
+            if (!oProp && fn(oElement, "findProperty")) {
+                oProp = oElement.findProperty(aLabels[i]);
+            }
+            if (oProp) {
+                return oProp;
+            }
+        }
+        if (fn(oElement, "getNumProperties")) {
+            for (i = 0; i < oElement.getNumProperties(); i++) {
+                aAll.push(oElement.getProperty(i));
+            }
+        }
+        for (j = 0; j < aLabels.length; j++) {
+            for (i = 0; i < aAll.length; i++) {
+                sLabel = String(aAll[i].getLabel()).toLowerCase();
+                if (sLabel.indexOf(aLabels[j].toLowerCase()) === 0) {
+                    return aAll[i];
+                }
+            }
+        }
+        return null;
+    }
+
+    function getValue(oProp) {
+        if (!oProp) {
+            return null;
+        }
+        if (oProp.inherits("DzBoolProperty")) {
+            return oProp.getBoolValue();
+        }
+        if (oProp.inherits("DzEnumProperty")) {
+            return oProp.getStringValue();
+        }
+        return oProp.getValue();
+    }
+
+    // Sets a bool, an enum (by a word in the item) or a number (kept in its limits).
+    function setValue(oProp, value) {
+        var i, n;
+        if (!oProp) {
+            return false;
+        }
+        if (oProp.inherits("DzBoolProperty")) {
+            oProp.setBoolValue(Boolean(value));
+            return true;
+        }
+        if (oProp.inherits("DzEnumProperty")) {
+            for (i = 0; i < oProp.getNumItems(); i++) {
+                if (String(oProp.getItem(i)).toLowerCase().indexOf(String(value).toLowerCase()) >= 0) {
+                    oProp.setValue(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+        n = Number(value);
+        if (fn(oProp, "isClamped") && oProp.isClamped() && fn(oProp, "getMin")) {
+            n = Math.max(oProp.getMin(), Math.min(oProp.getMax(), n));
+        }
+        oProp.setValue(n);
+        return true;
+    }
+
+    function providerOf(oItem, sMaterial) {
+        var oShape = oItem.obj.getCurrentShape();
+        return fn(oShape, "findSimulationSettingsProvider") ? oShape.findSimulationSettingsProvider(sMaterial) : null;
+    }
+
+    function findAction(sName, oPattern) {
+        var i, oAction, sClass;
+        var oMgr = MainWindow.getActionMgr();
+        oAction = oMgr.findAction(sName);
+        for (i = 0; !oAction && oPattern && i < oMgr.getNumActions(); i++) {
+            sClass = String(oMgr.getAction(i).className());
+            if (oPattern.test(sClass)) {
+                oAction = oMgr.getAction(i);
+            }
+        }
+        return oAction;
+    }
+
+    // Runs an action with exactly these nodes selected, then puts the old selection back.
+    function withSelected(aNodes, fFunction) {
+        var i, aOld = Scene.getSelectedNodeList();
+        Scene.selectAllNodes(false);
+        for (i = 0; i < aNodes.length; i++) {
+            aNodes[i].select(true);
+        }
+        try {
+            fFunction();
+        } finally {
+            Scene.selectAllNodes(false);
+            for (i = 0; i < aOld.length; i++) {
+                aOld[i].select(true);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ scene
+    function collect() {
+        var i, j, oNode, oObject, oFigure, oGeom, nFigures = 0, oFigures = {};
+        aItems = [];
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            if (oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() && meshOf(oNode)) {
+                nFigures++;
+            }
+        }
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            oObject = meshOf(oNode);
+            if (!oObject || oNode.inherits("DzBone") || SKIP.test(oNode.getLabel())) {
+                continue;
+            }
+            oFigure = topFigure(oNode);
+            if (!oFigure || oFigure.elementID === oNode.elementID) {
+                continue;
+            }
+            oFigures[oFigure.elementID] = oFigure;
+            oGeom = oObject.getCurrentShape().getGeometry();
+            var oItem = {node: oNode, obj: oObject, geom: oGeom, figure: oFigure,
+                label: oNode.getLabel() + (nFigures > 1 ? "  (" + oFigure.getLabel() + ")" : ""),
+                hasDForce: dforceOf(oObject) !== null, layer: 0, manualLayer: false, mats: [], stats: null};
+            for (j = 0; j < oGeom.getNumMaterialGroups(); j++) {
+                oItem.mats.push({name: groupName(oGeom.getMaterialGroup(j)), index: j, mode: "Auto",
+                    fabric: -1, row: null});
+            }
+            aItems.push(oItem);
+        }
+        var bAny = false;
+        for (i = 0; i < aItems.length; i++) {
+            bAny = bAny || aItems[i].hasDForce;
+        }
+        for (i = 0; i < aItems.length; i++) {
+            aItems[i].checked = bAny ? aItems[i].hasDForce : true;
+            aItems[i].layer = currentLayer(aItems[i]);
+        }
+    }
+
+    function currentLayer(oItem) {
+        var oProp = oItem.mats.length ? findProp(providerOf(oItem, oItem.mats[0].name), SURFACE.layer) : null;
+        return oProp ? Math.round(oProp.getValue()) : 0;
+    }
+
+    // Edge lengths, surface areas and sizes from the unposed mesh.
+    function stats(oItem) {
+        var i, j, k, f, a, b, d, e, oV, aIdx, nCount, oMat;
+        if (oItem.stats) {
+            return oItem.stats;
+        }
+        var oGeom = oItem.geom;
+        var nVerts = oGeom.getNumVertices();
+        var aX = [], aY = [], aZ = [];
+        for (i = 0; i < nVerts; i++) {
+            oV = oGeom.getVertex(i);
+            aX.push(oV.x);
+            aY.push(oV.y);
+            aZ.push(oV.z);
+        }
+        var aMat = [];
+        for (i = 0; i < oItem.mats.length; i++) {
+            aMat.push({edges: [], area: 0, min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9], verts: {}});
+        }
+        var aFacetVerts = [], aEdges = [], oSeen = {};
+        for (i = 0; i < oGeom.getNumFacets(); i++) {
+            f = oGeom.getFacet(i);
+            aIdx = f.vertIdx4 >= 0 ? [f.vertIdx1, f.vertIdx2, f.vertIdx3, f.vertIdx4] : [f.vertIdx1, f.vertIdx2, f.vertIdx3];
+            aFacetVerts.push(aIdx);
+            oMat = aMat[f.materialIndex] || aMat[0];
+            nCount = aIdx.length;
+            for (j = 0; j < nCount; j++) {
+                a = aIdx[j];
+                b = aIdx[(j + 1) % nCount];
+                d = Math.sqrt(Math.pow(aX[a] - aX[b], 2) + Math.pow(aY[a] - aY[b], 2) + Math.pow(aZ[a] - aZ[b], 2));
+                oMat.edges.push(d);
+                e = a < b ? a + "_" + b : b + "_" + a;
+                if (!oSeen[e]) {
+                    oSeen[e] = true;
+                    aEdges.push([a, b]);
+                }
+                oMat.verts[a] = true;
+                oMat.min = [Math.min(oMat.min[0], aX[a]), Math.min(oMat.min[1], aY[a]), Math.min(oMat.min[2], aZ[a])];
+                oMat.max = [Math.max(oMat.max[0], aX[a]), Math.max(oMat.max[1], aY[a]), Math.max(oMat.max[2], aZ[a])];
+            }
+            // area of the polygon as triangles from its first corner
+            for (k = 1; k + 1 < nCount; k++) {
+                oMat.area += triangleArea(aX, aY, aZ, aIdx[0], aIdx[k], aIdx[k + 1]);
+            }
+        }
+        for (i = 0; i < aMat.length; i++) {
+            aMat[i].edges.sort(function (x, y) {
+                return x - y;
+            });
+            aMat[i].short = aMat[i].edges.length ? aMat[i].edges[Math.floor(aMat[i].edges.length * 0.1)] : 1;
+            aMat[i].size = aMat[i].edges.length ? Math.sqrt(Math.pow(aMat[i].max[0] - aMat[i].min[0], 2) +
+                Math.pow(aMat[i].max[1] - aMat[i].min[1], 2) + Math.pow(aMat[i].max[2] - aMat[i].min[2], 2)) : 0;
+            aMat[i].edges = null;
+        }
+        oItem.stats = {x: aX, y: aY, z: aZ, n: nVerts, mats: aMat, facets: aFacetVerts, edges: aEdges};
+        return oItem.stats;
+    }
+
+    function triangleArea(aX, aY, aZ, a, b, c) {
+        var ux = aX[b] - aX[a], uy = aY[b] - aY[a], uz = aZ[b] - aZ[a];
+        var vx = aX[c] - aX[a], vy = aY[c] - aY[a], vz = aZ[c] - aZ[a];
+        var cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+        return 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
+    }
+
+    function isTiny(oMatStats) {
+        return oMatStats.area > 0 && oMatStats.area < 6 && oMatStats.size < 4; // cm^2, cm
+    }
+
+    // Outer clothes get a higher collision layer: ranked by how far they sit from the body's center line.
+    function autoLayers(aChosen) {
+        var i, j, s, n, r, aRank = [];
+        for (i = 0; i < aChosen.length; i++) {
+            if (aChosen[i].manualLayer) {
+                continue;
+            }
+            s = stats(aChosen[i]);
+            r = 0;
+            n = 0;
+            for (j = 0; j < s.n; j += Math.max(1, Math.floor(s.n / 4000))) {
+                r += Math.sqrt(s.x[j] * s.x[j] + Math.pow(s.z[j] - centerZ(aChosen[i]), 2));
+                n++;
+            }
+            aRank.push([n ? r / n : 0, aChosen[i]]);
+        }
+        aRank.sort(function (a, b) {
+            return a[0] - b[0];
+        });
+        for (i = 0; i < aRank.length; i++) {
+            aRank[i][1].layer = i + 1;
+        }
+    }
+
+    function centerZ(oItem) {
+        var oBox, oGeom;
+        if (oItem.figureZ === undefined) {
+            oGeom = meshOf(oItem.figure) ? meshOf(oItem.figure).getCurrentShape().getGeometry() : null;
+            oBox = oGeom && fn(oGeom, "getBoundingBox") ? oGeom.getBoundingBox() : null;
+            oItem.figureZ = oBox ? (oBox.minZ + oBox.maxZ) / 2 : 0;
+        }
+        return oItem.figureZ;
+    }
+
+    // ------------------------------------------------------------------ dForce setup
+    function addDForce(aNeed) {
+        var oAction = findAction("DzAddDForceModifierDynamicSurfaceAction", /AddDForceModifierDynamicSurfaceAction$/);
+        if (!aNeed.length) {
+            return;
+        }
+        if (!oAction) {
+            throw "DAZ Studio has no 'Add dForce Modifier: Dynamic Surface' action. Is dForce installed?";
+        }
+        withSelected(aNeed, function () {
+            oAction.trigger();
+        });
+        for (var i = 0; i < aNeed.length; i++) {
+            log("Added dForce to " + aNeed[i].getLabel());
+        }
+    }
+
+    function fabricValues(oItem, oMat) {
+        var nIndex = oMat.fabric >= 0 ? oMat.fabric : wDefault.currentItem;
+        return FABRICS[nIndex] ? FABRICS[nIndex][1] : null;
+    }
+
+    function applySurface(oItem, oMat, oStats, aMissing) {
+        var sKey, oProp, oValues = {}, oFabric = fabricValues(oItem, oMat);
+        var oProvider = providerOf(oItem, oMat.name);
+        var sMode = oMat.mode;
+        if (!oProvider) {
+            aMissing.push(oItem.node.getLabel() + " / " + oMat.name);
+            return "";
+        }
+        if (sMode === "Auto") {
+            sMode = aChecks.tiny.checked && isTiny(oStats) ? "Pinned" : "Cloth";
+        }
+        if (oFabric) {
+            for (sKey in oFabric) {
+                oValues[sKey] = oFabric[sKey];
+            }
+        }
+        oValues.dynamics = sMode === "Pinned" || sMode === "Off" ? 0 : 1;
+        if (sMode === "Stiff") {
+            oValues.stretch = 1;
+            oValues.shear = 1;
+            oValues.bend = Math.max(2, 6 * (oValues.bend !== undefined ? oValues.bend :
+                Number(getValue(findProp(oProvider, SURFACE.bend))) || 0.5));
+        }
+        if (aChecks.layers.checked || oItem.manualLayer) {
+            oValues.layer = oItem.layer;
+        }
+        if (aChecks.offset.checked) {
+            oProp = findProp(oProvider, SURFACE.offset);
+            if (oProp) {
+                // small polygons blow up when they are smaller than the collision offset
+                oValues.offset = Math.min(oProp.getValue(), Math.max(0.05, round(0.4 * oStats.short, 3)));
+            }
+        }
+        oValues.selfCollide = true;
+        for (sKey in oValues) {
+            setValue(findProp(oProvider, SURFACE[sKey]), oValues[sKey]);
+        }
+        return sMode;
+    }
+
+    function applyGlobal(nQuality) {
+        var i, j, sKey, oProp, aElements = [], aFound = [], aMissing = [];
+        var oValues = {}, oPreset = QUALITY[nQuality][1];
+        var oMgr = App.getSimulationMgr();
+        var oEngine = oMgr ? oMgr.getActiveSimulationEngine() : null;
+        if (!oEngine) {
+            log("No simulation engine found (dForce needs a supported graphics card).");
+            return;
+        }
+        try {
+            aElements = oEngine.getSimulationElements([]) || [];
+        } catch (e) {
+            aElements = [];
+        }
+        aElements.push(oEngine);
+        for (sKey in oPreset) {
+            oValues[sKey] = oPreset[sKey];
+        }
+        oValues.memorized = aChecks.still.checked ? true : oPreset.memorized;
+        if (aChecks.still.checked) {
+            oValues.frames = "current";
+        }
+        for (sKey in oValues) {
+            oProp = null;
+            for (j = 0; j < aElements.length && !oProp; j++) {
+                oProp = findProp(aElements[j], GLOBAL[sKey]);
+            }
+            if (oProp && setValue(oProp, oValues[sKey])) {
+                aFound.push(GLOBAL[sKey][0] + " = " + getValue(oProp));
+            } else {
+                aMissing.push(GLOBAL[sKey][0]);
+            }
+        }
+        log("Simulation Settings: " + (aFound.length ? aFound.join(", ") : "none could be set"));
+        if (aMissing.length) {
+            log("Not found (set these in the Simulation Settings pane if needed): " + aMissing.join(", "));
+        }
+    }
+
+    // Leaves eyelashes and similar small meshes out: they poke through clothing and blow it up.
+    function quietColliders(aChosen) {
+        var i, oNode, aNames = [], oChosen = {};
+        for (i = 0; i < aChosen.length; i++) {
+            oChosen[aChosen[i].node.elementID] = true;
+        }
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            if (oChosen[oNode.elementID] || oNode.inherits("DzBone") || !meshOf(oNode) || dforceOf(meshOf(oNode))) {
+                continue;
+            }
+            if ((aChecks.lashes.checked && NOISY.test(oNode.getLabel())) ||
+                (aChecks.loose.checked && LOOSE.test(oNode.getLabel()))) {
+                if (oNode.isVisibleInSimulation()) {
+                    oNode.setVisibleInSimulation(false);
+                    aNames.push(oNode.getLabel());
+                }
+            }
+        }
+        if (aNames.length) {
+            log("Left out of the simulation: " + aNames.join(", ") +
+                " (turn back on in Parameters > Display > Visible in Simulation).");
+        }
+    }
+
+    function chosenItems() {
+        var i, aOut = [];
+        for (i = 0; i < aItems.length; i++) {
+            if (aItems[i].checked) {
+                aOut.push(aItems[i]);
+            }
+        }
+        return aOut;
+    }
+
+    function applyAll() {
+        var i, j, s, sMode, aNeed = [], aMissing = [], oCount, aChosen;
+        syncChecks();
+        aChosen = chosenItems();
+        if (!aChosen.length) {
+            log("Tick at least one clothing item.");
+            return false;
+        }
+        setBusyCursor();
+        beginUndo();
+        try {
+            for (i = 0; i < aChosen.length; i++) {
+                if (!dforceOf(aChosen[i].obj)) {
+                    aNeed.push(aChosen[i].node);
+                }
+            }
+            addDForce(aNeed);
+            if (aChecks.layers.checked) {
+                autoLayers(aChosen);
+            }
+            for (i = 0; i < aChosen.length; i++) {
+                aChosen[i].hasDForce = dforceOf(aChosen[i].obj) !== null;
+                aChosen[i].node.setVisibleInSimulation(true);
+                s = stats(aChosen[i]);
+                oCount = {};
+                for (j = 0; j < aChosen[i].mats.length; j++) {
+                    sMode = applySurface(aChosen[i], aChosen[i].mats[j], s.mats[j], aMissing);
+                    if (sMode) {
+                        oCount[sMode] = (oCount[sMode] || 0) + 1;
+                    }
+                }
+                log(aChosen[i].node.getLabel() + ": layer " + aChosen[i].layer + ", " + countText(oCount));
+                offIfAllOff(aChosen[i]);
+            }
+            quietColliders(aChosen);
+            applyGlobal(wQuality.currentItem);
+            acceptUndo("CP77 dForce setup");
+        } catch (e) {
+            cancelUndo();
+            clearBusyCursor();
+            throw e;
+        }
+        clearBusyCursor();
+        if (aMissing.length) {
+            log("No dForce settings on: " + aMissing.join(", ") + ". Add dForce to them first.");
+        }
+        refreshList();
+        return true;
+    }
+
+    function countText(oCount) {
+        var sKey, aText = [];
+        for (sKey in oCount) {
+            aText.push(oCount[sKey] + " " + sKey.toLowerCase());
+        }
+        return aText.join(", ");
+    }
+
+    // An item whose surfaces are all Off is hidden from the simulation as a whole.
+    function offIfAllOff(oItem) {
+        var i;
+        for (i = 0; i < oItem.mats.length; i++) {
+            if (oItem.mats[i].mode !== "Off") {
+                return;
+            }
+        }
+        oItem.node.setVisibleInSimulation(false);
+    }
+
+    // ------------------------------------------------------------------ pinning with the influence map
+    function influenceMap(oItem, bCreate) {
+        var i, oMap = null, oAction;
+        var oMod = dforceOf(oItem.obj);
+        var nVerts = oItem.geom.getNumVertices();
+        if (!oMod) {
+            return null;
+        }
+        if (fn(oMod, "getInfluenceWeights")) {
+            oMap = oMod.getInfluenceWeights();
+        }
+        if (!oMap && bCreate && fn(oMod, "setInfluenceWeights")) {
+            oMap = new DzWeightMap();
+            oMap.setNumWeights(nVerts);
+            for (i = 0; i < nVerts; i++) {
+                oMap.setFloatWeight(i, 1);
+            }
+            oMod.setInfluenceWeights(oMap);
+            oMap = oMod.getInfluenceWeights() || oMap;
+        }
+        if (!oMap && bCreate) {
+            oAction = findAction("DzCreateDForceModifierWeightNodeAction", /DForce.*Weight.*Node|Weight.*Node.*DForce/i);
+            if (oAction) {
+                withSelected([oItem.node], function () {
+                    oAction.trigger();
+                });
+                oMap = fn(oMod, "getInfluenceWeights") ? oMod.getInfluenceWeights() : null;
+            }
+        }
+        if (oMap && oMap.getNumWeights() !== nVerts) {
+            oMap.setNumWeights(nVerts, true);
+        }
+        return oMap;
+    }
+
+    function selectedVertices(oItem) {
+        var i, j, f, aOut = [], oSeen = {}, aFacets = null;
+        var oGeom = oItem.geom;
+        if (fn(oGeom, "getSelectedVertices")) {
+            aOut = oGeom.getSelectedVertices() || [];
+        }
+        if (aOut.length) {
+            return aOut;
+        }
+        if (fn(oGeom, "getSelectedFacetIndices")) {
+            aFacets = oGeom.getSelectedFacetIndices();
+        } else if (fn(oGeom, "getSelectedFacets")) {
+            aFacets = oGeom.getSelectedFacets();
+        } else if (fn(oGeom, "isFacetSelected")) {
+            aFacets = [];
+            for (i = 0; i < oGeom.getNumFacets(); i++) {
+                if (oGeom.isFacetSelected(i)) {
+                    aFacets.push(i);
+                }
+            }
+        }
+        for (i = 0; aFacets && i < aFacets.length; i++) {
+            f = stats(oItem).facets[aFacets[i]];
+            for (j = 0; f && j < f.length; j++) {
+                if (!oSeen[f[j]]) {
+                    oSeen[f[j]] = true;
+                    aOut.push(f[j]);
+                }
+            }
+        }
+        return aOut;
+    }
+
+    // Neighbour rings around the pinned area fade from pinned to free.
+    function writeWeights(oItem, aVerts, nWeight) {
+        var i, j, k, e, nRings = wSoft.currentItem, oMap, oSet = {}, oRing, oNext, aEdges;
+        oMap = influenceMap(oItem, true);
+        if (!oMap) {
+            return false;
+        }
+        for (i = 0; i < aVerts.length; i++) {
+            oSet[aVerts[i]] = 0;
+        }
+        if (nRings > 0) {
+            aEdges = stats(oItem).edges;
+            oRing = oSet;
+            for (k = 1; k <= nRings; k++) {
+                oNext = {};
+                for (i = 0; i < aEdges.length; i++) {
+                    e = aEdges[i];
+                    if (oRing[e[0]] !== undefined && oSet[e[1]] === undefined) {
+                        oNext[e[1]] = k;
+                    } else if (oRing[e[1]] !== undefined && oSet[e[0]] === undefined) {
+                        oNext[e[0]] = k;
+                    }
+                }
+                for (j in oNext) {
+                    oSet[j] = oNext[j];
+                }
+                oRing = oNext;
+            }
+        }
+        if (fn(oMap, "beginEdit")) {
+            oMap.beginEdit();
+        }
+        for (j in oSet) {
+            i = Number(j);
+            var t = oSet[j] / (nRings + 1); // 0 in the selection, rising to the edge of the fade
+            var nNew = nWeight + (1 - nWeight) * t;
+            var nOld = oMap.getFloatWeight(i);
+            // pinning never frees a vertex that is pinned harder, freeing never pins one
+            oMap.setFloatWeight(i, nWeight < 0.5 ? Math.min(nOld, nNew) : (oSet[j] === 0 ? nWeight : nOld));
+        }
+        if (fn(oMap, "finishEdit")) {
+            oMap.finishEdit();
+        }
+        if (fn(dforceOf(oItem.obj), "invalidateInfluenceWeights")) {
+            dforceOf(oItem.obj).invalidateInfluenceWeights();
+        }
+        return true;
+    }
+
+    function pinSelection(nWeight) {
+        var i, aVerts, nDone = 0, aFailed = [];
+        syncChecks();
+        beginUndo();
+        for (i = 0; i < aItems.length; i++) {
+            aVerts = selectedVertices(aItems[i]);
+            if (!aVerts.length) {
+                continue;
+            }
+            if (!dforceOf(aItems[i].obj)) {
+                addDForce([aItems[i].node]);
+            }
+            if (writeWeights(aItems[i], aVerts, nWeight)) {
+                nDone++;
+                log((nWeight < 0.5 ? "Pinned " : "Freed ") + aVerts.length + " vertices on " + aItems[i].node.getLabel());
+            } else {
+                aFailed.push(aItems[i].node.getLabel());
+            }
+        }
+        acceptUndo("CP77 dForce pins");
+        if (aFailed.length) {
+            mapHelp(aFailed);
+        } else if (!nDone) {
+            log("Nothing is selected. Choose the Geometry Editor tool, select the polygons to pin on the " +
+                "clothing, then press the button again.");
+        }
+    }
+
+    function pinTop() {
+        var i, j, s, nTop, nCm = wTop.value, aVerts, aFailed = [], aChosen;
+        syncChecks();
+        aChosen = selectedItems();
+        if (!aChosen.length) {
+            aChosen = chosenItems();
+        }
+        beginUndo();
+        for (i = 0; i < aChosen.length; i++) {
+            s = stats(aChosen[i]);
+            nTop = -1e9;
+            for (j = 0; j < s.n; j++) {
+                nTop = Math.max(nTop, s.y[j]);
+            }
+            aVerts = [];
+            for (j = 0; j < s.n; j++) {
+                if (s.y[j] >= nTop - nCm) {
+                    aVerts.push(j);
+                }
+            }
+            if (!dforceOf(aChosen[i].obj)) {
+                addDForce([aChosen[i].node]);
+            }
+            if (writeWeights(aChosen[i], aVerts, 0)) {
+                log("Pinned the top " + round(nCm, 1) + " cm of " + aChosen[i].node.getLabel() +
+                    " (" + aVerts.length + " vertices)");
+            } else {
+                aFailed.push(aChosen[i].node.getLabel());
+            }
+        }
+        acceptUndo("CP77 dForce pins");
+        if (aFailed.length) {
+            mapHelp(aFailed);
+        }
+    }
+
+    function clearPins() {
+        var i, j, oMap, aChosen;
+        syncChecks();
+        aChosen = selectedItems();
+        if (!aChosen.length) {
+            aChosen = chosenItems();
+        }
+        beginUndo();
+        for (i = 0; i < aChosen.length; i++) {
+            oMap = influenceMap(aChosen[i], false);
+            if (!oMap) {
+                continue;
+            }
+            if (fn(oMap, "beginEdit")) {
+                oMap.beginEdit();
+            }
+            for (j = 0; j < oMap.getNumWeights(); j++) {
+                oMap.setFloatWeight(j, 1);
+            }
+            if (fn(oMap, "finishEdit")) {
+                oMap.finishEdit();
+            }
+            log("Cleared the pins of " + aChosen[i].node.getLabel());
+        }
+        acceptUndo("CP77 dForce pins");
+    }
+
+    function mapHelp(aNames) {
+        log("Could not make an influence map for: " + aNames.join(", ") + ". Do this once: select the item, " +
+            "Create > New dForce Modifier Weight Node, then in Tool Settings > Node Weight Map Brush > " +
+            "Unused Maps pick Influence Weights > Add Map. Then press the pin button again.");
+    }
+
+    // ------------------------------------------------------------------ simulate with a blowup check
+    function edgeLengths(oItem) {
+        var i, e, a, b, oGeom, aOut = [], s = stats(oItem);
+        oItem.obj.forceCacheUpdate(oItem.node, false);
+        oGeom = oItem.obj.getCachedGeom();
+        if (!oGeom || oGeom.getNumVertices() !== s.n) {
+            return null; // subdivided: use the size only
+        }
+        var nStep = Math.max(1, Math.floor(s.edges.length / 30000));
+        for (i = 0; i < s.edges.length; i += nStep) {
+            e = s.edges[i];
+            a = oGeom.getVertex(e[0]);
+            b = oGeom.getVertex(e[1]);
+            aOut.push(Math.sqrt(Math.pow(a.x - b.x, 2) + Math.pow(a.y - b.y, 2) + Math.pow(a.z - b.z, 2)));
+        }
+        return aOut;
+    }
+
+    function boxSize(oItem) {
+        var oBox = oItem.node.getWSBoundingBox();
+        return Math.sqrt(Math.pow(oBox.maxX - oBox.minX, 2) + Math.pow(oBox.maxY - oBox.minY, 2) +
+            Math.pow(oBox.maxZ - oBox.minZ, 2));
+    }
+
+    function snapshot(aChosen) {
+        var i, aOut = [];
+        for (i = 0; i < aChosen.length; i++) {
+            aOut.push({edges: edgeLengths(aChosen[i]), size: boxSize(aChosen[i])});
+        }
+        return aOut;
+    }
+
+    // Names of the items that blew up: edges stretched far beyond their rest length, or the item grew.
+    function blownUp(aChosen, aBefore) {
+        var i, j, r, nLong, nMax, aAfter = snapshot(aChosen), aOut = [];
+        for (i = 0; i < aChosen.length; i++) {
+            nLong = 0;
+            nMax = 1;
+            if (aBefore[i].edges && aAfter[i].edges) {
+                for (j = 0; j < aBefore[i].edges.length; j++) {
+                    r = aAfter[i].edges[j] / Math.max(aBefore[i].edges[j], 0.001);
+                    nMax = Math.max(nMax, r);
+                    if (r > 2.5) {
+                        nLong++;
+                    }
+                }
+                if (nMax > 8 || nLong > 0.005 * aBefore[i].edges.length) {
+                    aOut.push(aChosen[i]);
+                    continue;
+                }
+            }
+            if (aAfter[i].size > 1.5 * aBefore[i].size) {
+                aOut.push(aChosen[i]);
+            }
+        }
+        return aOut;
+    }
+
+    function runSimulation() {
+        var oMgr = App.getSimulationMgr();
+        var nWait = 0;
+        oMgr.clearSimulation();
+        var oError = oMgr.simulate();
+        processEvents();
+        while (oMgr.isSimulating() && nWait < 36000) { // waits up to an hour
+            sleep(100);
+            processEvents();
+            nWait++;
+        }
+        return oError;
+    }
+
+    function simulate() {
+        var i, j, oProp, aBlown, nTry, aBefore;
+        var oMgr = App.getSimulationMgr();
+        if (!oMgr || !oMgr.getActiveSimulationEngine()) {
+            log("dForce is not available here (no simulation engine).");
+            return;
+        }
+        if (!applyAll()) {
+            return;
+        }
+        var aChosen = chosenItems();
+        var nQuality = wQuality.currentItem;
+        var nTries = aChecks.retry.checked ? 2 : 0;
+        oMgr.clearSimulation();
+        aBefore = snapshot(aChosen);
+        for (nTry = 0; nTry <= nTries; nTry++) {
+            log(nTry ? "Trying again, safer (" + QUALITY[nQuality][0] + ")..." : "Simulating...");
+            runSimulation();
+            aBlown = blownUp(aChosen, aBefore);
+            if (!aBlown.length) {
+                log("Done. No blowups found.");
+                return;
+            }
+            log("Blowup on: " + names(aBlown));
+            if (nTry === nTries) {
+                break;
+            }
+            // safer: more substeps, smaller collision offset, more damping on the items that blew up
+            nQuality = Math.min(QUALITY.length - 1, nQuality + 1);
+            beginUndo();
+            applyGlobal(nQuality);
+            for (i = 0; i < aBlown.length; i++) {
+                for (j = 0; j < aBlown[i].mats.length; j++) {
+                    var oProvider = providerOf(aBlown[i], aBlown[i].mats[j].name);
+                    oProp = findProp(oProvider, SURFACE.offset);
+                    if (oProp) {
+                        setValue(oProp, Math.max(0.03, oProp.getValue() * 0.6));
+                    }
+                    oProp = findProp(oProvider, SURFACE.damping);
+                    if (oProp) {
+                        setValue(oProp, Math.min(0.5, oProp.getValue() + 0.1));
+                    }
+                }
+            }
+            acceptUndo("CP77 dForce safer settings");
+        }
+        MessageBox.warning("These items still blow up: " + names(aBlown) + "\n\n" +
+            "Things that usually help:\n" +
+            "- Start with the clothing not touching itself or other clothing in the memorized pose.\n" +
+            "- Set tiny parts (buttons, bows, buckles) to Pinned or Off.\n" +
+            "- Give layered clothes different layers (outer = higher).\n" +
+            "- Use Max safety quality.\n" +
+            "Edit > Undo or 'Clear simulation' puts the clothing back.", TITLE, "&OK");
+    }
+
+    function names(aList) {
+        var i, aOut = [];
+        for (i = 0; i < aList.length; i++) {
+            aOut.push(aList[i].node.getLabel());
+        }
+        return aOut.join(", ");
+    }
+
+    // ------------------------------------------------------------------ list
+    function fabricName(oMat) {
+        return oMat.fabric >= 0 ? FABRICS[oMat.fabric][0] : "(default)";
+    }
+
+    function refreshList() {
+        var i, j, oItem, oRow, oChild, oMat, s;
+        wList.clear();
+        aRows = [];
+        for (i = aItems.length - 1; i >= 0; i--) { // each new row goes on top, so add them backwards
+            oItem = aItems[i];
+            oRow = new DzCheckListItem(wList, DzCheckListItem.CheckBox, aRows.length);
+            aRows.push({item: oItem, mat: null});
+            oRow.setText(0, oItem.label);
+            oRow.setText(1, oItem.hasDForce ? "dForce" : "add dForce");
+            oRow.setText(2, "");
+            oRow.setText(3, oItem.layer ? String(oItem.layer) : "-");
+            oRow.on = oItem.checked;
+            oItem.row = oRow;
+            s = oItem.stats;
+            for (j = oItem.mats.length - 1; j >= 0; j--) {
+                oMat = oItem.mats[j];
+                oChild = new DzListViewItem(oRow, aRows.length);
+                aRows.push({item: oItem, mat: oMat});
+                oChild.setText(0, oMat.name + (s && isTiny(s.mats[j]) ? "  (tiny)" : ""));
+                oChild.setText(1, oMat.mode);
+                oChild.setText(2, fabricName(oMat));
+                oChild.setText(3, "");
+                oMat.row = oChild;
+            }
+            oRow.open = aItems.length < 4;
+        }
+    }
+
+    function syncChecks() {
+        var i;
+        for (i = 0; i < aItems.length; i++) {
+            if (aItems[i].row) {
+                aItems[i].checked = aItems[i].row.on;
+            }
+        }
+    }
+
+    // Surfaces chosen in the list; picking an item row means all its surfaces.
+    function selectedMats() {
+        var i, oRow, aOut = [], aWalk = [];
+        for (oRow = wList.firstChild(); oRow; oRow = oRow.nextSibling()) {
+            aWalk.push(oRow);
+        }
+        for (i = 0; i < aWalk.length; i++) {
+            var bAll = wList.isSelected(aWalk[i]);
+            for (oRow = aWalk[i].firstChild(); oRow; oRow = oRow.nextSibling()) {
+                if (bAll || wList.isSelected(oRow)) {
+                    aOut.push(aRows[oRow.id].mat);
+                }
+            }
+        }
+        return aOut;
+    }
+
+    function selectedItems() {
+        var oRow, aOut = [], oSeen = {};
+        for (oRow = wList.firstChild(); oRow; oRow = oRow.nextSibling()) {
+            var bAny = wList.isSelected(oRow);
+            var oChild;
+            for (oChild = oRow.firstChild(); oChild && !bAny; oChild = oChild.nextSibling()) {
+                bAny = wList.isSelected(oChild);
+            }
+            if (bAny && !oSeen[oRow.id]) {
+                oSeen[oRow.id] = true;
+                aOut.push(aRows[oRow.id].item);
+            }
+        }
+        return aOut;
+    }
+
+    function setMode(sMode) {
+        var i, aMats = selectedMats();
+        if (!aMats.length) {
+            log("Pick surfaces (or a whole item) in the list first.");
+            return;
+        }
+        for (i = 0; i < aMats.length; i++) {
+            aMats[i].mode = sMode;
+            aMats[i].row.setText(1, sMode);
+        }
+        log(aMats.length + " surface(s) set to " + sMode + ": " + MODE_TIPS[sMode]);
+    }
+
+    function setFabric() {
+        var i, aMats = selectedMats(), nIndex = wFabric.currentItem - 1; // first entry is "(default)"
+        if (!aMats.length) {
+            log("Pick surfaces (or a whole item) in the list first.");
+            return;
+        }
+        for (i = 0; i < aMats.length; i++) {
+            aMats[i].fabric = nIndex;
+            aMats[i].row.setText(2, fabricName(aMats[i]));
+        }
+        log(aMats.length + " surface(s) use " + (nIndex >= 0 ? FABRICS[nIndex][0] : "the default fabric"));
+    }
+
+    function moveLayer(nStep) {
+        var i, aChosen = selectedItems();
+        if (!aChosen.length) {
+            log("Pick an item in the list first.");
+            return;
+        }
+        for (i = 0; i < aChosen.length; i++) {
+            aChosen[i].layer = Math.max(1, (aChosen[i].layer || 1) + nStep);
+            aChosen[i].manualLayer = true;
+            aChosen[i].row.setText(3, String(aChosen[i].layer));
+        }
+        log("Layers set by hand; higher numbers sit on top.");
+    }
+
+    // ------------------------------------------------------------------ dialog
+    var STYLE =
+        "QDialog, QWidget { background: #17181c; color: #e4e4e7; font-size: 12px; }" +
+        "QGroupBox { border: 1px solid #2c2e35; border-radius: 6px; margin-top: 14px; padding: 8px 6px 6px 6px; }" +
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #fcee0a; font-weight: bold; }" +
+        "QPushButton { background: #24262d; border: 1px solid #34363e; border-radius: 4px; padding: 5px 10px; }" +
+        "QPushButton:hover { border-color: #fcee0a; }" +
+        "QPushButton:pressed { background: #2f3139; }" +
+        "QPushButton#primary { background: #fcee0a; color: #111; border: none; font-weight: bold; }" +
+        "QPushButton#primary:hover { background: #fff35a; }" +
+        "QComboBox, QLineEdit, QTextEdit, QAbstractSpinBox { background: #202228; border: 1px solid #34363e; " +
+        "border-radius: 4px; padding: 3px 6px; }" +
+        "QTextEdit { color: #a1a1aa; font-family: Consolas, monospace; font-size: 11px; }" +
+        "QTreeView, QListView, Q3ListView, QTreeWidget { background: #1c1e23; alternate-background-color: #202228; " +
+        "border: 1px solid #2c2e35; border-radius: 4px; selection-background-color: #0e7490; }" +
+        "QHeaderView::section { background: #202228; color: #a1a1aa; border: none; padding: 4px; }" +
+        "QCheckBox { spacing: 6px; }" +
+        "QLabel#title { font-size: 17px; font-weight: bold; color: #fcee0a; }" +
+        "QLabel#hint { color: #8b8d96; }";
+
+    function named(wWidget, sName) {
+        try {
+            wWidget.getWidget().objectName = sName;
+        } catch (ignore) {}
+        return wWidget;
+    }
+
+    function button(wParent, sText, sTip, fClick) {
+        var w = new DzPushButton(wParent);
+        w.text = sText;
+        w.toolTip = sTip || "";
+        connect(w, "clicked()", guard(fClick));
+        return w;
+    }
+
+    function check(wParent, sKey, sText, sTip, bDefault) {
+        var w = new DzCheckBox(wParent);
+        w.text = sText;
+        w.toolTip = sTip;
+        w.checked = oSettings.getBoolValue(sKey, bDefault);
+        aChecks[sKey] = w;
+        return w;
+    }
+
+    function combo(wParent, aEntries, nDefault, sTip) {
+        var i, w = new DzComboBox(wParent);
+        for (i = 0; i < aEntries.length; i++) {
+            w.addItem(aEntries[i]);
+        }
+        w.currentItem = Math.max(0, Math.min(aEntries.length - 1, nDefault));
+        w.toolTip = sTip || "";
+        return w;
+    }
+
+    function label(wParent, sText, sName) {
+        var w = new DzLabel(wParent);
+        w.text = sText;
+        w.wordWrap = true;
+        if (sName) {
+            named(w, sName);
+        }
+        return w;
+    }
+
+    function firstColumn(aList) {
+        var i, aOut = [];
+        for (i = 0; i < aList.length; i++) {
+            aOut.push(aList[i][0]);
+        }
+        return aOut;
+    }
+
+    function saveSettings() {
+        var sKey;
+        for (sKey in aChecks) {
+            oSettings.setBoolValue(sKey, aChecks[sKey].checked);
+        }
+        oSettings.setIntValue("quality", wQuality.currentItem);
+        oSettings.setIntValue("fabric", wDefault.currentItem);
+        oSettings.setFloatValue("top", wTop.value);
+        oSettings.setIntValue("soft", wSoft.currentItem);
+    }
+
+    function build() {
+        var i, wBox, wGrid, wRow, wHead;
+        wDlg = new DzBasicDialog();
+        wDlg.caption = TITLE + " " + VERSION;
+        try {
+            wDlg.getWidget().styleSheet = STYLE;
+        } catch (ignore) {}
+
+        wHead = new DzWidget(wDlg);
+        var lHead = new DzVBoxLayout(wHead);
+        lHead.margin = 2;
+        lHead.addWidget(label(wHead, "CP77 dForce Helper", "title"));
+        lHead.addWidget(label(wHead, "Tick the clothing to simulate, choose how each part behaves, then " +
+            "Apply + Simulate. Blowups are checked and retried with safer settings.", "hint"));
+        wDlg.addWidget(wHead);
+
+        // ---- presets
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Presets";
+        wGrid = new DzGridLayout(wBox);
+        wGrid.addWidget(label(wBox, "Default fabric"), 0, 0);
+        wDefault = combo(wBox, firstColumn(FABRICS), oSettings.getIntValue("fabric", 1),
+            "Fabric for every surface that has no fabric of its own.");
+        wGrid.addWidget(wDefault, 0, 1);
+        wGrid.addWidget(label(wBox, "Quality"), 0, 2);
+        wQuality = combo(wBox, firstColumn(QUALITY), oSettings.getIntValue("quality", 1),
+            "Higher quality takes longer and is less likely to blow up.");
+        wGrid.addWidget(wQuality, 0, 3);
+        wGrid.setColStretch(1, 1);
+        wGrid.setColStretch(3, 1);
+        wDlg.addWidget(wBox);
+
+        // ---- clothing list
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Clothing and parts";
+        var lList = new DzVBoxLayout(wBox);
+        wList = new DzListView(wBox);
+        wList.addColumn("Item / surface");
+        wList.addColumn("Mode");
+        wList.addColumn("Fabric");
+        wList.addColumn("Layer");
+        wList.rootIsDecorated = true;
+        try {
+            wList.setSorting(-1); // keep the scene order
+        } catch (ignore) {}
+        wList.allColumnsShowFocus = true;
+        try {
+            wList.selectionMode = DzListView.Extended;
+        } catch (ignore) {}
+        wList.setColumnWidth(0, 250);
+        wList.setColumnWidth(1, 80);
+        wList.setColumnWidth(2, 190);
+        wList.setColumnWidth(3, 50);
+        wList.minHeight = 230;
+        lList.addWidget(wList);
+
+        wRow = new DzWidget(wBox);
+        var lModes = new DzHBoxLayout(wRow);
+        lModes.margin = 0;
+        lModes.addWidget(label(wRow, "Mode:"));
+        for (i = 0; i < MODES.length; i++) {
+            (function (sMode) {
+                lModes.addWidget(button(wRow, sMode, MODE_TIPS[sMode], function () {
+                    setMode(sMode);
+                }));
+            })(MODES[i]);
+        }
+        lModes.addStretch(1);
+        lList.addWidget(wRow);
+
+        wRow = new DzWidget(wBox);
+        var lFabric = new DzHBoxLayout(wRow);
+        lFabric.margin = 0;
+        lFabric.addWidget(label(wRow, "Fabric:"));
+        wFabric = combo(wRow, ["(default)"].concat(firstColumn(FABRICS)), 0, "");
+        connect(wFabric, "activated(int)", function (n) {
+            wFabric.toolTip = n > 0 ? FABRICS[n - 1][2] : "Use the default fabric.";
+        });
+        lFabric.addWidget(wFabric, 1);
+        lFabric.addWidget(button(wRow, "Set fabric", "Give the picked surfaces this fabric.", setFabric));
+        lFabric.addSpacing(12);
+        lFabric.addWidget(label(wRow, "Layer:"));
+        lFabric.addWidget(button(wRow, "Outer +", "Move the picked item outwards (collides on top).", function () {
+            moveLayer(1);
+        }));
+        lFabric.addWidget(button(wRow, "Inner -", "Move the picked item inwards.", function () {
+            moveLayer(-1);
+        }));
+        lList.addWidget(wRow);
+        wDlg.addWidget(wBox, 1);
+
+        // ---- pins inside a surface
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Pin parts of a mesh";
+        wGrid = new DzGridLayout(wBox);
+        wGrid.addWidget(label(wBox, "Select polygons on the clothing with the Geometry Editor tool, then " +
+            "pin them (they follow the body) or free them again.", "hint"), 0, 0, 1, 5);
+        wGrid.addWidget(button(wBox, "Pin selection", "Selected polygons follow the body.", function () {
+            pinSelection(0);
+        }), 1, 0);
+        wGrid.addWidget(button(wBox, "Free selection", "Selected polygons move with dForce again.", function () {
+            pinSelection(1);
+        }), 1, 1);
+        wGrid.addWidget(label(wBox, "Soft edge"), 1, 2);
+        wSoft = combo(wBox, ["None", "1 ring", "2 rings", "3 rings"], oSettings.getIntValue("soft", 2),
+            "Polygons around the pinned area fade from pinned to free, so there is no hard crease.");
+        wGrid.addWidget(wSoft, 1, 3);
+        wGrid.addWidget(button(wBox, "Clear pins", "Free every vertex of the picked (or ticked) items.",
+            clearPins), 1, 4);
+        wGrid.addWidget(label(wBox, "Top edge (cm)"), 2, 0);
+        wTop = new DzFloatSlider(wBox);
+        wTop.min = 0.5;
+        wTop.max = 20;
+        wTop.value = oSettings.getFloatValue("top", 3);
+        wTop.toolTip = "How far down from the top edge to pin.";
+        wGrid.addWidget(wTop, 2, 1, 1, 3);
+        wGrid.addWidget(button(wBox, "Pin top edge", "Pins the waistband of skirts and pants, or the top " +
+            "of tube tops, so they do not slide down. Uses the picked items, or all ticked items.", pinTop), 2, 4);
+        wDlg.addWidget(wBox);
+
+        // ---- safety
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Safety";
+        wGrid = new DzGridLayout(wBox);
+        wGrid.addWidget(check(wBox, "offset", "Collision offset from polygon size",
+            "Polygons smaller than the collision offset grow and explode. This lowers the offset to fit the mesh.",
+            true), 0, 0);
+        wGrid.addWidget(check(wBox, "tiny", "Pin tiny parts (buttons, buckles)",
+            "Surfaces in Auto mode smaller than a few cm stay pinned.", true), 0, 1);
+        wGrid.addWidget(check(wBox, "layers", "Layer clothes automatically",
+            "Clothes further from the body get a higher collision layer and sit on top.", true), 1, 0);
+        wGrid.addWidget(check(wBox, "still", "Still pose from the memorized pose",
+            "Simulates the current frame. The body moves from its memorized pose into the current pose " +
+            "while the cloth settles, so it never starts inside the body.", true), 1, 1);
+        wGrid.addWidget(check(wBox, "lashes", "Leave eyelashes, brows and tears out",
+            "They poke through clothing and are a common cause of blowups.", true), 2, 0);
+        wGrid.addWidget(check(wBox, "loose", "Leave hair and jewelry out",
+            "Hair and jewelry that are not dForce items do not collide with the clothing.", false), 2, 1);
+        wGrid.addWidget(check(wBox, "retry", "Check for blowups and retry safer (2x)",
+            "After simulating, stretched or exploded clothing is found and simulated again with safer settings.",
+            true), 3, 0, 1, 2);
+        wDlg.addWidget(wBox);
+
+        // ---- log and actions
+        wLog = new DzTextEdit(wDlg);
+        wLog.readOnly = true;
+        wLog.minHeight = 70;
+        wLog.maxHeight = 110;
+        wDlg.addWidget(wLog);
+
+        wRow = new DzWidget(wDlg);
+        var lActions = new DzHBoxLayout(wRow);
+        lActions.margin = 0;
+        lActions.addWidget(button(wRow, "Rescan scene", "Read the clothing in the scene again.", function () {
+            collect();
+            refreshList();
+            log("Found " + aItems.length + " clothing item(s).");
+        }));
+        lActions.addWidget(button(wRow, "Clear simulation", "Puts the clothing back to its unsimulated shape.",
+            function () {
+                App.getSimulationMgr().clearSimulation();
+                log("Simulation cleared.");
+            }));
+        lActions.addStretch(1);
+        lActions.addWidget(button(wRow, "Apply settings", "Set up dForce without simulating.", applyAll));
+        lActions.addWidget(named(button(wRow, "Apply + Simulate", "Set up and simulate now.", simulate), "primary"));
+        wDlg.addWidget(wRow);
+
+        wDlg.setAcceptButtonText("Close");
+        wDlg.showCancelButton(false);
+        wDlg.minWidth = 640;
+        wDlg.minHeight = 760;
+    }
+
+    // ------------------------------------------------------------------ main
+    try {
+        if (!App.getSimulationMgr()) {
+            MessageBox.information("This version of DAZ Studio has no dForce.", TITLE, "&OK");
+            return;
+        }
+        collect();
+        if (!aItems.length) {
+            MessageBox.information("No clothing found. Load a figure, dress it and run this again.", TITLE, "&OK");
+            return;
+        }
+        build();
+        refreshList();
+        log("Found " + aItems.length + " clothing item(s). Pick rows to change their mode or fabric; " +
+            "picking an item row changes all of its surfaces.");
+        wDlg.exec();
+        saveSettings();
+    } catch (e) {
+        MessageBox.warning("Something went wrong:\n" + e + "\n\nDAZ Studio " + App.versionString, TITLE, "&OK");
+    }
+})();
+"""
+
 
 # -------------------------------------------------------------- setup
 
@@ -4333,6 +5702,11 @@ def write_send_scripts(key, body, jobs, roots):
             for old in (f" Kirim {key}", f" Kirim {key} (langsung jadi)", f"_{key}",
                         f"_{key}_Lepas", f"_{key}_Kepala", f"_{key}_Kepala_Lepas"):
                 (target.parent / f"CP77{old}.dsa").unlink(missing_ok=True)  # before 4.0
+    for root in roots:
+        target = Path(root) / "Scripts" / "CP77" / "CP77 dForce Helper.dsa"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(DFORCE_SCRIPT, encoding="utf-8")
+        written.append(target)
     return written
 
 
