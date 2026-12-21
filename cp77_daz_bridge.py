@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 9, 2),
+    "version": (5, 9, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -78,7 +78,7 @@ REPORT = "CP77 Report"
 
 # Settings used while converting. Everything in this table is remembered between sessions.
 DEFAULTS = {
-    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "weights": "AUTO",
+    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True,
@@ -2813,6 +2813,19 @@ def read_weights(objects):
     co, tris, parts = pack(objects)
     table, names = garment_weight_table(objects, parts, len(co))
     return co, tris, parts, table, names
+
+
+def loosen(co, tris, body, amount, mask):
+    """Fabric near the skin moves away from it. Fabric that hangs free stays where it is."""
+    first, inverse = weld(co)
+    start, edges = co[first], unique_edges(inverse[tris])
+    distance, _hit, normal = body.signed(start)
+    near = np.clip(1 - (distance - amount) / 0.01, 0, 1) * (distance > -0.02)
+    near *= mask[first]
+    # Neighbours move together, so the fabric does not crease.
+    shift = smooth(normal * (amount * near)[:, None], edges, 3)
+    shift[~mask[first]] = 0
+    return (start + shift)[inverse]
 
 
 def chosen_vertices(objects, parts, count, only_selected):
@@ -8412,6 +8425,9 @@ def saved_props():
             description=("Fit clothing to V's body in Blender, span hollows and loosen it for "
                          "motion. Off: clothing keeps the shape it has in DAZ Studio; only points "
                          "inside the skin are pushed out (Out of skin) and the weights are made")),
+        "loosen_by": FloatProperty(
+            name="Loosen by", min=0.0002, max=0.02, precision=4, subtype="DISTANCE",
+            description="How far 'Loosen' moves fabric near the skin away from it"),
         "hollows": FloatProperty(
             name="Span hollows", min=0, max=1, subtype="FACTOR",
             description=("How far fabric spans the cleavage, the crease under the chest and between "
@@ -9285,6 +9301,28 @@ class CP77_OT_bridge_hollows(BridgeOperator, bpy.types.Operator):
                 if moved.max() > 0.001 else "Nothing sinks into a hollow.")
 
 
+class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.loosen"
+    bl_label = "Loosen"
+    bl_description = ("Move fabric near V's skin away from it by 'Loosen by', for example where skin or "
+                      "tattoos poke through. Press again for more, Ctrl+Z to undo. With 'Selected only' "
+                      "(Weights) only the selected vertices move")
+
+    def work(self, _context, settings):
+        source = settings.need_body()
+        collection, objects = settings.active_garment()
+        settings.pose = "rest"
+        bpy.context.view_layer.update()
+        co, tris, parts = pack(objects)
+        mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
+        moved = loosen(co, tris, Surface(*body_geometry(source)), settings.loosen_by, mask)
+        moved = SmallParts(co, tris).keep(moved)
+        size = np.linalg.norm(moved - co, axis=1)
+        move_garment(objects, parts, moved - co)
+        return (f"{int((size > settings.loosen_by / 2).sum())} vertices moved up to "
+                f"{size.max() * 1000:.1f} mm away from the skin.")
+
+
 class CP77_OT_bridge_tidy(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.tidy_weights"
     bl_label = "Clean up"
@@ -9562,6 +9600,9 @@ def draw_motion(layout, s, _context):
     row.scale_y = 1.3
     row.operator("cp77bridge.pose", text="Test").repair = False
     row.operator("cp77bridge.pose", text="Test and fix", depress=True).repair = True
+    row = layout.row(align=True)
+    row.operator("cp77bridge.loosen", icon="FULLSCREEN_ENTER")
+    row.prop(s, "loosen_by", text="")
     layout.operator("cp77bridge.hollows", icon="MOD_SMOOTH")
 
 
