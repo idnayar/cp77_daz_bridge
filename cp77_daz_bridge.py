@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 17, 0),
+    "version": (5, 18, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2766,8 +2766,10 @@ POSES = {
 
 
 def pose_matrices(names, heads, pose, turn):
-    local = {bone: turn.T @ np.array(Matrix.Rotation(np.radians(angle), 3, axis)) @ turn
-             for bone, axis, angle in pose}
+    local = {}
+    for bone, axis, angle in pose:  # several turns of one bone add up, in the order given
+        local[bone] = (turn.T @ np.array(Matrix.Rotation(np.radians(angle), 3, axis)) @ turn
+                       @ local.get(bone, np.eye(3)))
     ready = {}
 
     def solve(name):
@@ -9879,10 +9881,6 @@ def run_job(job):
 
 # ------------------------------------------------------------- poster and Nexus Mods
 
-POSTER_POSE = (("LeftArm", "Y", 38), ("RightArm", "Y", -38), ("LeftForeArm", "X", -14),
-               ("RightForeArm", "X", -14), ("Spine1", "Z", 6))
-
-
 def poster_looks(garments):
     """[(label, {garment: colour})]: garments with the same colour name stand together."""
     named, spelled, first = {}, {}, []
@@ -9932,10 +9930,49 @@ def render_device():
     return "GPU" if any(d.use and d.type != "CPU" for d in chosen.devices) else "CPU"
 
 
+# Poses for the poster: (bone, axis, degrees), on a body facing -Y with its left side at +X.
+# A: one hand on the hip, the other on the head, weight on one leg. B: both hands on the hips.
+POSE_HAND_ON_HEAD = (
+    ("Hips", "Y", 7), ("Hips", "Z", 8), ("RightUpLeg", "Y", -7), ("LeftUpLeg", "Y", 10),
+    ("LeftUpLeg", "X", -16), ("LeftLeg", "X", 34), ("LeftFoot", "X", -22), ("Spine1", "Y", -9),
+    ("Spine3", "Y", -4), ("Spine2", "Z", -8), ("Neck", "Y", 7), ("Head", "Y", 5), ("Head", "X", -4),
+    ("RightForeArm", "Z", 62), ("LeftArm", "Y", -120), ("LeftArm", "X", -15),
+    ("LeftForeArm", "Y", -100), ("LeftForeArm", "X", -20))
+POSE_HANDS_ON_HIPS = (
+    ("Hips", "Y", -6), ("Hips", "Z", -8), ("LeftUpLeg", "Y", 6), ("RightUpLeg", "Y", -3),
+    ("RightUpLeg", "X", -12), ("RightLeg", "X", 26), ("RightFoot", "X", -15), ("Spine1", "Y", 8),
+    ("Spine2", "Z", 8), ("Neck", "Y", -5), ("RightForeArm", "Z", 62), ("LeftForeArm", "Z", -62))
+POSTER_POSE = POSE_HAND_ON_HEAD
+
+
+def mirror_pose(pose):
+    """The same pose with left and right swapped."""
+    def swap(name):
+        return ("Right" + name[4:] if name.startswith("Left") else
+                "Left" + name[5:] if name.startswith("Right") else name)
+    return tuple((swap(bone), axis, angle if axis == "X" else -angle) for bone, axis, angle in pose)
+
+
+POSTER_POSES = (POSE_HAND_ON_HEAD, POSE_HANDS_ON_HIPS, mirror_pose(POSE_HAND_ON_HEAD),
+                mirror_pose(POSE_HANDS_ON_HIPS))
+
+
+def poster_font():
+    """The title font, written once next to the settings."""
+    path = config_folder() / "fonts" / "CormorantGaramond-SemiBold.ttf"
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.decompress(base64.b64decode("".join(POSTER_FONT))))
+    for font in bpy.data.fonts:
+        if font.filepath and Path(bpy.path.abspath(font.filepath)) == path:
+            return font
+    return bpy.data.fonts.load(str(path))
+
+
 def make_poster(garments, body, title, author, path, size=(1920, 1080)):
-    """V's body as a mannequin in every colour, on one picture."""
+    """A studio picture of V in every colour of the clothing, the title underneath."""
     looks = poster_looks(garments)[:12]
-    rows = 1 if len(looks) <= 6 else 2
+    rows = 1 if len(looks) <= 8 else 2
     columns = -(-len(looks) // rows)
     scene = bpy.data.scenes.new("cp77_poster")
     world = bpy.data.worlds.new("cp77_poster")
@@ -9943,6 +9980,7 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
     joints = cyberpunk_joints(body)
     turn = facing_turn(joints)
     visible = {g: g.cp77_color for g in garments}
+    aspect = size[0] / size[1]
 
     def put(data, matrix=None):
         obj = bpy.data.objects.new("cp77_poster", data)
@@ -9953,16 +9991,65 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         trash.append(data)
         return obj
 
-    def paint(name, color, glow=0.0, rough=0.5):
+    def surface(name, color, rough=0.5, coat=0.0):
         material = bpy.data.materials.new(name)
         if principled(material) is None:
             material.use_nodes = True
         shader = principled(material)
         shader.inputs["Base Color"].default_value = (*color, 1)
         shader.inputs["Roughness"].default_value = rough
-        if glow:
-            shader.inputs["Emission Color"].default_value = (*color, 1)
-            shader.inputs["Emission Strength"].default_value = glow
+        for socket, value in (("Coat Weight", coat), ("Coat Roughness", 0.12), ("Specular IOR Level", 0.6)):
+            if socket in shader.inputs:
+                shader.inputs[socket].default_value = value
+        trash.append(material)
+        return material
+
+    def glow(name, color, strength=1.0, fade=None):
+        """Flat colour that lights cannot change: text, lines and the backdrop.
+        fade: 'up' makes it see-through towards the top (a soft edge), 'round' a spotlight."""
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
+        nodes.clear()
+        out = nodes.new("ShaderNodeOutputMaterial")
+        light = nodes.new("ShaderNodeEmission")
+        light.inputs["Color"].default_value = (*color, 1)
+        light.inputs["Strength"].default_value = strength
+        if fade is None:
+            links.new(light.outputs[0], out.inputs[0])
+        else:
+            where = nodes.new("ShaderNodeTexCoord")
+            parts = nodes.new("ShaderNodeSeparateXYZ")
+            links.new(where.outputs["Generated"], parts.inputs[0])
+            curve = nodes.new("ShaderNodeMath")
+            if fade == "up":  # opaque at the bottom, gone at the top
+                curve.operation, curve.inputs[1].default_value = "POWER", 1.6
+                links.new(parts.outputs["Z"], curve.inputs[0])
+                clear = nodes.new("ShaderNodeBsdfTransparent")
+                mix = nodes.new("ShaderNodeMixShader")
+                links.new(curve.outputs[0], mix.inputs[0])
+                links.new(light.outputs[0], mix.inputs[1])
+                links.new(clear.outputs[0], mix.inputs[2])
+                links.new(mix.outputs[0], out.inputs[0])
+            else:  # bright behind the figures, darker to the edges
+                ramp = nodes.new("ShaderNodeTexGradient")
+                ramp.gradient_type = "SPHERICAL"
+                center = nodes.new("ShaderNodeVectorMath")
+                center.operation, center.inputs[1].default_value = "SUBTRACT", (0.5, 0.5, 0.6)
+                links.new(where.outputs["Generated"], center.inputs[0])
+                squash = nodes.new("ShaderNodeVectorMath")  # wider than high, like a spotlight on a wall
+                squash.operation, squash.inputs[1].default_value = "MULTIPLY", (1.5, 0.0, 2.4)
+                links.new(center.outputs[0], squash.inputs[0])
+                links.new(squash.outputs[0], ramp.inputs[0])
+                curve.operation, curve.inputs[1].default_value = "POWER", 1.8
+                links.new(ramp.outputs["Fac"], curve.inputs[0])
+                mix = nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                mix.inputs["A"].default_value = (0.004, 0.003, 0.005, 1)
+                mix.inputs["B"].default_value = (*color, 1)
+                links.new(curve.outputs[0], mix.inputs["Factor"])
+                links.new(mix.outputs["Result"], light.inputs["Color"])
+                links.new(light.outputs[0], out.inputs[0])
         trash.append(material)
         return material
 
@@ -9970,81 +10057,112 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         data = bpy.data.lights.new("cp77_poster", kind)
         data.energy, data.color = energy, color
         if kind == "AREA":
-            data.size = width
+            data.shape, data.size, data.size_y = "RECTANGLE", width, width * 1.6
         way = (Vector(place) - Vector(aim)).to_track_quat("Z", "Y").to_matrix().to_4x4()
         put(data, Matrix.Translation(place) @ way)
 
-    def write(text, place, height, material, align="CENTER", slant=0.0):
+    def write(text, place, height, material, font=None, spacing=1.0, align="CENTER"):
         data = bpy.data.curves.new("cp77_poster", "FONT")
-        data.body, data.size, data.align_x, data.shear = text, height, align, slant
-        data.offset = height * 0.015
+        data.body, data.size, data.align_x, data.align_y = text, height, align, "CENTER"
+        data.space_character = spacing
+        if font:
+            data.font = font
         data.materials.append(material)
         return put(data, Matrix.Translation(place) @ Matrix.Rotation(np.pi / 2, 4, "X"))
 
+    def plane(corners, material, depth):
+        mesh = bpy.data.meshes.new("cp77_poster")
+        (x0, z0), (x1, z1) = corners
+        mesh.from_pydata([(x0, depth, z0), (x1, depth, z0), (x1, depth, z1), (x0, depth, z1)], [],
+                         [(0, 1, 2, 3)])
+        mesh.materials.append(material)
+        return put(mesh)
+
     try:
-        show_pose([body, *garments], joints, POSTER_POSE)
-        bpy.context.view_layer.update()
-        graph = bpy.context.evaluated_depsgraph_get()
-        figure, yellow, pink = (paint("cp77_figure", (0.035, 0.03, 0.045), rough=0.38),
-                                paint("cp77_yellow", (0.97, 0.8, 0.01), 1.0),
-                                paint("cp77_pink", (1.0, 0.0, 0.15), 1.5))
+        figure = surface("cp77_figure", (0.02, 0.018, 0.022), rough=0.42, coat=0.25)
+        owners = {obj: garment for garment in garments for obj in body_meshes(garment)}
         spin = Matrix(turn.tolist()).to_4x4()
-        shapes, heights = {}, []
-        for owner in (body, *garments):
-            for obj in body_meshes(owner):
-                mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph))
-                mesh.transform(spin @ obj.matrix_world)
-                trash.append(mesh)
-                shapes[obj] = mesh
-                if owner != body:
+        shapes, tops, bottoms = [], [], []
+        for pose in POSTER_POSES[:max(1, min(len(looks), len(POSTER_POSES)))]:
+            show_pose([body, *garments], joints, pose)
+            bpy.context.view_layer.update()
+            graph = bpy.context.evaluated_depsgraph_get()
+            meshes = {}
+            for owner in (body, *garments):
+                for obj in body_meshes(owner):
+                    mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph))
+                    mesh.transform(spin @ obj.matrix_world)
+                    trash.append(mesh)
+                    meshes[obj] = mesh
                     co = np.empty(len(mesh.vertices) * 3, np.float32)
                     mesh.vertices.foreach_get("co", co)
-                    heights.append(np.percentile(co[2::3], (0.5, 99.5)))
-                else:
-                    mesh.materials.clear()
-                    mesh.materials.append(figure)
-        low, high = np.min(heights, 0)[0] - 0.12, min(np.max(heights, 0)[1] + 0.1, 1.62)
-        if high - low < 0.75:  # a small garment, such as a panty
-            middle = (high + low) / 2
-            low, high = middle - 0.375, middle + 0.375
-        step, tall = 0.54, high - low
-        wide = max(columns * step, rows * tall * 1.02 * size[0] / size[1])
-        total = wide * size[1] / size[0]
-        head = total * 0.13
-        cell = (total - head) / rows
+                    if owner == body:
+                        mesh.materials.clear()
+                        mesh.materials.append(figure)
+                        tops.append(co[2::3].max())
+                    else:
+                        bottoms.append(np.percentile(co[2::3], 0.5))
+            shapes.append(meshes)
+        # head to just below the clothing, and at least down to the knees
+        top = max(tops) + 0.07
+        low = min(min(bottoms) - 0.14, top - 1.3)
+        low = -0.02 if low < 0.15 else low
+        tall = top - low
+        band = 0.24  # part of the picture under the figures, for the title
+        total = max(rows * tall * 1.04 / (1 - band), columns * 0.78 / aspect)
+        wide, foot = total * aspect, total * band
+        cell = (total - foot) / rows
+        grow = min(1.0, cell / (tall * (1.04 if rows == 1 else 1.12)))
+        step = min(0.8 * grow, wide / columns)
+        label_ink = glow("cp77_label", (0.62, 0.58, 0.55))
         for number, (label, wear_now) in enumerate(looks):
             row, column = divmod(number, columns)
             in_row = min(columns, len(looks) - row * columns)
-            x = (column - (in_row - 1) / 2) * min(step * 1.5, wide / columns)
-            floor = (rows - 1 - row) * cell
-            grow = min(1, (cell * 0.84) / tall)
-            place = Matrix.Translation((x, 0, floor + cell * 0.13)) @ Matrix.Scale(grow, 4) @ (
-                Matrix.Translation((0, 0, -low)) @ Matrix.Rotation(np.radians(-14), 4, "Z"))
-            for owner in (body, *garments):
-                for obj in body_meshes(owner):
-                    mesh = shapes[obj]
-                    if owner != body:
-                        mesh = mesh.copy()
-                        part = part_of(wear_now[owner], slot_of(obj))
-                        mesh.materials.clear()
-                        mesh.materials.append(part.material if part else None)
-                    put(mesh, place)
+            x = (column - (in_row - 1) / 2) * step
+            floor = foot + (rows - 1 - row) * cell
+            angle = -14 + (6 if number % 2 else -4)
+            place = Matrix.Translation((x, 0, floor)) @ Matrix.Scale(grow, 4) @ (
+                Matrix.Translation((0, 0, -low)) @ Matrix.Rotation(np.radians(angle), 4, "Z"))
+            for obj, mesh in shapes[number % len(shapes)].items():
+                owner = owners.get(obj)
+                if owner or row < rows - 1:
+                    mesh = mesh.copy()
+                    trash.append(mesh)
+                if owner:  # clothing: the colour of this look
+                    part = part_of(wear_now[owner], slot_of(obj))
+                    mesh.materials.clear()
+                    mesh.materials.append(part.material if part else None)
+                if row < rows - 1:  # the legs would hang into the row below
+                    cut = bmesh.new()
+                    cut.from_mesh(mesh)
+                    bmesh.ops.bisect_plane(cut, geom=cut.verts[:] + cut.edges[:] + cut.faces[:],
+                                           plane_co=(0, 0, low), plane_no=(0, 0, 1), clear_inner=True)
+                    cut.to_mesh(mesh)
+                    cut.free()
+                put(mesh, place)
             if len(looks) > 1 or label != "Original":
-                write(label, (x, -0.9, floor + cell * 0.035), cell * 0.062, yellow)
-        # background with a glowing frame
-        back = bpy.data.meshes.new("cp77_poster")
-        back.from_pydata([(-wide, 1.1, -total), (wide, 1.1, -total), (wide, 1.1, 2 * total),
-                          (-wide, 1.1, 2 * total)], [], [(0, 1, 2, 3)])
-        back.materials.append(paint("cp77_back", (0.03, 0.006, 0.03), rough=0.6))
-        put(back)
-        middle = total - head * 0.55
-        write(title, (-wide * 0.47, -1, middle - head * 0.22), head * 0.62, yellow, "LEFT", 0.22)
-        write(title, (-wide * 0.47 + head * 0.03, -0.98, middle - head * 0.25), head * 0.62, pink, "LEFT", 0.22)
-        if author:
-            write(f"by {author}", (wide * 0.47, -1, middle - head * 0.15), head * 0.3, pink, "RIGHT")
-        light("AREA", 55 * wide, (1, 0.96, 0.92), (-wide * 0.3, -3.2, total * 1.1), (0, 0, total * 0.4), wide)
-        light("AREA", 45 * wide, (1.0, 0.05, 0.3), (-wide * 0.75, 0.6, total * 0.7), (0, 0, total * 0.45), 1.2)
-        light("AREA", 45 * wide, (0.05, 0.75, 1.0), (wide * 0.75, 0.6, total * 0.7), (0, 0, total * 0.45), 1.2)
+                write(label.upper(), (x, -1.0, floor - foot * 0.11 if row == rows - 1 else floor - cell * 0.035),
+                      foot * 0.085, label_ink, spacing=1.35)
+        # backdrop: a soft pool of light behind the figures
+        plane(((-wide, -total * 0.2), (wide, total * 1.3)), glow("cp77_back", (0.16, 0.1, 0.13), fade="round"), 1.4)
+        # the band under the figures, with a soft edge into them
+        dark = (0.006, 0.005, 0.007)
+        plane(((-wide, -total), (wide, foot * 0.82)), glow("cp77_band", dark), -0.6)
+        plane(((-wide, foot * 0.82), (wide, foot * 0.82 + cell * 0.16)), glow("cp77_fade", dark, fade="up"), -0.6)
+        gold = glow("cp77_gold", (0.78, 0.62, 0.40))
+        plane(((-wide * 0.025, foot * 0.585), (wide * 0.025, foot * 0.585 + total * 0.0018)), gold, -0.9)
+        name = " ".join(title.split()).upper()
+        height = min(foot * 0.3, wide * 0.8 / max(1, len(name) * 0.78))
+        write(name, (0, -1.0, foot * 0.37), height, glow("cp77_title", (0.93, 0.9, 0.85)), poster_font(), 1.12)
+        under = [f"A COLLECTION BY {author.upper()}" if author else "", f"{len(looks)} COLOURS" if len(looks) > 1 else ""]
+        write("   \u00b7   ".join(filter(None, under)), (0, -1.0, foot * 0.13), foot * 0.07,
+              glow("cp77_small", (0.5, 0.47, 0.45)), spacing=1.6)
+        # studio light: a big soft key, a fill, and two rims that draw the outline of the dark figures
+        middle = foot + (total - foot) / 2
+        light("AREA", 120 * wide, (1.0, 0.95, 0.9), (-wide * 0.35, -6, middle + total * 0.45), (0, 0, middle), wide * 0.6)
+        light("AREA", 35 * wide, (0.9, 0.92, 1.0), (wide * 0.45, -5, middle), (0, 0, middle), wide * 0.5)
+        light("AREA", 220 * wide, (1.0, 0.6, 0.66), (-wide * 0.6, 1.0, middle + total * 0.2), (0, 0, middle), 0.8)
+        light("AREA", 220 * wide, (0.62, 0.72, 1.0), (wide * 0.6, 1.0, middle + total * 0.2), (0, 0, middle), 0.8)
         camera = bpy.data.cameras.new("cp77_poster")
         camera.type, camera.ortho_scale, camera.clip_end = "ORTHO", wide, 50
         scene.camera = put(camera, Matrix.Translation((0, -8, total / 2)) @ Matrix.Rotation(np.pi / 2, 4, "X"))
@@ -10053,15 +10171,19 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
             world.use_nodes = True
         for node in world.node_tree.nodes:
             if node.type == "BACKGROUND":
-                node.inputs["Color"].default_value = (0.5, 0.45, 0.6, 1)
-                node.inputs["Strength"].default_value = 0.18
+                node.inputs["Color"].default_value = (0.4, 0.38, 0.42, 1)
+                node.inputs["Strength"].default_value = 0.08
         render = scene.render
         render.engine = "CYCLES"
-        scene.cycles.samples, scene.cycles.device = 48, render_device()
-        scene.cycles.use_adaptive_sampling, scene.cycles.adaptive_threshold = True, 0.05
-        scene.cycles.max_bounces, scene.cycles.transparent_max_bounces = 3, 12
+        scene.cycles.samples, scene.cycles.device = 64, render_device()
+        scene.cycles.use_adaptive_sampling, scene.cycles.adaptive_threshold = True, 0.03
+        scene.cycles.max_bounces, scene.cycles.transparent_max_bounces = 4, 16
         scene.cycles.use_denoising = can_denoise()
-        scene.view_settings.view_transform = "Standard"
+        try:
+            scene.view_settings.view_transform = "AgX"
+            scene.view_settings.look = "AgX - Medium High Contrast"
+        except TypeError:
+            scene.view_settings.view_transform = "Standard"
         render.resolution_x, render.resolution_y = size
         render.resolution_percentage = 100
         render.use_compositing = render.use_sequencer = False
@@ -10086,6 +10208,314 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
                 unique.append(data)
         bpy.data.batch_remove(unique)
     return len(looks)
+
+
+POSTER_FONT = (  # Cormorant Garamond SemiBold, SIL Open Font License 1.1, (c) The Cormorant Project Authors
+    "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"
+)
 
 
 NEXUS = "https://www.nexusmods.com/cyberpunk2077/mods/"
@@ -11590,7 +12020,8 @@ class CP77_OT_bridge_poster(ExportOperator, bpy.types.Operator):
         if not saved.get("mod_name", "").strip():
             raise ValueError("Type a mod name first.")
         folder = project_root(config) / "release"
-        count = make_poster(garments, settings.body, with_prefix(saved, saved["mod_name"].strip()),
+        count = make_poster(garments, settings.body,
+                            saved.get("line_name", "").strip() or saved["mod_name"].strip(),
                             saved.get("author", "").strip(), folder / "poster.png")
         open_folder(folder)
         return f"Poster with {count} colours saved in {folder}"

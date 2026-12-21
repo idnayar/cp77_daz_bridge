@@ -64,3 +64,5 @@ DAZ content in a game needs an [Interactive License](https://www.daz3d.com/inter
 ## Credits
 
 Made by **ryourbee** · [Instagram](https://instagram.com/rayandiakhmad)
+
+The poster title uses [Cormorant Garamond](https://github.com/CatharsisFonts/Cormorant) by The Cormorant Project Authors, under the SIL Open Font License 1.1.
