@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 11, 1),
+    "version": (5, 11, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4112,7 +4112,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 // blowup check. Works in DAZ Studio 4.x and 6.x.
 (function () {
     var TITLE = "CP77 dForce Helper";
-    var VERSION = "1.2";
+    var VERSION = "1.3";
     var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|graft|hair|scalp|beard/i;
     var GRAFT = /genital|anatom|graft|nipple/i;
     var NOISY = /eyelash|lashes|eyebrow|brows|tear|eye moisture|eyes$/i;
@@ -4376,20 +4376,79 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return fn(oShape, "findSimulationSettingsProvider") ? oShape.findSimulationSettingsProvider(sMaterial) : null;
     }
 
+    // Everything that may hold the Simulation Settings: what each engine reports (asked in a few ways,
+    // because the argument is not documented), the engines and the manager.
     function simElements() {
-        var aElements = [];
+        var i, j, k, aList, aOut = [];
         var oMgr = App.getSimulationMgr();
-        var oEngine = oMgr ? oMgr.getActiveSimulationEngine() : null;
-        if (!oEngine) {
+        var aEngines = [], aNodes = [];
+        if (!oMgr) {
             return [];
         }
-        try {
-            aElements = oEngine.getSimulationElements([]) || [];
-        } catch (e) {
-            aElements = [];
+        if (oMgr.getActiveSimulationEngine()) {
+            aEngines.push(oMgr.getActiveSimulationEngine());
         }
-        aElements.push(oEngine);
-        return aElements;
+        for (i = 0; fn(oMgr, "getNumSimulationEngines") && i < oMgr.getNumSimulationEngines(); i++) {
+            aEngines.push(oMgr.getSimulationEngine(i));
+        }
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            aNodes.push(Scene.getNode(i));
+        }
+        function add(oThing) {
+            for (k = 0; k < aOut.length; k++) {
+                if (aOut[k] === oThing) {
+                    return;
+                }
+            }
+            if (oThing) {
+                aOut.push(oThing);
+            }
+        }
+        for (i = 0; i < aEngines.length; i++) {
+            var aTries = [[], aNodes];
+            for (j = 0; j < aTries.length; j++) {
+                try {
+                    aList = aEngines[i].getSimulationElements(aTries[j]) || [];
+                } catch (e) {
+                    aList = [];
+                }
+                for (k = 0; k < aList.length; k++) {
+                    add(aList[k]);
+                }
+                for (k = 0; k < aTries[j].length && j === 0; k++) {
+                    add(aTries[j][k]); // some versions fill the list that was passed in
+                }
+            }
+            add(aEngines[i]);
+        }
+        add(oMgr);
+        return aOut;
+    }
+
+    function framesProp() {
+        var i, oProp, aElements = simElements();
+        for (i = 0; i < aElements.length; i++) {
+            oProp = findProp(aElements[i], GLOBAL.frames);
+            if (oProp) {
+                return oProp;
+            }
+        }
+        return null;
+    }
+
+    // Labels of what was found, for the log when the settings cannot be reached.
+    function describeElements() {
+        var i, j, oElement, aOut = [], aLabels, aElements = simElements();
+        for (i = 0; i < aElements.length; i++) {
+            oElement = aElements[i];
+            aLabels = [];
+            for (j = 0; fn(oElement, "getNumProperties") && j < oElement.getNumProperties() && j < 12; j++) {
+                aLabels.push(oElement.getProperty(j).getLabel());
+            }
+            aOut.push((fn(oElement, "className") ? oElement.className() : "?") +
+                (aLabels.length ? " [" + aLabels.join(", ") + "]" : ""));
+        }
+        return aOut.join("; ");
     }
 
     function findAction(sName, oPattern) {
@@ -5501,8 +5560,13 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     function runSimulation() {
         var oMgr = App.getSimulationMgr();
         var nWait = 0, nStart = new Date().getTime();
+        var oAction = findAction("DzSimulateAction", /^DzSimulateAction$/);
         oMgr.clearSimulation();
-        oMgr.simulate();
+        if (oAction) {
+            oAction.trigger(); // the same as the Simulate button, so the pane's settings are used
+        } else {
+            oMgr.simulate();
+        }
         processEvents();
         while (oMgr.isSimulating() && nWait < 36000) { // waits up to an hour
             sleep(100);
@@ -5531,6 +5595,9 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         if (wFrames.currentItem > 0) {
             nEnd = lastFrame();
             Scene.setFrame(nEnd); // the blowup check and CP77 Send look at the last frame
+        }
+        if (!framesReady()) {
+            return;
         }
         checkDevice();
         if (aChecks.solo.checked) {
@@ -5583,6 +5650,25 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             "- Give layered clothes different layers (outer = higher).\n" +
             "- Use Max safety quality.\n" +
             "'Clear simulation' puts the clothing back.", TITLE, "&OK");
+    }
+
+    // The timeline only counts when Frames To Simulate says so; otherwise only the current frame runs.
+    function framesReady() {
+        var oProp = framesProp();
+        var bTimeline = wFrames.currentItem > 0;
+        var sValue = oProp ? String(getValue(oProp)) : "";
+        if (oProp && (/anim|timeline|range/i.test(sValue) === bTimeline)) {
+            log("Frames To Simulate: " + sValue + (bTimeline ? ", frames " +
+                Math.round(Scene.getPlayRange().start / Scene.getTimeStep()) + "-" + lastFrame() : ""));
+            return true;
+        }
+        log(oProp ? "Frames To Simulate is '" + sValue + "' and could not be changed." :
+            "Frames To Simulate was not found. Found: " + describeElements());
+        return MessageBox.question("dForce would simulate " + (bTimeline ? "only the current frame, not the timeline" :
+            "the timeline, not only the current frame") + ".\n\nIn the Simulation Settings pane set Frames To " +
+            "Simulate to '" + (bTimeline ? "Animated (Use Timeline Play Range)" : "Current Frame") + "', then " +
+            "press Simulate here again. (Please send me the log so the script can set it next time.)", TITLE,
+            "&Stop", "Simulate &anyway") === 1;
     }
 
     function names(aList) {
@@ -5851,7 +5937,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         wLength = new DzIntSlider(wBox);
         wLength.min = 5;
         wLength.max = 90;
-        wLength.value = oSettings.getIntValue("length", 15);
+        wLength.value = oSettings.getIntValue("length", 30);
         wLength.toolTip = "Fewer frames simulate faster; more frames are gentler on the cloth.";
         wGrid.addWidget(wLength, 2, 1);
         wGrid.addWidget(check(wBox, "morphs", "Blend body shape too",
