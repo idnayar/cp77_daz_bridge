@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 10, 0),
+    "version": (5, 11, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4107,14 +4107,23 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 # Scripts > CP77 > CP77 dForce Helper: dForce setup with fabric presets and blowup checks.
 DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 // CP77 dForce Helper by ryourbee (instagram.com/rayandiakhmad). Part of CP77 DAZ Bridge.
-// Sets up dForce on the clothing in the scene with fabric presets, picks which parts move,
-// and simulates with settings that avoid blowups. Works in DAZ Studio 4.x and 6.x.
+// Sets up dForce on the clothing in the scene: finds the parts that should move and the parts that
+// should stay still, fabric and quality presets, pins, timeline transitions, faster simulations and a
+// blowup check. Works in DAZ Studio 4.x and 6.x.
 (function () {
     var TITLE = "CP77 dForce Helper";
-    var VERSION = "1.0";
-    var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|hair|scalp|beard/i;
+    var VERSION = "1.1";
+    var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|graft|hair|scalp|beard/i;
+    var GRAFT = /genital|anatom|graft|nipple/i;
     var NOISY = /eyelash|lashes|eyebrow|brows|tear|eye moisture|eyes$/i;
     var LOOSE = /hair|scalp|beard|ponytail|earring|necklace|choker|piercing|jewel|bracelet|bangle|watch/i;
+
+    // Part names, after splitting camelCase and underscores into words.
+    var HARD = /\b(buckles?|buttons?|zips?|zipper|rivets?|studs?|metal|chains?|rings?|clasps?|hooks?|eyelets?|grommets?|logo|emblem|badge|pendant|gems?|jewel\w*|crystals?|soles?|heels?|plastic|glass|beads?|sequins?|hardware|pins?|snaps?|toggles?|ornaments?|spikes?|charms?)\b/;
+    var STIFF = /\b(collar|cuffs?|waist ?bands?|bands?|belts?|straps?|trim|piping|cups?|underwire|boning|corset|elastic|garter|placket|lapel|yoke|binding|edging)\b/;
+    var LINING = /\b(lining|liner|inner|inside|interior|back ?face|underside)\b/;
+    var NO_SIM = /\b(shoes?|boots?|heels?|sandals?|sneakers?|pumps?|gloves?|helmet|hat|cap|glasses|goggles|mask|armou?r|bracelets?|necklace|earrings?|choker|rings?|watch|bag|purse|weapon|gun|sword)\b/;
+    var TOP_PIN = /\b(skirt|pants|trousers|shorts|jeans|leggings?|tube|bandeau|strapless|sarong|bottoms?|panty|panties|bikini|thong|briefs|stockings?|socks?|tights)\b/;
 
     // Surface settings, found by their label in the Surfaces pane (Simulation group).
     var SURFACE = {
@@ -4139,7 +4148,6 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         stabilize: ["Stabilization Time"],
         frames: ["Frames To Simulate"],
         fps: ["Frames Per Second (FPS) Multiplier", "FPS Multiplier", "Frames Per Second Multiplier"],
-        subframes: ["Subframes"],
         collisionMode: ["Collision Mode"],
         collisionIterations: ["Collision Iterations"],
         collisionResolution: ["Collision Mesh Resolution"]
@@ -4169,32 +4177,47 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         ["Loose / oversized", {friction: 0.3, stretch: 0.8, shear: 0.2, bend: 0.3, density: 180, damping: 0.1, ratio: 1.04},
             "Grows a little so it hangs loosely."]
     ];
+    // Fabric guessed from the part or item name: [words, FABRICS index]
+    var FABRIC_WORDS = [
+        [/\b(denim|jeans?)\b/, 6], [/\b(leather|pvc|vinyl)\b/, 7],
+        [/\b(latex|spandex|lycra|bodysuit|catsuit|leggings?|stockings?|tights)\b/, 8],
+        [/\b(tube|bandeau|strapless)\b/, 9], [/\b(silk|satin)\b/, 2],
+        [/\b(chiffon|sheer|tulle|organza|voile|mesh)\b/, 3], [/\blace\b/, 4],
+        [/\b(knit|wool|sweater|cardigan|jumper|hoodie)\b/, 5], [/\b(cotton|shirt|tee|blouse)\b/, 1]
+    ];
+    var AUTO_FABRIC = -2, DEFAULT_FABRIC = -1;
 
     var MODES = ["Auto", "Cloth", "Stiff", "Pinned", "Off"];
     var MODE_TIPS = {
-        Auto: "Cloth, but tiny parts (buttons, buckles, studs) stay pinned.",
+        Auto: "Uses the suggestion in the Suggested column.",
         Cloth: "Moves with dForce.",
         Stiff: "Moves, but keeps its shape: collars, cuffs, waistbands, straps.",
         Pinned: "Follows the body exactly, no dForce motion (Dynamics Strength 0).",
-        Off: "Left out of the simulation; it does not collide either."
+        Off: "No dForce motion; when every part of an item is Off it is left out of the simulation."
     };
 
     var QUALITY = [
-        ["Fast preview", {memorized: true, stabilize: 0.5, fps: 1, collisionMode: "good", collisionIterations: 2}],
-        ["Safe (recommended)", {memorized: true, stabilize: 1.0, fps: 2, collisionMode: "best", collisionIterations: 3}],
-        ["Max safety (slow)", {memorized: true, stabilize: 2.0, fps: 4, collisionMode: "best", collisionIterations: 5,
-            collisionResolution: "high"}]
+        ["Fast preview", {stabilize: 0.3, fps: 1, collisionMode: "good", collisionIterations: 1}],
+        ["Safe (recommended)", {stabilize: 0.6, fps: 1, collisionMode: "best", collisionIterations: 2}],
+        ["Max safety (slow)", {stabilize: 1.5, fps: 2, collisionMode: "best", collisionIterations: 4}]
     ];
+    var FRAMES = ["Current frame, from the memorized pose", "Timeline play range (your animation)",
+        "Timeline transition from the zero pose"];
 
     var oSettings = new DzAppSettings("CP77DAZBridge/dForceHelper");
-    var aItems = [];  // {node, obj, label, hasDForce, checked, layer, manualLayer, mats:[], row, stats}
+    var aItems = [];  // {node, obj, geom, figure, label, hasDForce, checked, layer, manualLayer, mats, row, stats, sug...}
     var aRows = [];   // {item, mat} mat == null for an item row
-    var wDlg, wList, wLog, wFabric, wDefault, wQuality, wTop, wSoft, aChecks = {};
+    var oGrids = {};  // figure elementID -> grid of its vertices for skin distances
+    var wDlg, wList, wLog, wFabric, wDefault, wQuality, wTop, wSoft, wFrames, wLength, aChecks = {};
 
     // ------------------------------------------------------------------ helpers
+    var aEarly = []; // lines logged before the dialog exists
+
     function log(sText) {
         if (wLog) {
             wLog.append(sText);
+        } else {
+            aEarly.push(sText);
         }
         print("[CP77 dForce] " + sText);
     }
@@ -4217,8 +4240,17 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function round(n, nPlaces) {
-        var f = Math.pow(10, nPlaces || 2);
+        var f = Math.pow(10, nPlaces === undefined ? 2 : nPlaces);
         return Math.round(n * f) / f;
+    }
+
+    function seconds(nStart) {
+        return round((new Date().getTime() - nStart) / 1000, 1) + " s";
+    }
+
+    // "Top_BandInner2" -> " top band inner "
+    function words(sName) {
+        return " " + String(sName).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_\-.0-9]+/g, " ").toLowerCase() + " ";
     }
 
     function groupName(oGroup) {
@@ -4344,6 +4376,22 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return fn(oShape, "findSimulationSettingsProvider") ? oShape.findSimulationSettingsProvider(sMaterial) : null;
     }
 
+    function simElements() {
+        var aElements = [];
+        var oMgr = App.getSimulationMgr();
+        var oEngine = oMgr ? oMgr.getActiveSimulationEngine() : null;
+        if (!oEngine) {
+            return [];
+        }
+        try {
+            aElements = oEngine.getSimulationElements([]) || [];
+        } catch (e) {
+            aElements = [];
+        }
+        aElements.push(oEngine);
+        return aElements;
+    }
+
     function findAction(sName, oPattern) {
         var i, oAction, sClass;
         var oMgr = MainWindow.getActionMgr();
@@ -4357,7 +4405,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oAction;
     }
 
-    // Runs an action with exactly these nodes selected, then puts the old selection back.
+    // Runs a function with exactly these nodes selected, then puts the old selection back.
     function withSelected(aNodes, fFunction) {
         var i, aOld = Scene.getSelectedNodeList();
         Scene.selectAllNodes(false);
@@ -4376,8 +4424,9 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     // ------------------------------------------------------------------ scene
     function collect() {
-        var i, j, oNode, oObject, oFigure, oGeom, nFigures = 0, oFigures = {};
+        var i, j, oNode, oObject, oFigure, oGeom, oItem, nFigures = 0;
         aItems = [];
+        oGrids = {};
         for (i = 0; i < Scene.getNumNodes(); i++) {
             oNode = Scene.getNode(i);
             if (oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() && meshOf(oNode)) {
@@ -4394,23 +4443,24 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             if (!oFigure || oFigure.elementID === oNode.elementID) {
                 continue;
             }
-            oFigures[oFigure.elementID] = oFigure;
             oGeom = oObject.getCurrentShape().getGeometry();
-            var oItem = {node: oNode, obj: oObject, geom: oGeom, figure: oFigure,
+            oItem = {node: oNode, obj: oObject, geom: oGeom, figure: oFigure,
                 label: oNode.getLabel() + (nFigures > 1 ? "  (" + oFigure.getLabel() + ")" : ""),
-                hasDForce: dforceOf(oObject) !== null, layer: 0, manualLayer: false, mats: [], stats: null};
+                hasDForce: dforceOf(oObject) !== null, layer: 0, manualLayer: false, mats: [], stats: null,
+                sugUse: true, sugWhy: "", sugTop: 0};
             for (j = 0; j < oGeom.getNumMaterialGroups(); j++) {
                 oItem.mats.push({name: groupName(oGeom.getMaterialGroup(j)), index: j, mode: "Auto",
-                    fabric: -1, row: null});
+                    fabric: AUTO_FABRIC, row: null, sug: "Cloth", why: "", fabricGuess: -1});
             }
             aItems.push(oItem);
         }
+        analyze();
         var bAny = false;
         for (i = 0; i < aItems.length; i++) {
             bAny = bAny || aItems[i].hasDForce;
         }
         for (i = 0; i < aItems.length; i++) {
-            aItems[i].checked = bAny ? aItems[i].hasDForce : true;
+            aItems[i].checked = bAny ? aItems[i].hasDForce : aItems[i].sugUse;
             aItems[i].layer = currentLayer(aItems[i]);
         }
     }
@@ -4420,62 +4470,104 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oProp ? Math.round(oProp.getValue()) : 0;
     }
 
-    // Edge lengths, surface areas and sizes from the unposed mesh.
+    // One pass over the unposed mesh: sizes, areas, short edges and open edges per surface.
     function stats(oItem) {
-        var i, j, k, f, a, b, d, e, oV, aIdx, nCount, oMat;
+        var i, j, k, a, b, f, oV, oMat, nCount, nKey;
         if (oItem.stats) {
             return oItem.stats;
         }
         var oGeom = oItem.geom;
         var nVerts = oGeom.getNumVertices();
-        var aX = [], aY = [], aZ = [];
+        var nFacets = oGeom.getNumFacets();
+        var aX = new Array(nVerts), aY = new Array(nVerts), aZ = new Array(nVerts);
         for (i = 0; i < nVerts; i++) {
             oV = oGeom.getVertex(i);
-            aX.push(oV.x);
-            aY.push(oV.y);
-            aZ.push(oV.z);
+            aX[i] = oV.x;
+            aY[i] = oV.y;
+            aZ[i] = oV.z;
         }
         var aMat = [];
         for (i = 0; i < oItem.mats.length; i++) {
-            aMat.push({edges: [], area: 0, min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9], verts: {}});
+            aMat.push({edges: [], area: 0, facets: [], minX: 1e9, minY: 1e9, minZ: 1e9, maxX: -1e9, maxY: -1e9,
+                maxZ: -1e9, tight: 0, loose: 0});
         }
-        var aFacetVerts = [], aEdges = [], oSeen = {};
-        for (i = 0; i < oGeom.getNumFacets(); i++) {
+        var aF = new Array(nFacets * 4); // corners, -1 for triangles
+        for (i = 0; i < nFacets; i++) {
             f = oGeom.getFacet(i);
-            aIdx = f.vertIdx4 >= 0 ? [f.vertIdx1, f.vertIdx2, f.vertIdx3, f.vertIdx4] : [f.vertIdx1, f.vertIdx2, f.vertIdx3];
-            aFacetVerts.push(aIdx);
+            aF[4 * i] = f.vertIdx1;
+            aF[4 * i + 1] = f.vertIdx2;
+            aF[4 * i + 2] = f.vertIdx3;
+            aF[4 * i + 3] = f.vertIdx4 >= 0 ? f.vertIdx4 : -1;
             oMat = aMat[f.materialIndex] || aMat[0];
-            nCount = aIdx.length;
-            for (j = 0; j < nCount; j++) {
-                a = aIdx[j];
-                b = aIdx[(j + 1) % nCount];
-                d = Math.sqrt(Math.pow(aX[a] - aX[b], 2) + Math.pow(aY[a] - aY[b], 2) + Math.pow(aZ[a] - aZ[b], 2));
-                oMat.edges.push(d);
-                e = a < b ? a + "_" + b : b + "_" + a;
-                if (!oSeen[e]) {
-                    oSeen[e] = true;
-                    aEdges.push([a, b]);
-                }
-                oMat.verts[a] = true;
-                oMat.min = [Math.min(oMat.min[0], aX[a]), Math.min(oMat.min[1], aY[a]), Math.min(oMat.min[2], aZ[a])];
-                oMat.max = [Math.max(oMat.max[0], aX[a]), Math.max(oMat.max[1], aY[a]), Math.max(oMat.max[2], aZ[a])];
+            oMat.facets.push(i);
+            nCount = f.vertIdx4 >= 0 ? 4 : 3;
+            a = f.vertIdx1;
+            b = f.vertIdx2;
+            oMat.edges.push(Math.sqrt((aX[a] - aX[b]) * (aX[a] - aX[b]) + (aY[a] - aY[b]) * (aY[a] - aY[b]) +
+                (aZ[a] - aZ[b]) * (aZ[a] - aZ[b])));
+            for (k = 0; k < nCount; k++) {
+                a = aF[4 * i + k];
+                if (aX[a] < oMat.minX) { oMat.minX = aX[a]; }
+                if (aY[a] < oMat.minY) { oMat.minY = aY[a]; }
+                if (aZ[a] < oMat.minZ) { oMat.minZ = aZ[a]; }
+                if (aX[a] > oMat.maxX) { oMat.maxX = aX[a]; }
+                if (aY[a] > oMat.maxY) { oMat.maxY = aY[a]; }
+                if (aZ[a] > oMat.maxZ) { oMat.maxZ = aZ[a]; }
             }
-            // area of the polygon as triangles from its first corner
             for (k = 1; k + 1 < nCount; k++) {
-                oMat.area += triangleArea(aX, aY, aZ, aIdx[0], aIdx[k], aIdx[k + 1]);
+                oMat.area += triangleArea(aX, aY, aZ, aF[4 * i], aF[4 * i + k], aF[4 * i + k + 1]);
             }
         }
         for (i = 0; i < aMat.length; i++) {
-            aMat[i].edges.sort(function (x, y) {
+            oMat = aMat[i];
+            oMat.edges.sort(function (x, y) {
                 return x - y;
             });
-            aMat[i].short = aMat[i].edges.length ? aMat[i].edges[Math.floor(aMat[i].edges.length * 0.1)] : 1;
-            aMat[i].size = aMat[i].edges.length ? Math.sqrt(Math.pow(aMat[i].max[0] - aMat[i].min[0], 2) +
-                Math.pow(aMat[i].max[1] - aMat[i].min[1], 2) + Math.pow(aMat[i].max[2] - aMat[i].min[2], 2)) : 0;
-            aMat[i].edges = null;
+            oMat.short = oMat.edges.length ? oMat.edges[Math.floor(oMat.edges.length * 0.1)] : 1;
+            oMat.size = oMat.edges.length ? Math.sqrt(Math.pow(oMat.maxX - oMat.minX, 2) +
+                Math.pow(oMat.maxY - oMat.minY, 2) + Math.pow(oMat.maxZ - oMat.minZ, 2)) : 0;
+            oMat.edges = null;
+            // closed meshes (no open edges) are solid parts or thick, double-walled fabric
+            oMat.closed = false;
+            if (oMat.facets.length && oMat.facets.length <= 4000) {
+                var oUses = {}, nOpen = 0;
+                for (j = 0; j < oMat.facets.length; j++) {
+                    f = oMat.facets[j];
+                    nCount = aF[4 * f + 3] >= 0 ? 4 : 3;
+                    for (k = 0; k < nCount; k++) {
+                        a = aF[4 * f + k];
+                        b = aF[4 * f + (k + 1) % nCount];
+                        nKey = a < b ? a * nVerts + b : b * nVerts + a;
+                        oUses[nKey] = (oUses[nKey] || 0) + 1;
+                    }
+                }
+                for (nKey in oUses) {
+                    if (oUses[nKey] === 1) {
+                        nOpen++;
+                    }
+                }
+                oMat.closed = nOpen === 0;
+            }
         }
-        oItem.stats = {x: aX, y: aY, z: aZ, n: nVerts, mats: aMat, facets: aFacetVerts, edges: aEdges};
+        oItem.stats = {x: aX, y: aY, z: aZ, n: nVerts, nFacets: nFacets, mats: aMat, f: aF, edges: null,
+            tight: 0, topTight: 0};
         return oItem.stats;
+    }
+
+    // Every edge as a pair, built only when soft pin edges need it.
+    function edgeList(oItem) {
+        var i, k, nCount, s = stats(oItem), aOut = [];
+        if (s.edges) {
+            return s.edges;
+        }
+        for (i = 0; i < s.nFacets; i++) {
+            nCount = s.f[4 * i + 3] >= 0 ? 4 : 3;
+            for (k = 0; k < nCount; k++) {
+                aOut.push(s.f[4 * i + k], s.f[4 * i + (k + 1) % nCount]);
+            }
+        }
+        s.edges = aOut;
+        return aOut;
     }
 
     function triangleArea(aX, aY, aZ, a, b, c) {
@@ -4489,18 +4581,228 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oMatStats.area > 0 && oMatStats.area < 6 && oMatStats.size < 4; // cm^2, cm
     }
 
+    // ------------------------------------------------------------------ skin distance
+    function cachedPositions(oNode) {
+        var i, oV, oObject = meshOf(oNode), oGeom, aOut = {x: [], y: [], z: []};
+        oObject.forceCacheUpdate(oNode, false);
+        oGeom = oObject.getCachedGeom();
+        for (i = 0; oGeom && i < oGeom.getNumVertices(); i++) {
+            oV = oGeom.getVertex(i);
+            aOut.x.push(oV.x);
+            aOut.y.push(oV.y);
+            aOut.z.push(oV.z);
+        }
+        return aOut;
+    }
+
+    // The posed body in 2 cm cells, so the nearest skin point is found quickly.
+    function gridOf(oFigure) {
+        var i, sKey, oCells = {}, p;
+        if (oGrids[oFigure.elementID]) {
+            return oGrids[oFigure.elementID];
+        }
+        p = cachedPositions(oFigure);
+        for (i = 0; i < p.x.length; i++) {
+            sKey = Math.floor(p.x[i] / 2) + "," + Math.floor(p.y[i] / 2) + "," + Math.floor(p.z[i] / 2);
+            if (!oCells[sKey]) {
+                oCells[sKey] = [];
+            }
+            oCells[sKey].push(i);
+        }
+        oGrids[oFigure.elementID] = {cells: oCells, p: p};
+        return oGrids[oFigure.elementID];
+    }
+
+    // Distance to the nearest body vertex in cm, or 4 when it is 4 cm or more.
+    function skinDistance(oGrid, x, y, z) {
+        var i, j, k, n, aCell, d, nBest = 16;
+        var cx = Math.floor(x / 2), cy = Math.floor(y / 2), cz = Math.floor(z / 2);
+        for (i = -1; i <= 1; i++) {
+            for (j = -1; j <= 1; j++) {
+                for (k = -1; k <= 1; k++) {
+                    aCell = oGrid.cells[(cx + i) + "," + (cy + j) + "," + (cz + k)];
+                    for (n = 0; aCell && n < aCell.length; n++) {
+                        d = Math.pow(oGrid.p.x[aCell[n]] - x, 2) + Math.pow(oGrid.p.y[aCell[n]] - y, 2) +
+                            Math.pow(oGrid.p.z[aCell[n]] - z, 2);
+                        if (d < nBest) {
+                            nBest = d;
+                        }
+                    }
+                }
+            }
+        }
+        return Math.sqrt(nBest);
+    }
+
+    // Share of each surface lying on the skin (< 0.8 cm) and hanging off it (> 2.5 cm).
+    function skinFit(oItem) {
+        var i, j, f, v, d, oMat, nTight, nLoose, nCount, nStep, nTop, nTopTight = 0, nTopCount = 0;
+        var s = stats(oItem), p, oGrid, nAllTight = 0, nAll = 0;
+        if (!oItem.node.inherits("DzSkeleton") || !meshOf(oItem.figure)) {
+            return false; // props: no reliable fit
+        }
+        p = cachedPositions(oItem.node);
+        if (p.x.length !== s.n) {
+            return false;
+        }
+        oGrid = gridOf(oItem.figure);
+        nTop = -1e9;
+        for (i = 0; i < s.n; i++) {
+            nTop = Math.max(nTop, p.y[i]);
+        }
+        for (i = 0; i < s.mats.length; i++) {
+            oMat = s.mats[i];
+            nTight = 0;
+            nLoose = 0;
+            nCount = 0;
+            nStep = Math.max(1, Math.floor(oMat.facets.length / 1500));
+            for (j = 0; j < oMat.facets.length; j += nStep) {
+                f = oMat.facets[j];
+                v = s.f[4 * f];
+                d = skinDistance(oGrid, p.x[v], p.y[v], p.z[v]);
+                nCount++;
+                if (d < 0.8) {
+                    nTight++;
+                } else if (d > 2.5) {
+                    nLoose++;
+                }
+                if (p.y[v] > nTop - 2) {
+                    nTopCount++;
+                    nTopTight += d < 1.2 ? 1 : 0;
+                }
+            }
+            oMat.tight = nCount ? nTight / nCount : 0;
+            oMat.loose = nCount ? nLoose / nCount : 0;
+            nAllTight += nTight;
+            nAll += nCount;
+        }
+        s.topTight = nTopCount ? nTopTight / nTopCount : 0;
+        s.tight = nAll ? nAllTight / nAll : 0;
+        return true;
+    }
+
+    // ------------------------------------------------------------------ suggestions
+    function guessFabric(sText) {
+        var i;
+        for (i = 0; i < FABRIC_WORDS.length; i++) {
+            if (FABRIC_WORDS[i][0].test(sText)) {
+                return FABRIC_WORDS[i][1];
+            }
+        }
+        return -1;
+    }
+
+    function suggestPart(oMat, m, bFit) {
+        var sName = words(oMat.name);
+        if (HARD.test(sName)) {
+            return ["Pinned", "hard part (" + sName.replace(/^ +| +$/g, "") + ")"];
+        }
+        if (isTiny(m)) {
+            return ["Pinned", "tiny part, " + round(m.size, 1) + " cm"];
+        }
+        if (m.closed && m.size < 15) {
+            return ["Pinned", "solid closed part"];
+        }
+        if (LINING.test(sName)) {
+            return ["Pinned", "lining under the outer fabric"];
+        }
+        if (STIFF.test(sName)) {
+            return ["Stiff", "band, strap or edge that holds its shape"];
+        }
+        if (m.closed) {
+            return ["Stiff", "thick closed mesh, can blow up as soft cloth"];
+        }
+        if (bFit && m.loose > 0.3) {
+            return ["Cloth", "hangs loose (" + Math.round(m.loose * 100) + "% off the skin)"];
+        }
+        if (bFit && m.tight > 0.7) {
+            return ["Cloth", "skin-tight: dForce smooths it over chest and glutes"];
+        }
+        return ["Cloth", "fabric"];
+    }
+
+    function analyze() {
+        var i, j, oItem, s, bFit, aSug, sLabel, nStart = new Date().getTime();
+        startProgress("CP77 dForce Helper: looking at the clothing", aItems.length, false);
+        try {
+            for (i = 0; i < aItems.length; i++) {
+                oItem = aItems[i];
+                s = stats(oItem);
+                bFit = false;
+                try {
+                    bFit = skinFit(oItem);
+                } catch (e) {
+                    bFit = false;
+                }
+                for (j = 0; j < oItem.mats.length; j++) {
+                    aSug = suggestPart(oItem.mats[j], s.mats[j], bFit);
+                    oItem.mats[j].sug = aSug[0];
+                    oItem.mats[j].why = aSug[1];
+                    oItem.mats[j].fabricGuess = guessFabric(words(oItem.mats[j].name));
+                    if (oItem.mats[j].fabricGuess < 0) {
+                        oItem.mats[j].fabricGuess = guessFabric(words(oItem.node.getLabel()));
+                    }
+                }
+                sLabel = words(oItem.node.getLabel());
+                oItem.sugUse = !NO_SIM.test(sLabel);
+                oItem.sugWhy = oItem.sugUse ? "simulate" : "leave out: does not need dForce";
+                oItem.sugTop = 0;
+                if (oItem.sugUse && (TOP_PIN.test(sLabel) || (bFit && s.topTight > 0.6 && s.tight < 0.8))) {
+                    oItem.sugTop = 2;
+                    oItem.sugWhy += ", pin top 2 cm";
+                }
+                stepProgress(1);
+            }
+        } finally {
+            finishProgress();
+        }
+        log("Looked at " + aItems.length + " item(s) in " + seconds(nStart) + ".");
+    }
+
+    function modeOf(oMat) {
+        return oMat.mode === "Auto" ? oMat.sug : oMat.mode;
+    }
+
+    function fabricIndex(oMat) {
+        if (oMat.fabric >= 0) {
+            return oMat.fabric;
+        }
+        if (oMat.fabric === AUTO_FABRIC && oMat.fabricGuess >= 0) {
+            return oMat.fabricGuess;
+        }
+        return wDefault.currentItem;
+    }
+
+    // ------------------------------------------------------------------ dForce setup
+    function addDForce(aNeed) {
+        var i, oAction = findAction("DzAddDForceModifierDynamicSurfaceAction", /AddDForceModifierDynamicSurfaceAction$/);
+        if (!aNeed.length) {
+            return;
+        }
+        if (!oAction) {
+            throw "DAZ Studio has no 'Add dForce Modifier: Dynamic Surface' action. Is dForce installed?";
+        }
+        withSelected(aNeed, function () {
+            oAction.trigger();
+        });
+        for (i = 0; i < aNeed.length; i++) {
+            log("Added dForce to " + aNeed[i].getLabel());
+        }
+    }
+
     // Outer clothes get a higher collision layer: ranked by how far they sit from the body's center line.
     function autoLayers(aChosen) {
-        var i, j, s, n, r, aRank = [];
+        var i, j, s, n, r, aRank = [], nZ;
         for (i = 0; i < aChosen.length; i++) {
             if (aChosen[i].manualLayer) {
                 continue;
             }
             s = stats(aChosen[i]);
+            nZ = centerZ(aChosen[i]);
             r = 0;
             n = 0;
             for (j = 0; j < s.n; j += Math.max(1, Math.floor(s.n / 4000))) {
-                r += Math.sqrt(s.x[j] * s.x[j] + Math.pow(s.z[j] - centerZ(aChosen[i]), 2));
+                r += Math.sqrt(s.x[j] * s.x[j] + Math.pow(s.z[j] - nZ, 2));
                 n++;
             }
             aRank.push([n ? r / n : 0, aChosen[i]]);
@@ -4523,38 +4825,13 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oItem.figureZ;
     }
 
-    // ------------------------------------------------------------------ dForce setup
-    function addDForce(aNeed) {
-        var oAction = findAction("DzAddDForceModifierDynamicSurfaceAction", /AddDForceModifierDynamicSurfaceAction$/);
-        if (!aNeed.length) {
-            return;
-        }
-        if (!oAction) {
-            throw "DAZ Studio has no 'Add dForce Modifier: Dynamic Surface' action. Is dForce installed?";
-        }
-        withSelected(aNeed, function () {
-            oAction.trigger();
-        });
-        for (var i = 0; i < aNeed.length; i++) {
-            log("Added dForce to " + aNeed[i].getLabel());
-        }
-    }
-
-    function fabricValues(oItem, oMat) {
-        var nIndex = oMat.fabric >= 0 ? oMat.fabric : wDefault.currentItem;
-        return FABRICS[nIndex] ? FABRICS[nIndex][1] : null;
-    }
-
     function applySurface(oItem, oMat, oStats, aMissing) {
-        var sKey, oProp, oValues = {}, oFabric = fabricValues(oItem, oMat);
+        var sKey, oProp, oValues = {}, oFabric = FABRICS[fabricIndex(oMat)] ? FABRICS[fabricIndex(oMat)][1] : null;
         var oProvider = providerOf(oItem, oMat.name);
-        var sMode = oMat.mode;
+        var sMode = modeOf(oMat);
         if (!oProvider) {
             aMissing.push(oItem.node.getLabel() + " / " + oMat.name);
             return "";
-        }
-        if (sMode === "Auto") {
-            sMode = aChecks.tiny.checked && isTiny(oStats) ? "Pinned" : "Cloth";
         }
         if (oFabric) {
             for (sKey in oFabric) {
@@ -4586,26 +4863,20 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function applyGlobal(nQuality) {
-        var i, j, sKey, oProp, aElements = [], aFound = [], aMissing = [];
+        var j, sKey, oProp, aFound = [], aMissing = [];
         var oValues = {}, oPreset = QUALITY[nQuality][1];
-        var oMgr = App.getSimulationMgr();
-        var oEngine = oMgr ? oMgr.getActiveSimulationEngine() : null;
-        if (!oEngine) {
+        var aElements = simElements();
+        if (!aElements.length) {
             log("No simulation engine found (dForce needs a supported graphics card).");
             return;
         }
-        try {
-            aElements = oEngine.getSimulationElements([]) || [];
-        } catch (e) {
-            aElements = [];
-        }
-        aElements.push(oEngine);
         for (sKey in oPreset) {
             oValues[sKey] = oPreset[sKey];
         }
-        oValues.memorized = aChecks.still.checked ? true : oPreset.memorized;
-        if (aChecks.still.checked) {
-            oValues.frames = "current";
+        oValues.frames = wFrames.currentItem === 0 ? "current" : "timeline";
+        oValues.memorized = wFrames.currentItem !== 2; // the transition already starts in the zero pose
+        if (aChecks.lowres.checked) {
+            oValues.collisionResolution = "base";
         }
         for (sKey in oValues) {
             oProp = null;
@@ -4621,6 +4892,26 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         log("Simulation Settings: " + (aFound.length ? aFound.join(", ") : "none could be set"));
         if (aMissing.length) {
             log("Not found (set these in the Simulation Settings pane if needed): " + aMissing.join(", "));
+        }
+    }
+
+    // The simulation device decides most of the speed: a graphics card is many times faster than the CPU.
+    function checkDevice() {
+        var i, j, oElement, oProp, sValue, aElements = simElements();
+        for (i = 0; i < aElements.length; i++) {
+            oElement = aElements[i];
+            for (j = 0; fn(oElement, "getNumProperties") && j < oElement.getNumProperties(); j++) {
+                oProp = oElement.getProperty(j);
+                if (/device|opencl/i.test(String(oProp.getLabel()))) {
+                    sValue = String(getValue(oProp));
+                    log("Simulation device: " + sValue);
+                    if (/cpu|intel\(r\) core|ryzen/i.test(sValue)) {
+                        log("This is the CPU. Picking your graphics card under Simulation Settings > Advanced " +
+                            "makes simulating many times faster.");
+                    }
+                    return;
+                }
+            }
         }
     }
 
@@ -4649,6 +4940,38 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
     }
 
+    // For the run only: everything except the chosen clothing, their bodies and geografts is left out.
+    // Fewer objects make both the preparation before the simulation and the simulation itself faster.
+    function onlyBody(aChosen) {
+        var i, oNode, oFigure, aOff = [], oKeep = {};
+        for (i = 0; i < aChosen.length; i++) {
+            oKeep[aChosen[i].node.elementID] = true;
+            oKeep[aChosen[i].figure.elementID] = true;
+        }
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            if (oKeep[oNode.elementID] || oNode.inherits("DzBone") || !meshOf(oNode) || !oNode.isVisibleInSimulation()) {
+                continue;
+            }
+            oFigure = topFigure(oNode);
+            if (oFigure && oKeep[oFigure.elementID] && GRAFT.test(oNode.getLabel())) {
+                continue; // geografts are part of the skin
+            }
+            oNode.setVisibleInSimulation(false);
+            aOff.push(oNode);
+        }
+        if (aOff.length) {
+            log("For this run, " + aOff.length + " other object(s) are left out of the simulation.");
+        }
+        return aOff;
+    }
+
+    function putBack(aOff) {
+        for (var i = 0; i < aOff.length; i++) {
+            aOff[i].setVisibleInSimulation(true);
+        }
+    }
+
     function chosenItems() {
         var i, aOut = [];
         for (i = 0; i < aItems.length; i++) {
@@ -4660,7 +4983,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function applyAll() {
-        var i, j, s, sMode, aNeed = [], aMissing = [], oCount, aChosen;
+        var i, j, s, sMode, aNeed = [], aMissing = [], oCount, aChosen, aPinFailed = [];
         syncChecks();
         aChosen = chosenItems();
         if (!aChosen.length) {
@@ -4692,6 +5015,11 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 }
                 log(aChosen[i].node.getLabel() + ": layer " + aChosen[i].layer + ", " + countText(oCount));
                 offIfAllOff(aChosen[i]);
+                if (aChecks.toppin.checked && aChosen[i].sugTop > 0) {
+                    if (pinTopOf(aChosen[i], aChosen[i].sugTop) === false) {
+                        aPinFailed.push(aChosen[i].node.getLabel());
+                    }
+                }
             }
             quietColliders(aChosen);
             applyGlobal(wQuality.currentItem);
@@ -4704,6 +5032,9 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         clearBusyCursor();
         if (aMissing.length) {
             log("No dForce settings on: " + aMissing.join(", ") + ". Add dForce to them first.");
+        }
+        if (aPinFailed.length) {
+            mapHelp(aPinFailed);
         }
         refreshList();
         return true;
@@ -4721,11 +5052,128 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     function offIfAllOff(oItem) {
         var i;
         for (i = 0; i < oItem.mats.length; i++) {
-            if (oItem.mats[i].mode !== "Off") {
+            if (modeOf(oItem.mats[i]) !== "Off") {
                 return;
             }
         }
         oItem.node.setVisibleInSimulation(false);
+    }
+
+    // ------------------------------------------------------------------ timeline
+    // Pose and shape controls of a figure that a transition moves: bone rotations and positions, and
+    // visible morphs (the body shape) when blending them is on. The figure itself stays where it is.
+    function transitionProps(oFigure) {
+        var i, j, oBone, oObject, oMod, oProp, aOut = [];
+        var aBones = oFigure.getNodeChildren(true);
+        for (i = 0; i < aBones.length; i++) {
+            oBone = aBones[i];
+            if (!oBone.inherits("DzBone")) {
+                continue;
+            }
+            aOut.push(oBone.getXRotControl(), oBone.getYRotControl(), oBone.getZRotControl(),
+                oBone.getXPosControl(), oBone.getYPosControl(), oBone.getZPosControl());
+        }
+        oObject = meshOf(oFigure);
+        for (i = 0; aChecks.morphs.checked && oObject && i < oObject.getNumModifiers(); i++) {
+            oMod = oObject.getModifier(i);
+            if (!oMod.inherits("DzMorph")) {
+                continue;
+            }
+            oProp = oMod.getValueControl();
+            if (oProp && !oProp.isHidden() && oProp.canAnimate()) {
+                aOut.push(oProp);
+            }
+        }
+        for (j = aOut.length - 1; j >= 0; j--) {
+            if (!aOut[j]) {
+                aOut.splice(j, 1);
+            }
+        }
+        return aOut;
+    }
+
+    // Our own transition has exactly two keys, the first at frame 0.
+    function isTransition(oProp) {
+        return oProp.getNumKeys() === 2 && oProp.getKeyTime(0) === 0;
+    }
+
+    function figuresOf(aChosen) {
+        var i, aOut = [], oSeen = {};
+        for (i = 0; i < aChosen.length; i++) {
+            if (!oSeen[aChosen[i].figure.elementID]) {
+                oSeen[aChosen[i].figure.elementID] = true;
+                aOut.push(aChosen[i].figure);
+            }
+        }
+        return aOut;
+    }
+
+    // Frame 0: zero pose (and base shape); last frame: the pose (and shape) you have now. The cloth
+    // settles while the body moves into place, the safest way to dress a posed or strongly morphed body.
+    function makeTransition(aChosen) {
+        var i, oProp, nValue, oRange, aProps = [], nKeyed = 0;
+        var nFrames = wLength.value;
+        var nEnd = nFrames * Scene.getTimeStep();
+        var aFigures = figuresOf(aChosen);
+        for (i = 0; i < aFigures.length; i++) {
+            aProps = aProps.concat(transitionProps(aFigures[i]));
+        }
+        for (i = 0; i < aProps.length; i++) {
+            if (aProps[i].hasKeys() && !isTransition(aProps[i])) {
+                log("The figure is already animated, so its own timeline is used instead of a new transition.");
+                return false;
+            }
+        }
+        beginUndo();
+        for (i = 0; i < aProps.length; i++) {
+            oProp = aProps[i];
+            nValue = isTransition(oProp) ? oProp.getKeyValue(1) : oProp.getValue();
+            if (oProp.hasKeys()) {
+                oProp.deleteAllKeys();
+            }
+            if (Math.abs(nValue - oProp.getDefaultValue()) < 1e-5) {
+                oProp.setValue(nValue);
+                continue;
+            }
+            oProp.setValue(0, oProp.getDefaultValue());
+            oProp.setValue(nEnd, nValue);
+            nKeyed++;
+        }
+        oRange = Scene.getAnimRange();
+        if (oRange.end < nEnd) {
+            Scene.setAnimRange(new DzTimeRange(oRange.start, nEnd));
+        }
+        Scene.setPlayRange(new DzTimeRange(0, nEnd));
+        Scene.setFrame(nFrames);
+        acceptUndo("CP77 dForce transition");
+        log("Transition over " + nFrames + " frames: " + nKeyed + " pose/shape value(s) keyed.");
+        return true;
+    }
+
+    function removeTransition() {
+        var i, j, oProp, nValue, aFigures, aProps, nDone = 0;
+        syncChecks();
+        aFigures = figuresOf(chosenItems().length ? chosenItems() : aItems);
+        beginUndo();
+        for (i = 0; i < aFigures.length; i++) {
+            aProps = transitionProps(aFigures[i]);
+            for (j = 0; j < aProps.length; j++) {
+                oProp = aProps[j];
+                if (isTransition(oProp)) {
+                    nValue = oProp.getKeyValue(1);
+                    oProp.deleteAllKeys();
+                    oProp.setValue(nValue);
+                    nDone++;
+                }
+            }
+        }
+        acceptUndo("CP77 dForce transition");
+        log(nDone ? "Removed the transition keys; the figure keeps its final pose." : "No transition keys found.");
+    }
+
+    function lastFrame() {
+        var oRange = Scene.getPlayRange();
+        return Math.round(oRange.end / Scene.getTimeStep());
     }
 
     // ------------------------------------------------------------------ pinning with the influence map
@@ -4764,7 +5212,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function selectedVertices(oItem) {
-        var i, j, f, aOut = [], oSeen = {}, aFacets = null;
+        var i, k, f, aOut = [], oSeen = {}, aFacets = null, s;
         var oGeom = oItem.geom;
         if (fn(oGeom, "getSelectedVertices")) {
             aOut = oGeom.getSelectedVertices() || [];
@@ -4784,12 +5232,13 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 }
             }
         }
-        for (i = 0; aFacets && i < aFacets.length; i++) {
-            f = stats(oItem).facets[aFacets[i]];
-            for (j = 0; f && j < f.length; j++) {
-                if (!oSeen[f[j]]) {
-                    oSeen[f[j]] = true;
-                    aOut.push(f[j]);
+        s = aFacets && aFacets.length ? stats(oItem) : null;
+        for (i = 0; s && i < aFacets.length; i++) {
+            f = aFacets[i];
+            for (k = 0; k < 4; k++) {
+                if (s.f[4 * f + k] >= 0 && !oSeen[s.f[4 * f + k]]) {
+                    oSeen[s.f[4 * f + k]] = true;
+                    aOut.push(s.f[4 * f + k]);
                 }
             }
         }
@@ -4798,7 +5247,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     // Neighbour rings around the pinned area fade from pinned to free.
     function writeWeights(oItem, aVerts, nWeight) {
-        var i, j, k, e, nRings = wSoft.currentItem, oMap, oSet = {}, oRing, oNext, aEdges;
+        var i, j, k, a, b, t, nNew, nOld, nRings = wSoft.currentItem, oMap, oSet = {}, oRing, oNext, aEdges;
         oMap = influenceMap(oItem, true);
         if (!oMap) {
             return false;
@@ -4806,17 +5255,18 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         for (i = 0; i < aVerts.length; i++) {
             oSet[aVerts[i]] = 0;
         }
-        if (nRings > 0) {
-            aEdges = stats(oItem).edges;
+        if (nRings > 0 && nWeight < 0.5) {
+            aEdges = edgeList(oItem);
             oRing = oSet;
             for (k = 1; k <= nRings; k++) {
                 oNext = {};
-                for (i = 0; i < aEdges.length; i++) {
-                    e = aEdges[i];
-                    if (oRing[e[0]] !== undefined && oSet[e[1]] === undefined) {
-                        oNext[e[1]] = k;
-                    } else if (oRing[e[1]] !== undefined && oSet[e[0]] === undefined) {
-                        oNext[e[0]] = k;
+                for (i = 0; i < aEdges.length; i += 2) {
+                    a = aEdges[i];
+                    b = aEdges[i + 1];
+                    if (oRing[a] !== undefined && oSet[b] === undefined) {
+                        oNext[b] = k;
+                    } else if (oRing[b] !== undefined && oSet[a] === undefined) {
+                        oNext[a] = k;
                     }
                 }
                 for (j in oNext) {
@@ -4830,11 +5280,11 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         for (j in oSet) {
             i = Number(j);
-            var t = oSet[j] / (nRings + 1); // 0 in the selection, rising to the edge of the fade
-            var nNew = nWeight + (1 - nWeight) * t;
-            var nOld = oMap.getFloatWeight(i);
-            // pinning never frees a vertex that is pinned harder, freeing never pins one
-            oMap.setFloatWeight(i, nWeight < 0.5 ? Math.min(nOld, nNew) : (oSet[j] === 0 ? nWeight : nOld));
+            t = oSet[j] / (nRings + 1); // 0 in the selection, rising towards the edge of the fade
+            nNew = nWeight + (1 - nWeight) * t;
+            nOld = oMap.getFloatWeight(i);
+            // pinning never frees a vertex that is pinned harder
+            oMap.setFloatWeight(i, nWeight < 0.5 ? Math.min(nOld, nNew) : nWeight);
         }
         if (fn(oMap, "finishEdit")) {
             oMap.finishEdit();
@@ -4873,8 +5323,29 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
     }
 
+    // Pins the top nCm of an item; false when no influence map could be made.
+    function pinTopOf(oItem, nCm) {
+        var j, s = stats(oItem), nTop = -1e9, aVerts = [];
+        for (j = 0; j < s.n; j++) {
+            nTop = Math.max(nTop, s.y[j]);
+        }
+        for (j = 0; j < s.n; j++) {
+            if (s.y[j] >= nTop - nCm) {
+                aVerts.push(j);
+            }
+        }
+        if (!dforceOf(oItem.obj)) {
+            addDForce([oItem.node]);
+        }
+        if (!writeWeights(oItem, aVerts, 0)) {
+            return false;
+        }
+        log("Pinned the top " + round(nCm, 1) + " cm of " + oItem.node.getLabel() + " (" + aVerts.length + " vertices)");
+        return true;
+    }
+
     function pinTop() {
-        var i, j, s, nTop, nCm = wTop.value, aVerts, aFailed = [], aChosen;
+        var i, aFailed = [], aChosen;
         syncChecks();
         aChosen = selectedItems();
         if (!aChosen.length) {
@@ -4882,24 +5353,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         beginUndo();
         for (i = 0; i < aChosen.length; i++) {
-            s = stats(aChosen[i]);
-            nTop = -1e9;
-            for (j = 0; j < s.n; j++) {
-                nTop = Math.max(nTop, s.y[j]);
-            }
-            aVerts = [];
-            for (j = 0; j < s.n; j++) {
-                if (s.y[j] >= nTop - nCm) {
-                    aVerts.push(j);
-                }
-            }
-            if (!dforceOf(aChosen[i].obj)) {
-                addDForce([aChosen[i].node]);
-            }
-            if (writeWeights(aChosen[i], aVerts, 0)) {
-                log("Pinned the top " + round(nCm, 1) + " cm of " + aChosen[i].node.getLabel() +
-                    " (" + aVerts.length + " vertices)");
-            } else {
+            if (pinTopOf(aChosen[i], wTop.value) === false) {
                 aFailed.push(aChosen[i].node.getLabel());
             }
         }
@@ -4943,19 +5397,21 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     // ------------------------------------------------------------------ simulate with a blowup check
+    // A sample of edges (the first edge of every n-th polygon) measured on the current shape.
     function edgeLengths(oItem) {
-        var i, e, a, b, oGeom, aOut = [], s = stats(oItem);
+        var i, a, b, oA, oB, oGeom, aOut = [], s = stats(oItem);
         oItem.obj.forceCacheUpdate(oItem.node, false);
         oGeom = oItem.obj.getCachedGeom();
         if (!oGeom || oGeom.getNumVertices() !== s.n) {
             return null; // subdivided: use the size only
         }
-        var nStep = Math.max(1, Math.floor(s.edges.length / 30000));
-        for (i = 0; i < s.edges.length; i += nStep) {
-            e = s.edges[i];
-            a = oGeom.getVertex(e[0]);
-            b = oGeom.getVertex(e[1]);
-            aOut.push(Math.sqrt(Math.pow(a.x - b.x, 2) + Math.pow(a.y - b.y, 2) + Math.pow(a.z - b.z, 2)));
+        var nStep = Math.max(1, Math.floor(s.nFacets / 20000));
+        for (i = 0; i < s.nFacets; i += nStep) {
+            a = s.f[4 * i];
+            b = s.f[4 * i + 1];
+            oA = oGeom.getVertex(a);
+            oB = oGeom.getVertex(b);
+            aOut.push(Math.sqrt(Math.pow(oA.x - oB.x, 2) + Math.pow(oA.y - oB.y, 2) + Math.pow(oA.z - oB.z, 2)));
         }
         return aOut;
     }
@@ -4974,7 +5430,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return aOut;
     }
 
-    // Names of the items that blew up: edges stretched far beyond their rest length, or the item grew.
+    // Items that blew up: edges stretched far beyond their length before the simulation, or the item grew.
     function blownUp(aChosen, aBefore) {
         var i, j, r, nLong, nMax, aAfter = snapshot(aChosen), aOut = [];
         for (i = 0; i < aChosen.length; i++) {
@@ -5002,20 +5458,20 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     function runSimulation() {
         var oMgr = App.getSimulationMgr();
-        var nWait = 0;
+        var nWait = 0, nStart = new Date().getTime();
         oMgr.clearSimulation();
-        var oError = oMgr.simulate();
+        oMgr.simulate();
         processEvents();
         while (oMgr.isSimulating() && nWait < 36000) { // waits up to an hour
             sleep(100);
             processEvents();
             nWait++;
         }
-        return oError;
+        log("Simulated in " + seconds(nStart) + ".");
     }
 
     function simulate() {
-        var i, j, oProp, aBlown, nTry, aBefore;
+        var i, j, oProp, oProvider, aBlown = [], nTry, aBefore, aOff = [], nEnd = -1;
         var oMgr = App.getSimulationMgr();
         if (!oMgr || !oMgr.getActiveSimulationEngine()) {
             log("dForce is not available here (no simulation engine).");
@@ -5027,46 +5483,64 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         var aChosen = chosenItems();
         var nQuality = wQuality.currentItem;
         var nTries = aChecks.retry.checked ? 2 : 0;
-        oMgr.clearSimulation();
-        aBefore = snapshot(aChosen);
-        for (nTry = 0; nTry <= nTries; nTry++) {
-            log(nTry ? "Trying again, safer (" + QUALITY[nQuality][0] + ")..." : "Simulating...");
-            runSimulation();
-            aBlown = blownUp(aChosen, aBefore);
-            if (!aBlown.length) {
-                log("Done. No blowups found.");
-                return;
-            }
-            log("Blowup on: " + names(aBlown));
-            if (nTry === nTries) {
-                break;
-            }
-            // safer: more substeps, smaller collision offset, more damping on the items that blew up
-            nQuality = Math.min(QUALITY.length - 1, nQuality + 1);
-            beginUndo();
-            applyGlobal(nQuality);
-            for (i = 0; i < aBlown.length; i++) {
-                for (j = 0; j < aBlown[i].mats.length; j++) {
-                    var oProvider = providerOf(aBlown[i], aBlown[i].mats[j].name);
-                    oProp = findProp(oProvider, SURFACE.offset);
-                    if (oProp) {
-                        setValue(oProp, Math.max(0.03, oProp.getValue() * 0.6));
-                    }
-                    oProp = findProp(oProvider, SURFACE.damping);
-                    if (oProp) {
-                        setValue(oProp, Math.min(0.5, oProp.getValue() + 0.1));
+        if (wFrames.currentItem === 2) {
+            makeTransition(aChosen);
+        }
+        if (wFrames.currentItem > 0) {
+            nEnd = lastFrame();
+            Scene.setFrame(nEnd); // the blowup check and CP77 Send look at the last frame
+        }
+        checkDevice();
+        if (aChecks.solo.checked) {
+            aOff = onlyBody(aChosen);
+        }
+        try {
+            oMgr.clearSimulation();
+            aBefore = snapshot(aChosen);
+            for (nTry = 0; nTry <= nTries; nTry++) {
+                log(nTry ? "Trying again, safer (" + QUALITY[nQuality][0] + ")..." : "Simulating...");
+                runSimulation();
+                if (nEnd >= 0) {
+                    Scene.setFrame(nEnd);
+                }
+                aBlown = blownUp(aChosen, aBefore);
+                if (!aBlown.length) {
+                    log("Done. No blowups found." + (nEnd >= 0 ? " Showing frame " + nEnd + "; send from this frame." : ""));
+                    return;
+                }
+                log("Blowup on: " + names(aBlown));
+                if (nTry === nTries) {
+                    break;
+                }
+                // safer: more substeps, smaller collision offset, more damping on the items that blew up
+                nQuality = Math.min(QUALITY.length - 1, nQuality + 1);
+                beginUndo();
+                applyGlobal(nQuality);
+                for (i = 0; i < aBlown.length; i++) {
+                    for (j = 0; j < aBlown[i].mats.length; j++) {
+                        oProvider = providerOf(aBlown[i], aBlown[i].mats[j].name);
+                        oProp = findProp(oProvider, SURFACE.offset);
+                        if (oProp) {
+                            setValue(oProp, Math.max(0.03, oProp.getValue() * 0.6));
+                        }
+                        oProp = findProp(oProvider, SURFACE.damping);
+                        if (oProp) {
+                            setValue(oProp, Math.min(0.5, oProp.getValue() + 0.1));
+                        }
                     }
                 }
+                acceptUndo("CP77 dForce safer settings");
             }
-            acceptUndo("CP77 dForce safer settings");
+        } finally {
+            putBack(aOff);
         }
         MessageBox.warning("These items still blow up: " + names(aBlown) + "\n\n" +
             "Things that usually help:\n" +
-            "- Start with the clothing not touching itself or other clothing in the memorized pose.\n" +
-            "- Set tiny parts (buttons, bows, buckles) to Pinned or Off.\n" +
+            "- Use 'Timeline transition from the zero pose' so the body moves into place slowly.\n" +
+            "- Set tiny parts (buttons, bows, buckles) to Pinned.\n" +
             "- Give layered clothes different layers (outer = higher).\n" +
             "- Use Max safety quality.\n" +
-            "Edit > Undo or 'Clear simulation' puts the clothing back.", TITLE, "&OK");
+            "'Clear simulation' puts the clothing back.", TITLE, "&OK");
     }
 
     function names(aList) {
@@ -5079,11 +5553,20 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
     // ------------------------------------------------------------------ list
     function fabricName(oMat) {
-        return oMat.fabric >= 0 ? FABRICS[oMat.fabric][0] : "(default)";
+        var nIndex = fabricIndex(oMat);
+        var sName = FABRICS[nIndex] ? FABRICS[nIndex][0] : "?";
+        if (oMat.fabric === AUTO_FABRIC) {
+            return oMat.fabricGuess >= 0 ? "auto: " + sName : "auto: " + sName + " (default)";
+        }
+        return oMat.fabric === DEFAULT_FABRIC ? sName + " (default)" : sName;
+    }
+
+    function modeName(oMat) {
+        return oMat.mode === "Auto" ? "Auto: " + oMat.sug : oMat.mode;
     }
 
     function refreshList() {
-        var i, j, oItem, oRow, oChild, oMat, s;
+        var i, j, oItem, oRow, oChild, oMat;
         wList.clear();
         aRows = [];
         for (i = aItems.length - 1; i >= 0; i--) { // each new row goes on top, so add them backwards
@@ -5092,19 +5575,20 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             aRows.push({item: oItem, mat: null});
             oRow.setText(0, oItem.label);
             oRow.setText(1, oItem.hasDForce ? "dForce" : "add dForce");
-            oRow.setText(2, "");
-            oRow.setText(3, oItem.layer ? String(oItem.layer) : "-");
+            oRow.setText(2, oItem.sugWhy);
+            oRow.setText(3, "");
+            oRow.setText(4, oItem.layer ? String(oItem.layer) : "-");
             oRow.on = oItem.checked;
             oItem.row = oRow;
-            s = oItem.stats;
             for (j = oItem.mats.length - 1; j >= 0; j--) {
                 oMat = oItem.mats[j];
                 oChild = new DzListViewItem(oRow, aRows.length);
                 aRows.push({item: oItem, mat: oMat});
-                oChild.setText(0, oMat.name + (s && isTiny(s.mats[j]) ? "  (tiny)" : ""));
-                oChild.setText(1, oMat.mode);
-                oChild.setText(2, fabricName(oMat));
-                oChild.setText(3, "");
+                oChild.setText(0, oMat.name);
+                oChild.setText(1, modeName(oMat));
+                oChild.setText(2, oMat.sug + ": " + oMat.why);
+                oChild.setText(3, fabricName(oMat));
+                oChild.setText(4, "");
                 oMat.row = oChild;
             }
             oRow.open = aItems.length < 4;
@@ -5120,17 +5604,14 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
     }
 
-    // Surfaces chosen in the list; picking an item row means all its surfaces.
+    // Surfaces picked in the list; picking an item row means all its surfaces.
     function selectedMats() {
-        var i, oRow, aOut = [], aWalk = [];
+        var oRow, oChild, bAll, aOut = [];
         for (oRow = wList.firstChild(); oRow; oRow = oRow.nextSibling()) {
-            aWalk.push(oRow);
-        }
-        for (i = 0; i < aWalk.length; i++) {
-            var bAll = wList.isSelected(aWalk[i]);
-            for (oRow = aWalk[i].firstChild(); oRow; oRow = oRow.nextSibling()) {
-                if (bAll || wList.isSelected(oRow)) {
-                    aOut.push(aRows[oRow.id].mat);
+            bAll = wList.isSelected(oRow);
+            for (oChild = oRow.firstChild(); oChild; oChild = oChild.nextSibling()) {
+                if (bAll || wList.isSelected(oChild)) {
+                    aOut.push(aRows[oChild.id].mat);
                 }
             }
         }
@@ -5138,15 +5619,13 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function selectedItems() {
-        var oRow, aOut = [], oSeen = {};
+        var oRow, oChild, bAny, aOut = [];
         for (oRow = wList.firstChild(); oRow; oRow = oRow.nextSibling()) {
-            var bAny = wList.isSelected(oRow);
-            var oChild;
+            bAny = wList.isSelected(oRow);
             for (oChild = oRow.firstChild(); oChild && !bAny; oChild = oChild.nextSibling()) {
                 bAny = wList.isSelected(oChild);
             }
-            if (bAny && !oSeen[oRow.id]) {
-                oSeen[oRow.id] = true;
+            if (bAny) {
                 aOut.push(aRows[oRow.id].item);
             }
         }
@@ -5161,22 +5640,36 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         for (i = 0; i < aMats.length; i++) {
             aMats[i].mode = sMode;
-            aMats[i].row.setText(1, sMode);
+            aMats[i].row.setText(1, modeName(aMats[i]));
         }
         log(aMats.length + " surface(s) set to " + sMode + ": " + MODE_TIPS[sMode]);
     }
 
     function setFabric() {
-        var i, aMats = selectedMats(), nIndex = wFabric.currentItem - 1; // first entry is "(default)"
+        var i, aMats = selectedMats(), nIndex = wFabric.currentItem - 2; // (auto), (default), fabrics...
         if (!aMats.length) {
             log("Pick surfaces (or a whole item) in the list first.");
             return;
         }
         for (i = 0; i < aMats.length; i++) {
             aMats[i].fabric = nIndex;
-            aMats[i].row.setText(2, fabricName(aMats[i]));
+            aMats[i].row.setText(3, fabricName(aMats[i]));
         }
-        log(aMats.length + " surface(s) use " + (nIndex >= 0 ? FABRICS[nIndex][0] : "the default fabric"));
+        log(aMats.length + " surface(s): " + fabricName(aMats[0]));
+    }
+
+    function useSuggestions() {
+        var i, j;
+        for (i = 0; i < aItems.length; i++) {
+            aItems[i].checked = aItems[i].sugUse;
+            for (j = 0; j < aItems[i].mats.length; j++) {
+                aItems[i].mats[j].mode = "Auto";
+                aItems[i].mats[j].fabric = AUTO_FABRIC;
+            }
+        }
+        aChecks.toppin.checked = true;
+        refreshList();
+        log("Suggestions in use: ticks, modes, fabrics and top-edge pins follow the Suggested column.");
     }
 
     function moveLayer(nStep) {
@@ -5188,7 +5681,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         for (i = 0; i < aChosen.length; i++) {
             aChosen[i].layer = Math.max(1, (aChosen[i].layer || 1) + nStep);
             aChosen[i].manualLayer = true;
-            aChosen[i].row.setText(3, String(aChosen[i].layer));
+            aChosen[i].row.setText(4, String(aChosen[i].layer));
         }
         log("Layers set by hand; higher numbers sit on top.");
     }
@@ -5274,6 +5767,8 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         oSettings.setIntValue("fabric", wDefault.currentItem);
         oSettings.setFloatValue("top", wTop.value);
         oSettings.setIntValue("soft", wSoft.currentItem);
+        oSettings.setIntValue("frames", wFrames.currentItem);
+        oSettings.setIntValue("length", wLength.value);
     }
 
     function build() {
@@ -5288,22 +5783,39 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         var lHead = new DzVBoxLayout(wHead);
         lHead.margin = 2;
         lHead.addWidget(label(wHead, "CP77 dForce Helper", "title"));
-        lHead.addWidget(label(wHead, "Tick the clothing to simulate, choose how each part behaves, then " +
-            "Apply + Simulate. Blowups are checked and retried with safer settings.", "hint"));
+        lHead.addWidget(label(wHead, "Each part has a suggestion: what moves, what stays still, and the fabric. " +
+            "Check the Suggested column, change what you like, then Apply + Simulate.", "hint"));
         wDlg.addWidget(wHead);
 
-        // ---- presets
+        // ---- presets and frames
         wBox = new DzGroupBox(wDlg);
-        wBox.title = "Presets";
+        wBox.title = "Presets and frames";
         wGrid = new DzGridLayout(wBox);
         wGrid.addWidget(label(wBox, "Default fabric"), 0, 0);
         wDefault = combo(wBox, firstColumn(FABRICS), oSettings.getIntValue("fabric", 1),
-            "Fabric for every surface that has no fabric of its own.");
+            "Fabric for parts whose name gives no fabric, and for parts set to (default).");
         wGrid.addWidget(wDefault, 0, 1);
         wGrid.addWidget(label(wBox, "Quality"), 0, 2);
         wQuality = combo(wBox, firstColumn(QUALITY), oSettings.getIntValue("quality", 1),
             "Higher quality takes longer and is less likely to blow up.");
         wGrid.addWidget(wQuality, 0, 3);
+        wGrid.addWidget(label(wBox, "Frames"), 1, 0);
+        wFrames = combo(wBox, FRAMES, oSettings.getIntValue("frames", 0),
+            "Current frame: quickest, for still poses. Play range: simulates your own animation on the " +
+            "timeline. Transition: keys the zero pose at frame 0 and your pose (and body shape) at the last " +
+            "frame, the safest way for strong poses and morphs.");
+        wGrid.addWidget(wFrames, 1, 1, 1, 3);
+        wGrid.addWidget(label(wBox, "Transition frames"), 2, 0);
+        wLength = new DzIntSlider(wBox);
+        wLength.min = 5;
+        wLength.max = 90;
+        wLength.value = oSettings.getIntValue("length", 15);
+        wLength.toolTip = "Fewer frames simulate faster; more frames are gentler on the cloth.";
+        wGrid.addWidget(wLength, 2, 1);
+        wGrid.addWidget(check(wBox, "morphs", "Blend body shape too",
+            "The transition also moves body morphs (like the CP77 body) from 0 to their value.", true), 2, 2);
+        wGrid.addWidget(button(wBox, "Remove transition", "Deletes the transition keys; the figure keeps its " +
+            "final pose and shape.", removeTransition), 2, 3);
         wGrid.setColStretch(1, 1);
         wGrid.setColStretch(3, 1);
         wDlg.addWidget(wBox);
@@ -5315,21 +5827,23 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         wList = new DzListView(wBox);
         wList.addColumn("Item / surface");
         wList.addColumn("Mode");
+        wList.addColumn("Suggested");
         wList.addColumn("Fabric");
         wList.addColumn("Layer");
         wList.rootIsDecorated = true;
+        wList.allColumnsShowFocus = true;
         try {
             wList.setSorting(-1); // keep the scene order
         } catch (ignore) {}
-        wList.allColumnsShowFocus = true;
         try {
             wList.selectionMode = DzListView.Extended;
         } catch (ignore) {}
-        wList.setColumnWidth(0, 250);
-        wList.setColumnWidth(1, 80);
-        wList.setColumnWidth(2, 190);
-        wList.setColumnWidth(3, 50);
-        wList.minHeight = 230;
+        wList.setColumnWidth(0, 200);
+        wList.setColumnWidth(1, 100);
+        wList.setColumnWidth(2, 260);
+        wList.setColumnWidth(3, 170);
+        wList.setColumnWidth(4, 45);
+        wList.minHeight = 240;
         lList.addWidget(wList);
 
         wRow = new DzWidget(wBox);
@@ -5344,15 +5858,17 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             })(MODES[i]);
         }
         lModes.addStretch(1);
+        lModes.addWidget(named(button(wRow, "Use suggestions", "Ticks, modes, fabrics and top-edge pins all " +
+            "follow the Suggested column.", useSuggestions), "primary"));
         lList.addWidget(wRow);
 
         wRow = new DzWidget(wBox);
         var lFabric = new DzHBoxLayout(wRow);
         lFabric.margin = 0;
         lFabric.addWidget(label(wRow, "Fabric:"));
-        wFabric = combo(wRow, ["(default)"].concat(firstColumn(FABRICS)), 0, "");
+        wFabric = combo(wRow, ["(auto from names)", "(default fabric)"].concat(firstColumn(FABRICS)), 0, "");
         connect(wFabric, "activated(int)", function (n) {
-            wFabric.toolTip = n > 0 ? FABRICS[n - 1][2] : "Use the default fabric.";
+            wFabric.toolTip = n > 1 ? FABRICS[n - 2][2] : "";
         });
         lFabric.addWidget(wFabric, 1);
         lFabric.addWidget(button(wRow, "Set fabric", "Give the picked surfaces this fabric.", setFabric));
@@ -5396,27 +5912,30 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             "of tube tops, so they do not slide down. Uses the picked items, or all ticked items.", pinTop), 2, 4);
         wDlg.addWidget(wBox);
 
-        // ---- safety
+        // ---- speed and safety
         wBox = new DzGroupBox(wDlg);
-        wBox.title = "Safety";
+        wBox.title = "Speed and safety";
         wGrid = new DzGridLayout(wBox);
+        wGrid.addWidget(check(wBox, "solo", "Only the body collides (faster)",
+            "During the run, props, other figures, hair and unticked clothing are left out of the simulation, " +
+            "which shortens the preparation and the simulation. They are put back afterwards.", true), 0, 0);
+        wGrid.addWidget(check(wBox, "lowres", "Simple collision body (faster)",
+            "Collides against the body at base resolution instead of the subdivided body.", true), 0, 1);
         wGrid.addWidget(check(wBox, "offset", "Collision offset from polygon size",
             "Polygons smaller than the collision offset grow and explode. This lowers the offset to fit the mesh.",
-            true), 0, 0);
-        wGrid.addWidget(check(wBox, "tiny", "Pin tiny parts (buttons, buckles)",
-            "Surfaces in Auto mode smaller than a few cm stay pinned.", true), 0, 1);
+            true), 1, 0);
         wGrid.addWidget(check(wBox, "layers", "Layer clothes automatically",
-            "Clothes further from the body get a higher collision layer and sit on top.", true), 1, 0);
-        wGrid.addWidget(check(wBox, "still", "Still pose from the memorized pose",
-            "Simulates the current frame. The body moves from its memorized pose into the current pose " +
-            "while the cloth settles, so it never starts inside the body.", true), 1, 1);
+            "Clothes further from the body get a higher collision layer and sit on top.", true), 1, 1);
+        wGrid.addWidget(check(wBox, "toppin", "Pin top edge where suggested",
+            "Skirts, pants, tube tops and stockings get their top 2 cm pinned so they do not slide down.",
+            true), 2, 0);
         wGrid.addWidget(check(wBox, "lashes", "Leave eyelashes, brows and tears out",
-            "They poke through clothing and are a common cause of blowups.", true), 2, 0);
+            "They poke through clothing and are a common cause of blowups.", true), 2, 1);
         wGrid.addWidget(check(wBox, "loose", "Leave hair and jewelry out",
-            "Hair and jewelry that are not dForce items do not collide with the clothing.", false), 2, 1);
+            "Hair and jewelry that are not dForce items do not collide with the clothing.", false), 3, 0);
         wGrid.addWidget(check(wBox, "retry", "Check for blowups and retry safer (2x)",
             "After simulating, stretched or exploded clothing is found and simulated again with safer settings.",
-            true), 3, 0, 1, 2);
+            true), 3, 1);
         wDlg.addWidget(wBox);
 
         // ---- log and actions
@@ -5425,15 +5944,20 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         wLog.minHeight = 70;
         wLog.maxHeight = 110;
         wDlg.addWidget(wLog);
+        for (i = 0; i < aEarly.length; i++) {
+            wLog.append(aEarly[i]);
+        }
+        aEarly = [];
 
         wRow = new DzWidget(wDlg);
         var lActions = new DzHBoxLayout(wRow);
         lActions.margin = 0;
-        lActions.addWidget(button(wRow, "Rescan scene", "Read the clothing in the scene again.", function () {
-            collect();
-            refreshList();
-            log("Found " + aItems.length + " clothing item(s).");
-        }));
+        lActions.addWidget(button(wRow, "Rescan scene", "Read and look at the clothing in the scene again.",
+            function () {
+                collect();
+                refreshList();
+                log("Found " + aItems.length + " clothing item(s).");
+            }));
         lActions.addWidget(button(wRow, "Clear simulation", "Puts the clothing back to its unsimulated shape.",
             function () {
                 App.getSimulationMgr().clearSimulation();
@@ -5446,8 +5970,8 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
         wDlg.setAcceptButtonText("Close");
         wDlg.showCancelButton(false);
-        wDlg.minWidth = 640;
-        wDlg.minHeight = 760;
+        wDlg.minWidth = 760;
+        wDlg.minHeight = 820;
     }
 
     // ------------------------------------------------------------------ main
