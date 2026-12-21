@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 9, 0),
+    "version": (5, 9, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2696,7 +2696,7 @@ def convert_garments(objects, body_collection, settings):
         move_garment(parts_made, parts, moved - co)
         co = moved
     left = 0
-    if settings["push"] and auto:
+    if settings["push"]:  # only points inside the skin move, so also without Auto fit
         pushed, left = push_out(co, tris, body, settings["gap"])
         pushed, _changed = calm(co, pushed, tris, body)
         pushed = cover_tips(pushed, tris, body, settings["gap"])
@@ -8396,14 +8396,17 @@ def saved_props():
             name="Max vertices", min=1000, max=400000,
             description="For the whole garment. Anything above this is decimated"),
         "split": BoolProperty(name="Split by material"),
-        "push": BoolProperty(name="Push out of the skin"),
+        "push": BoolProperty(
+            name="Push out of the skin",
+            description="Move points of the clothing that are inside V's skin just outside it. "
+                        "The rest keeps its shape"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
         "auto_fit": BoolProperty(
             name="Auto fit",
-            description=("Fit clothing to V's body in Blender, push it out of the skin, span hollows "
-                         "and loosen it for motion. Off: clothing keeps exactly the shape it has in "
-                         "DAZ Studio, only the weights are made")),
+            description=("Fit clothing to V's body in Blender, span hollows and loosen it for "
+                         "motion. Off: clothing keeps the shape it has in DAZ Studio; only points "
+                         "inside the skin are pushed out (Out of skin) and the weights are made")),
         "hollows": FloatProperty(
             name="Span hollows", min=0, max=1, subtype="FACTOR",
             description=("How far fabric spans the cleavage, the crease under the chest and between "
@@ -9486,7 +9489,9 @@ def draw_clothes(layout, s, _context):
         return
     garments = [c for c in bpy.data.collections if is_garment(c)]
     big_button(layout, "cp77bridge.open_job", highlight=not garments, icon="IMPORT")
-    layout.prop(s, "auto_fit")
+    row = layout.row(align=True)
+    row.prop(s, "auto_fit")
+    row.prop(s, "push", text="Out of skin")
     row = layout.row(align=True)
     row.operator("cp77bridge.open_project", icon="FILE_FOLDER")
     if not garments and (config_folder() / "autosave.blend").is_file():
