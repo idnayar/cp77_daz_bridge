@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 7, 0),
+    "version": (5, 8, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -78,7 +78,7 @@ REPORT = "CP77 Report"
 
 # Settings used while converting. Everything in this table is remembered between sessions.
 DEFAULTS = {
-    "budget": 16000, "split": True, "push": True, "gap": 0.001, "weights": "AUTO",
+    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True,
@@ -1846,6 +1846,72 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
     return (start + delta)[inverse], left
 
 
+# Fabric is stretched over hollows of the body instead of sinking into them, except these.
+TIGHT_WORDS = ("bra|bralette|panty|panties|pantie|thong|brief|underwear|lingerie|bikini|knickers|"
+               "stocking|tights|sock|pantyhose|leggings|glove|pasties")
+LIMB = re.compile(r"(Left|Right)(Shoulder|Arm|ForeArm|Hand\w*|Leg|Foot|ToeBase)|Neck1?|Head")
+HOLLOWS = {}
+
+
+def is_tight(name):
+    words = " ".join(re.findall("[A-Z]?[a-z]+|[A-Z]+", name)).lower()
+    return bool(re.search(rf"\b({TIGHT_WORDS})s?\b", words))
+
+
+def main_bone(name):
+    """The bone of the main chain that a helper bone belongs to."""
+    for _ in range(8):
+        if not name or name in SPINE or re.fullmatch(
+                r"(Left|Right)(Shoulder|Arm|ForeArm|Hand\w*|UpLeg|Leg|Foot|ToeBase)", name):
+            return name
+        name = bone_parent(name)
+    return name
+
+
+def hollow_lift(skin, radius=0.06, most=0.04):
+    """How far the skin of the torso has to be lifted along its normal to close its hollows.
+
+    A ball is set on the skin from outside. Where it touches skin elsewhere, such as the other
+    breast or buttock, it is lifted until it rests on both; fabric under tension spans the
+    hollow in the same way. Skin facing back (an arm, the other thigh) does not count.
+    """
+    surface = skin.surface
+    known = (len(surface.co), round(float(surface.co.sum()), 4))
+    if HOLLOWS.get("key") != known:
+        limbs = [n for n, name in enumerate(skin.names) if LIMB.fullmatch(main_bone(name) or "")]
+        free = np.clip(1 - skin.weights[:, limbs].sum(1), 0, 1) if limbs else np.ones(len(surface.co))
+        lift = np.zeros(len(surface.co))
+        for i in np.flatnonzero(free > 0.05):
+            point, normal, rise = surface.co[i], surface.normals[i], 0.0
+            for _ in range(10):
+                hit, facing, _face, away = surface.tree.find_nearest(Vector(point + normal * (radius + rise)))
+                if hit is None or away >= radius - 1e-4 or np.dot(facing, normal) < 0:
+                    break
+                rise += radius - away
+                if rise >= most:
+                    break
+            lift[i] = min(rise, most) * free[i]
+        HOLLOWS.update(key=known, lift=smooth(lift[:, None], surface.edges, 4)[:, 0])
+    return HOLLOWS["lift"]
+
+
+def span_hollows(co, tris, skin, amount, gap):
+    """Clothing that sinks into a hollow of the body is lifted to span it."""
+    lift = hollow_lift(skin) * amount
+    if lift.max(initial=0) < 0.001:
+        return co
+    first, inverse = weld(co)
+    start, edges = co[first], unique_edges(inverse[tris])
+    distance, _hit, normal = skin.surface.signed(start)
+    _hit, corner, bary, _normal = skin.surface.closest(start)
+    wanted = (lift[corner] * bary).sum(1)
+    rise = np.where((distance > -0.01) & (distance < wanted + 0.01),
+                    np.maximum(wanted + gap - distance, 0), 0)
+    # Neighbours that rise unevenly would crease the fabric.
+    rise = np.maximum(rise, smooth(rise[:, None], edges, 4)[:, 0])
+    return (start + normal * rise[:, None])[inverse]
+
+
 # V's neck and head belong to the head mesh, so a body has no skin and only one bone there.
 NECK_BONES = {  # bones of the game's rig as imported by Blender, facing +Y
     "Neck": ((0, 1, 0, 0), (0.342542, 0, 0.939503, -0.076475), (0.939503, 0, -0.342542, 1.508661)),
@@ -2636,6 +2702,12 @@ def convert_garments(objects, body_collection, settings):
         pushed = SmallParts(co, tris).keep(pushed, body, settings["gap"])
         move_garment(parts_made, parts, pushed - co)
         co = pushed
+    amount = 0 if is_tight(objects[0].name) else settings.get("hollows", 0)
+    if settings["push"] and amount > 0:
+        spanned = span_hollows(co, tris, skin, amount, settings["gap"])
+        spanned = SmallParts(co, tris).keep(spanned, body, settings["gap"])
+        move_garment(parts_made, parts, spanned - co)
+        co = spanned
     weights = garment_weights(co, tris, skin, settings["weight_smooth"],
                               80 if settings["weights"] == "AUTO" else 0)
     weights, _changed = settle_weights(co, tris, weights, skin.names, body_collection, skin)
@@ -8305,6 +8377,10 @@ def saved_props():
         "push": BoolProperty(name="Push out of the skin"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "hollows": FloatProperty(
+            name="Span hollows", min=0, max=1, subtype="FACTOR",
+            description=("How far fabric spans the cleavage, the crease under the chest and between "
+                         "the buttocks instead of sinking in. Underwear, socks and gloves stay tight")),
         "shape": EnumProperty(name="Fit to body", items=[
             ("BLENDER", "In Blender", "Fit the original clothing straight to V's body"),
             ("DAZ", "From DAZ", "Use the shape that DAZ Studio made with its morph")]),
@@ -9151,6 +9227,28 @@ class CP77_OT_bridge_smooth(WeightOperator, bpy.types.Operator):
         return f"Weights of {int(mask.sum())} vertices smoothed."
 
 
+class CP77_OT_bridge_hollows(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.hollows"
+    bl_label = "Span hollows"
+    bl_description = ("Lift fabric that sinks into the cleavage, the crease under the chest or "
+                      "between the buttocks, so it spans them. Strength: 'Span hollows' in Conversion")
+
+    def work(self, _context, settings):
+        source = settings.need_body()
+        collection, objects = settings.active_garment()
+        settings.pose = "rest"
+        bpy.context.view_layer.update()
+        skin = SkinSource(source, {b.name for b in armature_of(collection).data.bones})
+        co, tris, parts = pack(objects)
+        spanned = span_hollows(co, tris, skin, settings.hollows or 1.0, settings.gap)
+        body = Surface(*body_geometry(source))
+        spanned = SmallParts(co, tris).keep(spanned, body, settings.gap)
+        moved = np.linalg.norm(spanned - co, axis=1)
+        move_garment(objects, parts, spanned - co)
+        return (f"{int((moved > 0.001).sum())} vertices lifted, at most {moved.max() * 1000:.0f} mm."
+                if moved.max() > 0.001 else "Nothing sinks into a hollow.")
+
+
 class CP77_OT_bridge_tidy(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.tidy_weights"
     bl_label = "Clean up"
@@ -9425,6 +9523,7 @@ def draw_motion(layout, s, _context):
     row.scale_y = 1.3
     row.operator("cp77bridge.pose", text="Test").repair = False
     row.operator("cp77bridge.pose", text="Test and fix", depress=True).repair = True
+    layout.operator("cp77bridge.hollows", icon="MOD_SMOOTH")
 
 
 def draw_weights(layout, s, _context):
@@ -9448,7 +9547,7 @@ def draw_cloth(layout, s, _context):
 
 def draw_conversion(layout, s, _context):
     hint(layout, "Used when clothing is opened.")
-    fields(layout, s, "body", "shape", "budget", "split", "push", "gap", "repair", "loosen")
+    fields(layout, s, "body", "shape", "budget", "split", "push", "gap", "hollows", "repair", "loosen")
     layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
 
