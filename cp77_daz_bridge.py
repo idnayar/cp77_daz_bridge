@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 18, 1),
+    "version": (5, 19, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -9942,6 +9942,26 @@ POSE_HANDS_ON_HIPS = (
     ("Hips", "Y", -6), ("Hips", "Z", -8), ("LeftUpLeg", "Y", 6), ("RightUpLeg", "Y", -3),
     ("RightUpLeg", "X", -12), ("RightLeg", "X", 26), ("RightFoot", "X", -15), ("Spine1", "Y", 8),
     ("Spine2", "Z", 8), ("Neck", "Y", -5), ("RightForeArm", "Z", 62), ("LeftForeArm", "Z", -62))
+POSE_HANDS_BEHIND_HEAD = (
+    ("Hips", "Y", -5), ("LeftUpLeg", "Y", 4), ("RightUpLeg", "X", -10), ("RightLeg", "X", 22),
+    ("RightFoot", "X", -14), ("Spine1", "Y", 5), ("Spine2", "X", -6), ("Head", "X", -6),
+    ("LeftArm", "Y", -120), ("LeftArm", "X", -15), ("LeftForeArm", "Y", -100), ("LeftForeArm", "X", -20),
+    ("RightArm", "Y", 120), ("RightArm", "X", -15), ("RightForeArm", "Y", 100), ("RightForeArm", "X", -20))
+POSE_RUNWAY = (  # arms loose at the sides, one knee forward, head turned
+    ("Hips", "Y", -8), ("Hips", "Z", -6), ("LeftUpLeg", "Y", 5), ("LeftUpLeg", "X", -10),
+    ("LeftLeg", "X", 14), ("LeftFoot", "X", -10), ("RightUpLeg", "Y", -2), ("Spine1", "Y", 9),
+    ("Spine2", "Z", 5), ("Neck", "Y", -5), ("Head", "Z", 12), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12),
+    ("LeftForeArm", "X", -10), ("RightArm", "Y", -30), ("RightForeArm", "Z", -12), ("RightForeArm", "X", -10))
+POSE_HAND_IN_HAIR = (
+    ("Hips", "Y", -7), ("Hips", "Z", 10), ("LeftUpLeg", "Y", 7), ("RightUpLeg", "Y", 8),
+    ("RightUpLeg", "X", -14), ("RightLeg", "X", 30), ("RightFoot", "X", -20), ("Spine1", "Y", 8),
+    ("Spine3", "Y", 3), ("Neck", "Y", -8), ("Head", "Y", -6), ("RightArm", "Y", 95), ("RightArm", "X", -35),
+    ("RightForeArm", "Y", 120), ("RightForeArm", "X", -40), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12),
+    ("LeftForeArm", "X", -10))
+POSE_TWIST = (  # hips turned away, shoulders back to the camera, one hand on the hip
+    ("Hips", "Z", 24), ("Spine1", "Z", -8), ("Spine2", "Z", -10), ("Head", "Z", -14), ("Hips", "Y", 6),
+    ("RightUpLeg", "Y", -6), ("LeftUpLeg", "X", -18), ("LeftLeg", "X", 32), ("LeftFoot", "X", -20),
+    ("RightForeArm", "Z", 62), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12), ("LeftForeArm", "X", -10))
 POSTER_POSE = POSE_HAND_ON_HEAD
 
 
@@ -9953,8 +9973,11 @@ def mirror_pose(pose):
     return tuple((swap(bone), axis, angle if axis == "X" else -angle) for bone, axis, angle in pose)
 
 
-POSTER_POSES = (POSE_HAND_ON_HEAD, POSE_HANDS_ON_HIPS, mirror_pose(POSE_HAND_ON_HEAD),
-                mirror_pose(POSE_HANDS_ON_HIPS))
+_BASE_POSES = (POSE_HAND_ON_HEAD, POSE_HANDS_ON_HIPS, POSE_HAND_IN_HAIR, POSE_HANDS_BEHIND_HEAD,
+               POSE_TWIST, POSE_RUNWAY)
+# every figure on the poster stands differently: six poses, then the same six the other way round
+POSTER_POSES = (*_BASE_POSES, *(mirror_pose(pose) for pose in _BASE_POSES))
+POSTER_TURNS = (-14, -6, -18, -10, -22, -4, 12, 6, 16, 0, 20, 8)  # degrees the figure turns
 
 
 def poster_font():
@@ -10087,7 +10110,7 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         owners = {obj: garment for garment in garments for obj in body_meshes(garment)}
         spin = Matrix(turn.tolist()).to_4x4()
         shapes, tops, bottoms = [], [], []
-        for pose in POSTER_POSES[:max(1, min(len(looks), len(POSTER_POSES)))]:
+        for pose in POSTER_POSES[:max(1, len(looks))]:
             show_pose([body, *garments], joints, pose)
             bpy.context.view_layer.update()
             graph = bpy.context.evaluated_depsgraph_get()
@@ -10124,7 +10147,7 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
             in_row = min(columns, len(looks) - row * columns)
             x = (column - (in_row - 1) / 2) * step
             floor = foot + (rows - 1 - row) * cell
-            angle = -14 + (6 if number % 2 else -4)
+            angle = POSTER_TURNS[number % len(POSTER_TURNS)]
             place = Matrix.Translation((x, 0, floor)) @ Matrix.Scale(grow, 4) @ (
                 Matrix.Translation((0, 0, -low)) @ Matrix.Rotation(np.radians(angle), 4, "Z"))
             for obj, mesh in shapes[number % len(shapes)].items():
