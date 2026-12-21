@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 19, 0),
+    "version": (5, 20, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2809,6 +2809,38 @@ def show_pose(collections, joints, label):
                 base = rest
             bone.matrix_basis = base.inverted() @ posed[bone.name]
         rig.data.pose_position = "POSE"
+
+
+def posed_points(obj, collections, joints, pose):
+    """World positions of a mesh with weights but no armature (V's head), bent like show_pose.
+    Bones the rig lacks (Head, Neck1) move with their nearest parent that it has."""
+    turn = facing_turn(joints)
+    heads = {}
+    for rig in (o for c in collections for o in c.all_objects if o.type == "ARMATURE"):
+        for bone in rig.data.bones:
+            heads.setdefault(bone.name, np.array(rig.matrix_world @ bone.head_local))
+    co = np.empty(len(obj.data.vertices) * 3)
+    obj.data.vertices.foreach_get("co", co)
+    world = np.array(obj.matrix_world)
+    co = co.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+    names = [group.name for group in obj.vertex_groups]
+    bones = []
+    for name in names:
+        while name and name not in heads:
+            name = bone_parent(name)
+        bones.append(name or "Hips")
+    moves = pose_matrices(bones, heads, pose, turn)
+    out, total = np.zeros_like(co), np.zeros(len(co))
+    for vertex in obj.data.vertices:
+        for group in vertex.groups:
+            if group.weight > 0:
+                move = moves[group.group]
+                out[vertex.index] += group.weight * (move[:3, :3] @ co[vertex.index] + move[:3, 3])
+                total[vertex.index] += group.weight
+    free = total == 0
+    out[~free] /= total[~free, None]
+    out[free] = co[free]
+    return out
 
 
 def read_weights(objects):
@@ -9930,39 +9962,44 @@ def render_device():
     return "GPU" if any(d.use and d.type != "CPU" for d in chosen.devices) else "CPU"
 
 
-# Poses for the poster: (bone, axis, degrees), on a body facing -Y with its left side at +X.
-# A: one hand on the hip, the other on the head, weight on one leg. B: both hands on the hips.
-POSE_HAND_ON_HEAD = (
-    ("Hips", "Y", 7), ("Hips", "Z", 8), ("RightUpLeg", "Y", -7), ("LeftUpLeg", "Y", 10),
-    ("LeftUpLeg", "X", -16), ("LeftLeg", "X", 34), ("LeftFoot", "X", -22), ("Spine1", "Y", -9),
-    ("Spine3", "Y", -4), ("Spine2", "Z", -8), ("Neck", "Y", 7), ("Head", "Y", 5), ("Head", "X", -4),
-    ("RightForeArm", "Z", 62), ("LeftArm", "Y", -120), ("LeftArm", "X", -15),
-    ("LeftForeArm", "Y", -100), ("LeftForeArm", "X", -20))
-POSE_HANDS_ON_HIPS = (
-    ("Hips", "Y", -6), ("Hips", "Z", -8), ("LeftUpLeg", "Y", 6), ("RightUpLeg", "Y", -3),
-    ("RightUpLeg", "X", -12), ("RightLeg", "X", 26), ("RightFoot", "X", -15), ("Spine1", "Y", 8),
-    ("Spine2", "Z", 8), ("Neck", "Y", -5), ("RightForeArm", "Z", 62), ("LeftForeArm", "Z", -62))
-POSE_HANDS_BEHIND_HEAD = (
-    ("Hips", "Y", -5), ("LeftUpLeg", "Y", 4), ("RightUpLeg", "X", -10), ("RightLeg", "X", 22),
-    ("RightFoot", "X", -14), ("Spine1", "Y", 5), ("Spine2", "X", -6), ("Head", "X", -6),
-    ("LeftArm", "Y", -120), ("LeftArm", "X", -15), ("LeftForeArm", "Y", -100), ("LeftForeArm", "X", -20),
-    ("RightArm", "Y", 120), ("RightArm", "X", -15), ("RightForeArm", "Y", 100), ("RightForeArm", "X", -20))
-POSE_RUNWAY = (  # arms loose at the sides, one knee forward, head turned
-    ("Hips", "Y", -8), ("Hips", "Z", -6), ("LeftUpLeg", "Y", 5), ("LeftUpLeg", "X", -10),
-    ("LeftLeg", "X", 14), ("LeftFoot", "X", -10), ("RightUpLeg", "Y", -2), ("Spine1", "Y", 9),
-    ("Spine2", "Z", 5), ("Neck", "Y", -5), ("Head", "Z", 12), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12),
-    ("LeftForeArm", "X", -10), ("RightArm", "Y", -30), ("RightForeArm", "Z", -12), ("RightForeArm", "X", -10))
-POSE_HAND_IN_HAIR = (
-    ("Hips", "Y", -7), ("Hips", "Z", 10), ("LeftUpLeg", "Y", 7), ("RightUpLeg", "Y", 8),
-    ("RightUpLeg", "X", -14), ("RightLeg", "X", 30), ("RightFoot", "X", -20), ("Spine1", "Y", 8),
-    ("Spine3", "Y", 3), ("Neck", "Y", -8), ("Head", "Y", -6), ("RightArm", "Y", 95), ("RightArm", "X", -35),
-    ("RightForeArm", "Y", 120), ("RightForeArm", "X", -40), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12),
-    ("LeftForeArm", "X", -10))
-POSE_TWIST = (  # hips turned away, shoulders back to the camera, one hand on the hip
-    ("Hips", "Z", 24), ("Spine1", "Z", -8), ("Spine2", "Z", -10), ("Head", "Z", -14), ("Hips", "Y", 6),
-    ("RightUpLeg", "Y", -6), ("LeftUpLeg", "X", -18), ("LeftLeg", "X", 32), ("LeftFoot", "X", -20),
-    ("RightForeArm", "Z", 62), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12), ("LeftForeArm", "X", -10))
-POSTER_POSE = POSE_HAND_ON_HEAD
+# Poses for the poster: (bone, axis, degrees), on a body facing -Y with its left side at +X. The whole
+# body moves, and V's head follows the neck; no hand comes near the head.
+POSE_HIP_SWAY = (  # weight on one leg, S-curve through hips and shoulders, hand on the hip, head tilted
+    ("Hips", "Y", 11), ("Hips", "Z", 10), ("RightUpLeg", "Y", -8), ("LeftUpLeg", "Y", 7),
+    ("LeftUpLeg", "X", -14), ("LeftLeg", "X", 28), ("LeftFoot", "X", -16), ("Spine", "Y", -4),
+    ("Spine1", "Y", -8), ("Spine2", "Y", -4), ("Spine2", "Z", -7), ("Neck", "Y", 9), ("Neck", "Z",
+    -10), ("RightForeArm", "Z", 62), ("LeftArm", "Y", 30), ("LeftForeArm", "Z", 12), ("LeftForeArm",
+    "X", -10), ("RightUpLeg", "Y", -3))
+POSE_HANDS_ON_HIPS = (  # both hands on the hips, hip out, chin up and head turned
+    ("Hips", "Y", -9), ("Hips", "Z", -8), ("LeftUpLeg", "Y", 9), ("RightUpLeg", "Y", 2),
+    ("RightUpLeg", "X", -12), ("RightLeg", "X", 24), ("RightFoot", "X", -14), ("Spine", "Y", 4),
+    ("Spine1", "Y", 6), ("Spine2", "Y", 4), ("Spine2", "Z", 8), ("Spine2", "X", -5), ("Neck", "X",
+    -8), ("Neck", "Z", 14), ("Neck", "Y", -6), ("RightForeArm", "Z", 62), ("LeftForeArm", "Z", -62),
+    ("RightArm", "Y", -18), ("RightForeArm", "Y", -10))
+POSE_RUNWAY = (  # mid-step on a runway, arms swinging, shoulders against the hips
+    ("Hips", "Z", -9), ("Hips", "Y", -4), ("LeftUpLeg", "X", -24), ("LeftUpLeg", "Y", 5),
+    ("LeftLeg", "X", 14), ("LeftFoot", "X", 8), ("RightUpLeg", "X", 12), ("RightLeg", "X", 18),
+    ("RightFoot", "X", -26), ("Spine1", "Z", 6), ("Spine2", "Z", 8), ("Spine1", "Y", 3), ("Neck",
+    "Z", -6), ("Neck", "X", -3), ("LeftArm", "Y", 32), ("LeftArm", "X", 20), ("LeftForeArm", "Z",
+    10), ("RightArm", "Y", -32), ("RightArm", "X", -22), ("RightForeArm", "Z", -10))
+POSE_OVER_SHOULDER = (  # hips turned away, shoulders and head turned back to the camera
+    ("Hips", "Z", 38), ("Hips", "Y", 6), ("RightUpLeg", "Y", -6), ("LeftUpLeg", "X", -16),
+    ("LeftUpLeg", "Y", 6), ("LeftLeg", "X", 30), ("LeftFoot", "X", -20), ("Spine1", "Z", -10),
+    ("Spine2", "Z", -14), ("Spine2", "Y", -5), ("Neck", "Z", -22), ("Neck", "Y", 7),
+    ("RightForeArm", "Z", 62), ("LeftArm", "Y", 28), ("LeftForeArm", "Z", 12))
+POSE_SHY = (  # knees together, shoulders a little forward, head tilted down
+    ("Hips", "Y", 6), ("LeftUpLeg", "Y", 12), ("LeftUpLeg", "X", -16), ("LeftLeg", "X", 30),
+    ("LeftFoot", "X", -14), ("RightUpLeg", "Y", -2), ("RightLeg", "X", 8), ("Spine2", "X", 6),
+    ("Spine1", "Y", -5), ("Spine2", "Z", -6), ("Neck", "X", 8), ("Neck", "Y", 10), ("Neck", "Z",
+    12), ("LeftArm", "Y", 27), ("LeftForeArm", "Z", 10), ("RightArm", "Y", -27), ("RightForeArm",
+    "Z", -10), ("RightForeArm", "X", -15))
+POSE_ARCHED = (  # back arched, chest forward, arms back, chin up
+    ("Hips", "Y", -7), ("Hips", "Z", 12), ("LeftUpLeg", "Y", 6), ("RightUpLeg", "X", -12),
+    ("RightUpLeg", "Y", 5), ("RightLeg", "X", 22), ("RightFoot", "X", -16), ("Spine", "X", -3),
+    ("Spine1", "X", -5), ("Spine2", "X", -7), ("Spine1", "Y", 6), ("Spine2", "Z", -10), ("Neck",
+    "X", -10), ("Neck", "Z", -14), ("LeftArm", "Y", 30), ("LeftArm", "X", 18), ("LeftForeArm", "Z",
+    12), ("RightArm", "Y", -30), ("RightArm", "X", 18), ("RightForeArm", "Z", -12))
+POSTER_POSE = POSE_HIP_SWAY
 
 
 def mirror_pose(pose):
@@ -9973,8 +10010,8 @@ def mirror_pose(pose):
     return tuple((swap(bone), axis, angle if axis == "X" else -angle) for bone, axis, angle in pose)
 
 
-_BASE_POSES = (POSE_HAND_ON_HEAD, POSE_HANDS_ON_HIPS, POSE_HAND_IN_HAIR, POSE_HANDS_BEHIND_HEAD,
-               POSE_TWIST, POSE_RUNWAY)
+_BASE_POSES = (POSE_HIP_SWAY, POSE_HANDS_ON_HIPS, POSE_RUNWAY, POSE_OVER_SHOULDER, POSE_SHY,
+               POSE_ARCHED)
 # every figure on the poster stands differently: six poses, then the same six the other way round
 POSTER_POSES = (*_BASE_POSES, *(mirror_pose(pose) for pose in _BASE_POSES))
 POSTER_TURNS = (-14, -6, -18, -10, -22, -4, 12, 6, 16, 0, 20, 8)  # degrees the figure turns
@@ -10118,7 +10155,15 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
             for owner in (body, *garments):
                 for obj in body_meshes(owner):
                     mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph))
-                    mesh.transform(spin @ obj.matrix_world)
+                    if any(m.type == "ARMATURE" for m in obj.modifiers) or not obj.vertex_groups:
+                        mesh.transform(spin @ obj.matrix_world)
+                    else:  # V's head only carries weights: bend it with the body
+                        points = posed_points(obj, [body, *garments], joints, pose)
+                        if len(points) == len(mesh.vertices):
+                            mesh.vertices.foreach_set("co", points.astype(np.float32).ravel())
+                            mesh.transform(spin)
+                        else:
+                            mesh.transform(spin @ obj.matrix_world)
                     trash.append(mesh)
                     meshes[obj] = mesh
                     co = np.empty(len(mesh.vertices) * 3, np.float32)
@@ -10139,7 +10184,11 @@ def make_poster(garments, body, title, author, path, size=(1920, 1080)):
         total = max(rows * tall * 1.04 / (1 - band), columns * 0.78 / aspect)
         wide, foot = total * aspect, total * band
         cell = (total - foot) / rows
-        grow = min(1.0, cell / (tall * (1.04 if rows == 1 else 1.12)))
+        room = 1.04 if rows == 1 else 1.12
+        grow = min(cell / (tall * room), wide / columns / 0.8)
+        if rows == 1:  # narrow figures leave height to spare: show more of the legs instead
+            low = max(-0.02, top - cell / (room * grow))
+            tall = top - low
         step = min(0.8 * grow, wide / columns)
         label_ink = glow("cp77_label", (0.62, 0.58, 0.55))
         for number, (label, wear_now) in enumerate(looks):
