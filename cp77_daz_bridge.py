@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 11, 0),
+    "version": (5, 11, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4112,7 +4112,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 // blowup check. Works in DAZ Studio 4.x and 6.x.
 (function () {
     var TITLE = "CP77 dForce Helper";
-    var VERSION = "1.1";
+    var VERSION = "1.2";
     var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|graft|hair|scalp|beard/i;
     var GRAFT = /genital|anatom|graft|nipple/i;
     var NOISY = /eyelash|lashes|eyebrow|brows|tear|eye moisture|eyes$/i;
@@ -5092,6 +5092,45 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return aOut;
     }
 
+    // Keys at two or more frames on the figure: bones, the figure itself or any morph (the timeline's
+    // "Properties" row). One key at frame 0 alone is not an animation.
+    function animation(aFigures) {
+        var i, j, k, oFigure, oObject, aProps, oProp, nEnd = 0, aNames = [];
+        for (i = 0; i < aFigures.length; i++) {
+            oFigure = aFigures[i];
+            aProps = [oFigure.getXRotControl(), oFigure.getYRotControl(), oFigure.getZRotControl(),
+                oFigure.getXPosControl(), oFigure.getYPosControl(), oFigure.getZPosControl()];
+            var aBones = oFigure.getNodeChildren(true);
+            for (j = 0; j < aBones.length; j++) {
+                if (aBones[j].inherits("DzBone")) {
+                    aProps.push(aBones[j].getXRotControl(), aBones[j].getYRotControl(), aBones[j].getZRotControl(),
+                        aBones[j].getXPosControl(), aBones[j].getYPosControl(), aBones[j].getZPosControl());
+                }
+            }
+            oObject = meshOf(oFigure);
+            for (j = 0; oObject && j < oObject.getNumModifiers(); j++) {
+                if (oObject.getModifier(j).inherits("DzMorph")) {
+                    aProps.push(oObject.getModifier(j).getValueControl());
+                }
+            }
+            var bFound = false;
+            for (j = 0; j < aProps.length; j++) {
+                oProp = aProps[j];
+                if (!oProp || oProp.getNumKeys() < 2) {
+                    continue;
+                }
+                for (k = 0; k < oProp.getNumKeys(); k++) {
+                    nEnd = Math.max(nEnd, oProp.getKeyTime(k));
+                }
+                bFound = true;
+            }
+            if (bFound) {
+                aNames.push(oFigure.getLabel());
+            }
+        }
+        return aNames.length ? {names: aNames, end: Math.round(nEnd / Scene.getTimeStep())} : null;
+    }
+
     // Our own transition has exactly two keys, the first at frame 0.
     function isTransition(oProp) {
         return oProp.getNumKeys() === 2 && oProp.getKeyTime(0) === 0;
@@ -5118,11 +5157,10 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         for (i = 0; i < aFigures.length; i++) {
             aProps = aProps.concat(transitionProps(aFigures[i]));
         }
-        for (i = 0; i < aProps.length; i++) {
-            if (aProps[i].hasKeys() && !isTransition(aProps[i])) {
-                log("The figure is already animated, so its own timeline is used instead of a new transition.");
-                return false;
-            }
+        if (animation(aFigures)) {
+            log("The figure already has keys on the timeline, so that animation is used as it is. " +
+                "(Remove transition deletes old transition keys if you want a new one.)");
+            return false;
         }
         beginUndo();
         for (i = 0; i < aProps.length; i++) {
@@ -5154,6 +5192,10 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         var i, j, oProp, nValue, aFigures, aProps, nDone = 0;
         syncChecks();
         aFigures = figuresOf(chosenItems().length ? chosenItems() : aItems);
+        if (MessageBox.question("Remove keys that go from frame 0 to one other frame (transitions) on the " +
+            "pose and morphs of " + names(aFigures) + "? Each keeps its last value.", TITLE, "&Remove", "&Cancel") !== 0) {
+            return;
+        }
         beginUndo();
         for (i = 0; i < aFigures.length; i++) {
             aProps = transitionProps(aFigures[i]);
@@ -5546,7 +5588,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     function names(aList) {
         var i, aOut = [];
         for (i = 0; i < aList.length; i++) {
-            aOut.push(aList[i].node.getLabel());
+            aOut.push((aList[i].node || aList[i]).getLabel());
         }
         return aOut.join(", ");
     }
@@ -5987,6 +6029,19 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         build();
         refreshList();
+        var oAnim = animation(figuresOf(aItems));
+        if (oAnim) {
+            if (wFrames.currentItem === 0) {
+                wFrames.currentItem = 1;
+            }
+            log("Timeline: " + oAnim.names.join(", ") + " has keys up to frame " + oAnim.end + "; play range " +
+                Math.round(Scene.getPlayRange().start / Scene.getTimeStep()) + "-" + lastFrame() +
+                ". Frames is set to " + FRAMES[wFrames.currentItem] + ".");
+            if (lastFrame() < oAnim.end) {
+                log("The play range ends before the last key (" + oAnim.end + "); the simulation stops at frame " +
+                    lastFrame() + ".");
+            }
+        }
         log("Found " + aItems.length + " clothing item(s). Pick rows to change their mode or fabric; " +
             "picking an item row changes all of its surfaces.");
         wDlg.exec();
