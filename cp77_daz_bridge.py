@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 8, 1),
+    "version": (5, 9, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -78,7 +78,7 @@ REPORT = "CP77 Report"
 
 # Settings used while converting. Everything in this table is remembered between sessions.
 DEFAULTS = {
-    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "weights": "AUTO",
+    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True,
@@ -2689,13 +2689,14 @@ def convert_garments(objects, body_collection, settings):
     bpy.context.view_layer.update()
 
     co, tris, parts = pack(parts_made)
-    moved = follow_neck(co, body_collection)
+    auto = settings.get("auto_fit", True)
+    moved = follow_neck(co, body_collection) if auto else co
     if not np.array_equal(moved, co):
         moved = SmallParts(co, tris).keep(moved)
         move_garment(parts_made, parts, moved - co)
         co = moved
     left = 0
-    if settings["push"]:
+    if settings["push"] and auto:
         pushed, left = push_out(co, tris, body, settings["gap"])
         pushed, _changed = calm(co, pushed, tris, body)
         pushed = cover_tips(pushed, tris, body, settings["gap"])
@@ -2704,7 +2705,7 @@ def convert_garments(objects, body_collection, settings):
         co = pushed
     dforce = any(o.type == "MESH" and o.data.get("cp77_dforce") for o in objects)
     amount = 0 if dforce or is_tight(objects[0].name) else settings.get("hollows", 0)
-    if settings["push"] and amount > 0:
+    if settings["push"] and auto and amount > 0:
         spanned = span_hollows(co, tris, skin, amount, settings["gap"])
         spanned = SmallParts(co, tris).keep(spanned, body, settings["gap"])
         move_garment(parts_made, parts, spanned - co)
@@ -4390,7 +4391,9 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
         raise ValueError(f"{label}: has no surface.")
     co = fix(co)
     base = np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3)
-    if item.get("dforce"):
+    if method == "DIRECT":
+        mesh["cp77_fit"] = "kept exactly as it was in DAZ Studio"
+    elif item.get("dforce"):
         mesh["cp77_fit"] = "shape of the dForce simulation in DAZ Studio, kept as it is"
         mesh["cp77_dforce"] = True
     elif shapes or item.get("base"):
@@ -7150,7 +7153,7 @@ def open_item(item, fix, body, key, options, shapes=None):
     turn = facing_turn(cyberpunk_joints(body))
     skin, tris = body_geometry(body)
     obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes,
-                     options["shape"])
+                     options["shape"] if options["auto_fit"] else "DIRECT")
     name, fitted = safe_name(obj.name), obj.data.get("cp77_fit")
     garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
@@ -7158,7 +7161,7 @@ def open_item(item, fix, body, key, options, shapes=None):
     label_garment(garment, name, unquote(item["label"]))
     garment["cp77_body_key"] = key
     before, after, _moved = pose_test(
-        body_meshes(garment), body, options["repair"], options["loosen"])
+        body_meshes(garment), body, options["repair"] and options["auto_fit"], options["loosen"])
     lines = [f"  {info['parts']} submeshes, {info['after']} vertices"
              f"{' (simplified from %d)' % info['before'] if info['before'] > info['after'] * 1.05 else ''}, "
              f"{info['inside']} points poke through at rest, {sum(after.values())} in motion "
@@ -7424,8 +7427,12 @@ def open_job(job):
     for old in bpy.data.collections:
         if old.get("cp77_auto") or old.get("cp77_body"):
             old.hide_viewport = True  # hidden, not deleted
-    fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
-                                         profile.get("roots", ()))
+    if options["auto_fit"]:
+        fix, note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
+                                             profile.get("roots", ()))
+    else:
+        fix, shapes = (lambda co: co), None
+        note = "Auto fit is off: clothing keeps its shape from DAZ Studio."
     lines, garments, failed = [note] if note else [], [], 0
     body = body_of(profile)
     body.hide_viewport = False
@@ -8392,6 +8399,11 @@ def saved_props():
         "push": BoolProperty(name="Push out of the skin"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "auto_fit": BoolProperty(
+            name="Auto fit",
+            description=("Fit clothing to V's body in Blender, push it out of the skin, span hollows "
+                         "and loosen it for motion. Off: clothing keeps exactly the shape it has in "
+                         "DAZ Studio, only the weights are made")),
         "hollows": FloatProperty(
             name="Span hollows", min=0, max=1, subtype="FACTOR",
             description=("How far fabric spans the cleavage, the crease under the chest and between "
@@ -9474,6 +9486,7 @@ def draw_clothes(layout, s, _context):
         return
     garments = [c for c in bpy.data.collections if is_garment(c)]
     big_button(layout, "cp77bridge.open_job", highlight=not garments, icon="IMPORT")
+    layout.prop(s, "auto_fit")
     row = layout.row(align=True)
     row.operator("cp77bridge.open_project", icon="FILE_FOLDER")
     if not garments and (config_folder() / "autosave.blend").is_file():
@@ -9563,7 +9576,8 @@ def draw_cloth(layout, s, _context):
 
 def draw_conversion(layout, s, _context):
     hint(layout, "Used when clothing is opened.")
-    fields(layout, s, "body", "shape", "budget", "split", "push", "gap", "hollows", "repair", "loosen")
+    fields(layout, s, "body", "auto_fit", "shape", "budget", "split", "push", "gap", "hollows", "repair",
+           "loosen")
     layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
 
