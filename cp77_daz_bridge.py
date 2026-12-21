@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 12, 0),
+    "version": (5, 13, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -81,7 +81,7 @@ DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
-    "all_bodies": False, "atelier": True, "daz_colors": True,
+    "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -7328,7 +7328,69 @@ def current_maps(garment):
     return maps, slots
 
 
-def add_daz_colors(garments, extra_roots=()):
+# Words that do not tell which product a garment belongs to.
+SET_NOISE = {"genesis", "female", "male", "base", "the", "and", "for", "with", "outfit", "set",
+             "top", "bottom", "pants", "shirt", "skirt", "dress", "shoes", "boots", "panty", "panties",
+             "bra", "thong", "necklace", "garter", "gloves", "jacket", "socks", "stockings", "hat"}
+
+
+def color_key(label, preset, title):
+    """What makes colours of two garments the same: their words and their number."""
+    label_words = frozenset(w.lower() for w in re.findall("[A-Za-z]+", label) if not re.fullmatch(
+        r"\d+", w))
+    skip = set(re.findall(r"\d+", title))
+    numbers = frozenset(n.lstrip("0") or "0" for n in re.findall(r"\d+", preset or "") if n not in skip)
+    return label_words, numbers
+
+
+def same_color(a, b):
+    (words_a, numbers_a), (words_b, numbers_b) = a, b
+    if numbers_a and numbers_b:
+        return bool(numbers_a & numbers_b) and (not words_a or not words_b or words_a == words_b)
+    return bool(words_a) and words_a == words_b
+
+
+def garment_sets(garments):
+    """Garments of one product: their names share a word that is not a kind of clothing."""
+    def words(garment):
+        text = re.sub("([a-z])([A-Z])", r"\1 \2", f"{garment.cp77_title} {garment.get('cp77_item', '')}")
+        return {w.lower() for w in re.findall("[A-Za-z]{2,}", text)} - SET_NOISE
+    sets = []
+    for garment in garments:
+        own = words(garment)
+        joined = [group for group in sets if group["words"] & own]
+        group = {"words": set(own), "members": [garment]}
+        for other in joined:
+            group["words"] |= other["words"]
+            group["members"] += other["members"]
+            sets.remove(other)
+        sets.append(group)
+    return [group["members"] for group in sets if len(group["members"]) > 1]
+
+
+def match_sets(plan):
+    """Leave out colours that not every garment of a set has. plan: {garment: [(label, look)]}."""
+    lines = []
+    for members in garment_sets(list(plan)):
+        keys = {g: [color_key(label, look[0], g.cp77_title) for label, look in plan[g]] for g in members}
+        coloured = [g for g in members if keys[g]]
+        if len(coloured) < 2:
+            continue
+        for garment in coloured:
+            kept, dropped = [], []
+            for (label, look), key in zip(plan[garment], keys[garment]):
+                if all(any(same_color(key, other) for other in keys[g]) for g in coloured if g != garment):
+                    kept.append((label, look))
+                else:
+                    dropped.append(label)
+            plan[garment] = kept
+            if dropped:
+                lines.append(f"  {garment.get('cp77_item', garment.name)}: left out {', '.join(dropped)} "
+                             "(not in every part of the set)")
+    return lines
+
+
+def add_daz_colors(garments, extra_roots=(), match=True):
     """Find the other colours of these garments in the DAZ library. Returns report lines."""
     info = {}
     for garment in garments:
@@ -7389,7 +7451,7 @@ def add_daz_colors(garments, extra_roots=()):
             if own and (mark >= best - 0.02 or (outfit and own > 0.6)):
                 chosen[garment].append((mark, own, path, materials, root))
 
-    lines = []
+    lines, plan = [], {}
     SMALL["keep"] = True
     for garment in garments:
         maps, slots = info[garment]
@@ -7402,7 +7464,12 @@ def add_daz_colors(garments, extra_roots=()):
         if not looks:
             looks = [(name, changes, None, None) for name, changes in sibling_looks(maps)]
         labels = color_labels([look[0] for look in looks], garment.cp77_title) if looks else []
-        lines += place_colors(garment, maps, slots, list(zip(labels, looks)), locate)
+        plan[garment] = list(zip(labels, looks))
+    if match:
+        lines += match_sets(plan)
+    for garment in garments:
+        maps, slots = info[garment]
+        lines += place_colors(garment, maps, slots, plan[garment], locate)
     return lines
 
 
@@ -7515,7 +7582,8 @@ def safe_colors(garments, config):
     """Like add_daz_colors, but a problem with a preset never stops the clothing."""
     roots = [r for body in config["bodies"].values() for r in body.get("roots", ())]
     try:
-        return add_daz_colors(garments, [*roots, *filter(None, [config["settings"].get("library")])])
+        return add_daz_colors(garments, [*roots, *filter(None, [config["settings"].get("library")])],
+                              config["settings"].get("match_colors", True))
     except Exception as error:
         traceback.print_exc()
         return [f"  the DAZ colours could not be read: {error}"]
@@ -10495,6 +10563,11 @@ def saved_props():
             name="Find colours in DAZ",
             description="Add the other colours of the clothing, from the material presets in the "
                         "DAZ library"),
+        "match_colors": BoolProperty(
+            name="Matching colours only",
+            description="For clothing of one set (the same product name, such as a top and pants), "
+                        "keep only the colours or numbers that every part has: top 02 is left out "
+                        "when there are no pants 02"),
         "version": StringProperty(
             name="Version", default="1.0.0", description="Version of your mod, for the ZIP file"),
         "atelier": BoolProperty(
@@ -11781,7 +11854,8 @@ def draw_share(layout, s, _context):
 
 
 def draw_mod_more(layout, s, _context):
-    fields(layout, s, "prefix", "appearance", "item_files", "daz_colors", "all_bodies")
+    fields(layout, s, "prefix", "appearance", "item_files", "daz_colors",
+           *(["match_colors"] if s.daz_colors else []), "all_bodies")
     fields(layout, s, "support", *(["support_offset", "presses"] if s.support else []))
     fields(layout, s, "textures", *(["texture_size"] if s.textures else []))
 
