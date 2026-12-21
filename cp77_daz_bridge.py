@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 11, 3),
+    "version": (5, 12, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -6648,7 +6648,8 @@ MOD_TEXTURES = {  # channel -> (file suffix, texture group, raw format, compress
     "Metalness": ("m", "TEXG_Generic_Grayscale", "TRF_Grayscale", "TCM_QualityR", "false"),
 }
 DECAL_CHANNELS = {"DiffuseTexture": "BaseColor", "NormalTexture": "Normal",
-                  "RoughnessTexture": "Roughness", "MetalnessTexture": "Metalness"}
+                  "RoughnessTexture": "Roughness", "MetalnessTexture": "Metalness",
+                  "MaskTexture": "Roughness"}  # glass: Roughness and Normal keep their names
 
 
 def projects_folder(config):
@@ -7579,7 +7580,7 @@ def look_materials(project, item, objects, size, made, seen, lines, garment):
         if obj.get("cp77_sheer"):
             soft = f"{key}|sheer"
             if soft not in made:
-                made[soft] = sheer_material(made[key])
+                made[soft] = sheer_material(made[key], glass_shader(project)[0])
             key = soft
         chunks.append(made[key]["name"])
     return chunks
@@ -7601,6 +7602,7 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
     pictures = material_textures(material) if material else {}
     shader = principled(material) if material else None
     files, masked, baked, thin, soft = {}, False, [], None, False
+    sheer = {"tint": np.array([0.5, 0.5, 0.5]), "opacity": 0.0}
 
     tint = recolor_node(shader) if shader else None
     if tint:
@@ -7663,6 +7665,14 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
                 if style == "FILM":  # the layer shows the thin part, this texture the rest
                     pixels[..., 3] = np.where(area, alpha, 0)
                     thin = store_picture(project, pixels, folder / f"{name}_sheer_d.png", True, seen)
+                    if area.any():
+                        sheer["tint"] = pixels[area, :3].mean(0)
+                        sheer["opacity"] = float(alpha[area].mean())
+                        mask = np.zeros_like(pixels)
+                        mask[..., :3] = np.where(area, alpha / alpha[area].max(), 0)[..., None]
+                        mask[..., 3] = 1
+                        sheer["mask"] = store_picture(
+                            project, mask, folder / f"{name}_sheer_a.png", False, seen)
                     alpha[area] = 0
                 elif style == "OFF":
                     alpha[area] = 1
@@ -7670,12 +7680,17 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
             if style == "FILM" and not thin:  # another colour is thin, this one is not
                 empty = np.zeros((64, 64, 4), dtype=np.float32)
                 thin = store_picture(project, empty, folder / f"{name}_sheer_d.png", True, seen)
+            if style == "FILM" and "mask" not in sheer:
+                empty = np.zeros((64, 64, 4), dtype=np.float32)
+                empty[..., 3] = 1
+                sheer["mask"] = store_picture(project, empty, folder / f"{name}_sheer_a.png", False, seen)
         files[channel] = store_picture(project, pixels, path, color, seen)
     if baked:
         lines.append(f"  {name}: baked from the nodes: {', '.join(baked)}")
     lines.append(f"  material {name}: {', '.join(p.name for p in files.values())}"
                  + (" (see-through)" if soft else " (with transparency)" if masked else ""))
-    return {"files": files, "masked": masked, "thin": thin, "shader": SOFT_SHADER if soft else SHADER}
+    return {"files": files, "masked": masked, "thin": thin, "sheer": sheer,
+            "shader": SOFT_SHADER if soft else SHADER}
 
 
 def make_xbm(project, paths, kind, target, **more):
@@ -7742,6 +7757,9 @@ def handle_ids(data):
 
 SOFT_SHADER = "base\\materials\\metal_base_dithered.mt"  # metal_base, but alpha fades smoothly
 DECAL_SHADER = "base\\materials\\mesh_decal.mt"  # blends with what is behind it, like eyebrows
+# See-through cloth as in Hanako's dress: tinted glass, the mask holds the pattern. A decal only shows
+# where it lies on something (it vanished on a loose skirt), glass shows everywhere.
+GLASS_SHADER = "base\\materials\\glass_onesided.mt"
 
 
 def thin_style(garment, project=None):
@@ -7767,12 +7785,23 @@ def soft_area(alpha):
     return soft & (nearby(soft) > 1.5 * nearby(solid))
 
 
+def glass_shader(project):
+    """Can the see-through layer use the game's glass shader? Returns (yes, why not)."""
+    return shader_check(project, "glass", GLASS_SHADER, ("MaskTexture", "TintColor"))
+
+
 def soft_shader(project):
     """Is the game's dithered cloth shader there, and made for clothing? Returns (yes, why not)."""
-    if "soft" not in project:
-        project["soft"] = True, ""
+    return shader_check(project, "soft", SOFT_SHADER,
+                        ("MVF_GarmentMeshSkinned", "MVF_GarmentMeshExtSkinned", "BaseColor"))
+
+
+def shader_check(project, key, shader, words):
+    """Is the shader in the game and does its file name these words? Cached per project."""
+    if key not in project:
+        project[key] = True, ""
         if project["cli"]:
-            name = SOFT_SHADER.rpartition("\\")[2]
+            name = shader.rpartition("\\")[2]
             try:
                 with tempfile.TemporaryDirectory(prefix="cp77_shader_") as work:
                     _failed, said = run_cli(project["cli"], "convert", "serialize",
@@ -7781,13 +7810,12 @@ def soft_shader(project):
                     if not text.is_file():
                         raise ValueError(said)
                     text = text.read_text(encoding="utf-8-sig")
-                lacks = [word for word in ("MVF_GarmentMeshSkinned", "MVF_GarmentMeshExtSkinned",
-                                           "BaseColor") if f'"{word}"' not in text]
+                lacks = [word for word in words if f'"{word}"' not in text]
                 if lacks:
-                    project["soft"] = False, f"{name} has no {lacks[0]}"
+                    project[key] = False, f"{name} has no {lacks[0]}"
             except (ValueError, OSError) as error:
-                project["soft"] = False, str(error)
-    return project["soft"]
+                project[key] = False, str(error)
+    return project[key]
 
 
 def soft_faces(obj, count=128):
@@ -7834,6 +7862,8 @@ def add_sheer(garment, objects, colors, lines, project):
             part["cp77_sheer"] = True
             garment.objects.link(part)
             keep_faces(part.data, thin)
+            if glass_shader(project)[0]:
+                add_back_side(part.data)
             added.append(part)
     for number, part in enumerate(added, len(objects)):
         part.name = f"submesh_{number:02d}_LOD_1"
@@ -7842,8 +7872,36 @@ def add_sheer(garment, objects, colors, lines, project):
     return body_meshes(garment) if added else objects, added
 
 
-def sheer_material(base):
+def add_back_side(mesh, gap=0.0004):
+    """Glass is drawn from one side only: a flipped copy just inside shows the far side of a skirt."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.normal_update()
+    faces = list(bm.faces)
+    copied = bmesh.ops.duplicate(bm, geom=faces)["geom"]
+    new_faces = [item for item in copied if isinstance(item, bmesh.types.BMFace)]
+    new_verts = [item for item in copied if isinstance(item, bmesh.types.BMVert)]
+    for vert in new_verts:
+        vert.co -= vert.normal * gap
+    bmesh.ops.reverse_faces(bm, faces=new_faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.update()
+
+
+def sheer_material(base, glass=False):
     """Material of the see-through layer, with the textures of the fabric it belongs to."""
+    if glass:
+        sheer = base["sheer"]
+        files = {"MaskTexture": sheer["mask"], "Roughness": base["files"]["Roughness"]}
+        if "Normal" in base["files"]:
+            files["Normal"] = base["files"]["Normal"]
+        tint = [int(round(255 * float(np.clip(value, 0, 1)))) for value in sheer["tint"]]
+        values = {"Opacity": 1.0, "IOR": 1.0, "BlurRadius": 0.0,
+                  "MaskOpacity": float(np.clip(sheer["opacity"] * 1.15, 0.15, 0.95)),
+                  "NormalStrength": 1.0 if "Normal" in base["files"] else 0.0}
+        return {"name": f"{base['name']}_sheer", "files": files, "masked": True,
+                "shader": GLASS_SHADER, "values": values, "colors": {"TintColor": tint}}
     files = {"DiffuseTexture": base["thin"], "RoughnessTexture": base["files"]["Roughness"],
              "MetalnessTexture": base["files"]["Metalness"]}
     if "Normal" in base["files"]:
@@ -8068,6 +8126,9 @@ def dress_mesh(data, materials, looks):
          "enableMask": int(material["masked"]), "resourceVersion": 4,
          "values": [*({"$type": "Float", name: value}
                       for name, value in material.get("values", {}).items()),
+                    *({"$type": "Color", name: {"$type": "Color", "Alpha": 255, "Red": rgb[0],
+                                                 "Green": rgb[1], "Blue": rgb[2]}}
+                      for name, rgb in material.get("colors", {}).items()),
                     *({"$type": "rRef:ITexture", channel: resource(path)}
                       for channel, path in material["paths"].items())]}
         for material in materials]}
@@ -11849,7 +11910,8 @@ def garment_props():
                 ("SOFT", "Soft", "As in Blender: the fabric fades as much as its opacity texture says"),
                 ("CUTOUT", "Cutout", "Sharp: more than about 40% opaque becomes solid, the rest a hole. "
                                      "For lace with a clear pattern"),
-                ("FILM", "Film", "A smooth layer over the skin, as latex or wet fabric")]),
+                ("FILM", "Film", "A see-through layer tinted in the fabric's colour, as sheer chiffon, "
+                                 "latex or wet fabric; it shows loose skirts from every side")]),
         "cp77_feet": EnumProperty(
             name="Feet", description="Feet that V gets with these shoes", items=[
                 ("AUTO", "Automatic", "Chosen from the name"),
