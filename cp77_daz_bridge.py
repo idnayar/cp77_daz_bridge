@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 15, 0),
+    "version": (5, 16, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -8435,8 +8435,8 @@ def name_words(text):
     return " " + " ".join(re.findall("[a-z0-9]+", unquote(text).lower())) + " "
 
 
-def friendly_title(label, garment=None, turn=None):
-    """A catchy name that still says what it is: 'LA_Soft_Thong_G8' -> 'Moonlit Lace Thong'."""
+def describe(label, garment=None):
+    """(fabric and shape words, kind of clothing or None) of a garment, from its names and textures."""
     own = name_words(label)
     extra = ""
     if garment is not None:
@@ -8462,17 +8462,63 @@ def friendly_title(label, garment=None, turn=None):
         if any("Opacity" in material_textures(m) for obj in body_meshes(garment)
                for m in obj.data.materials if m):
             picked.append("Sheer")
+    return picked, kind
+
+
+def compose(lead, picked, kind):
+    """'Moonlit' + ['Lace'] + 'Thong' -> 'Moonlit Lace Thong'; four words at most."""
+    room = max(0, 4 - len(lead.split()) - len(kind.split()))
+    return " ".join([lead, *picked[:room], kind])
+
+
+def friendly_title(label, garment=None, turn=None):
+    """A catchy name that still says what it is: 'LA_Soft_Thong_G8' -> 'Moonlit Lace Thong'."""
+    picked, kind = describe(label, garment)
     if kind:
         if turn is None:
             turn = free_turn(label, garment)
-        theme = theme_word(label, turn)
-        room = max(0, 4 - len(theme.split()) - len(kind.split()))  # four words at most
-        return " ".join([theme, *picked[:room], kind])
+        return compose(theme_word(label, turn), picked, kind)
     # no kind of clothing: the DAZ name without codes such as AH, BLO, G8
     left = [w for w in re.findall("[A-Za-z]+", unquote(label).replace("_", " "))
             if not (w.isupper() and len(w) <= 4) and w.lower() not in {"g", "genesis", "female", "male",
                                                                        "iray", "dforce", "gf"}]
     return " ".join(w[:1].upper() + w[1:] for w in left) or unquote(label).replace("_", " ")
+
+
+# Words for the name ideas, besides THEMES: a mood that fits the kind of clothing.
+MOODS = {
+    "night": ("Sultry", "Daring", "Teasing", "Tempting", "Wicked", "Flirty", "Dreamy", "Secret",
+              "Sinful", "Sweet Tease", "Late Night", "Forbidden"),
+    "street": ("Rebel", "Edgy", "Wild", "Rogue", "Electric", "Fearless", "Street Queen", "Outlaw",
+               "Renegade", "Hardwired", "Riot", "Night Shift"),
+    "jewel": ("Radiant", "Dazzling", "Shimmering", "Glowing", "Glittering", "Precious", "Gleaming",
+              "Celestial"),
+    "dress": ("Elegant", "Graceful", "Enchanting", "Timeless", "Glamorous", "Red Carpet", "Femme Fatale",
+              "Showstopper", "Dazzling", "Sophisticated"),
+}
+NIGHT_KINDS = {"Thong", "Panties", "Briefs", "Bra", "Bralette", "Garter Belt", "Stockings", "Tights",
+               "Nightgown", "Babydoll", "Negligee", "Chemise", "Camisole", "Teddy", "Lingerie",
+               "Bodysuit", "Corset", "Robe", "Bikini", "Swimsuit", "Leotard", "Catsuit", "Tube Top"}
+JEWEL_KINDS = {"Necklace", "Choker", "Earrings", "Bracelet"}
+DRESS_KINDS = {"Dress", "Gown", "Skirt", "Mini Skirt", "Blouse", "Heels"}
+
+
+def name_ideas(label, garment=None, round_=0, count=8):
+    """[(first words, full name)]: a few theme words and a few moods, new ones every round."""
+    picked, kind = describe(label, garment)
+    kind = kind or "Outfit"
+    group = ("night" if kind in NIGHT_KINDS else "jewel" if kind in JEWEL_KINDS
+             else "dress" if kind in DRESS_KINDS else "street")
+    seed = int(hashlib.sha1(f"{product_key(label)}|{round_}".encode()).hexdigest(), 16)
+    mixer = np.random.default_rng(seed % (2 ** 32))
+    themes = [THEMES[n] for n in mixer.permutation(len(THEMES))]
+    moods = [MOODS[group][n] for n in mixer.permutation(len(MOODS[group]))]
+    leads = themes[:count - count // 3] + moods[:count // 3]
+    ideas = []
+    for number, lead in enumerate(leads):
+        # every other idea without the fabric, so short names are there too
+        ideas.append((lead, compose(lead, picked if number % 2 == 0 else picked[:1], kind)))
+    return ideas
 
 
 def free_turn(label, garment=None):
@@ -11629,6 +11675,65 @@ class CP77_OT_bridge_nice_name(BridgeOperator, bpy.types.Operator):
         return f"Name: {garment.cp77_title} (click again for another)"
 
 
+NAME_IDEAS = []  # (first words, name); kept here because Blender needs the strings to live on
+
+
+def name_idea_items(_self, _context):
+    return [(str(n), name, f"Use '{name}'") for n, (_lead, name) in enumerate(NAME_IDEAS)] or [
+        ("0", "-", "")]
+
+
+class CP77_OT_bridge_name_ideas(bpy.types.Operator):
+    bl_idname = "cp77bridge.name_ideas"
+    bl_label = "Name ideas"
+    bl_description = ("Suggest catchy names that still say what the item is, such as 'Moonlit Lace "
+                      "Thong' or 'Sultry Sheer Nightgown'. Click again for new ideas")
+    bl_options = {"REGISTER", "UNDO"}
+
+    choice: EnumProperty(name="Name", items=name_idea_items)
+    whole_set: BoolProperty(
+        name="Same first word for the whole set", default=True,
+        description="Other parts of this product (same DAZ product name) get the same first word, "
+                    "so they look like one collection in the store")
+
+    def invoke(self, context, _event):
+        garment = context.scene.cp77_bridge.garment
+        if not garment:
+            self.report({"ERROR"}, "Choose a garment first.")
+            return {"CANCELLED"}
+        label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
+        garment["cp77_idea_round"] = garment.get("cp77_idea_round", -1) + 1
+        NAME_IDEAS[:] = name_ideas(label, garment, garment["cp77_idea_round"])
+        return context.window_manager.invoke_props_dialog(self, width=380)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Pick a name:")
+        layout.column(align=True).prop(self, "choice", expand=True)
+        layout.prop(self, "whole_set")
+        layout.label(text="Click the button again for new ideas.", icon="INFO")
+
+    def execute(self, context):
+        garment = context.scene.cp77_bridge.garment
+        if not garment or not NAME_IDEAS:
+            return {"CANCELLED"}
+        lead, name = NAME_IDEAS[int(self.choice)]
+        garment.cp77_title = name
+        label = garment.get("cp77_daz_label") or garment.get("cp77_item", garment.name)
+        others = 0
+        if self.whole_set:
+            for other in bpy.data.collections:
+                if other == garment or not other.get("cp77_auto") or not hasattr(other, "cp77_title"):
+                    continue
+                other_label = other.get("cp77_daz_label") or other.get("cp77_item", other.name)
+                if product_key(other_label) == product_key(label):
+                    picked, kind = describe(other_label, other)
+                    other.cp77_title = compose(lead, picked, kind or "Outfit")
+                    others += 1
+        self.report({"INFO"}, f"Name: {name}" + (f", and {others} more of the set" if others else ""))
+        return {"FINISHED"}
+
+
 class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.loosen"
     bl_label = "Loosen"
@@ -11879,7 +11984,7 @@ def draw_details(layout, s, _context):
     if s.item_files:
         row = layout.row(align=True)
         row.prop(garment, "cp77_title")
-        row.operator("cp77bridge.nice_name", text="", icon="FONTPREVIEW")
+        row.operator("cp77bridge.name_ideas", text="Ideas", icon="FONTPREVIEW")
         fields(layout, garment, "cp77_outfit_slot")
     else:
         fields(layout, garment, "cp77_file")
