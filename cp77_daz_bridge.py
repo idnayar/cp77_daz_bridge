@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 9, 1),
+    "version": (5, 9, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -5924,6 +5924,9 @@ def restored(objects, saved):
             obj.data.update()
 
 
+COVER_GENITALS = ("LegsInner", "LegsMiddle", "BodyInner", "BodyMiddle")
+
+
 def bend_feet(garment, objects, body, slot, project):
     """Turn shoes to the feet that the game will show. Returns (undo, report, tags)."""
     feet = feet_of(garment, slot)
@@ -7197,6 +7200,8 @@ def finish_item(garment, body, config, folder, project=None):
         slot = guess_slot(garment.cp77_title or name, objects) if slot == "AUTO" else slot
         try:
             undo, notes, tags = bend_feet(garment, objects, body, slot, project)
+            if slot in COVER_GENITALS:  # else they poke through tight underwear and pants
+                tags = [*tags, "hide_Genitals"]
             with undo:
                 objects, extra = add_sheer(garment, objects, colors, lines, project)
                 try:
