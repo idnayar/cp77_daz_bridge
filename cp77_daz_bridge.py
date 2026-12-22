@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 21, 0),
+    "version": (5, 21, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -7771,8 +7771,8 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
                     if area.any():
                         sheer["tint"] = pixels[area, :3].mean(0)
                         sheer["opacity"] = float(alpha[area].mean())
-                        mask = np.zeros_like(pixels)
-                        mask[..., :3] = np.where(area, alpha / alpha[area].max(), 0)[..., None]
+                        mask = np.zeros_like(pixels)  # the fabric's own opacity texture, unchanged
+                        mask[..., :3] = cut[..., None]
                         mask[..., 3] = 1
                         sheer["mask"] = store_picture(
                             project, mask, folder / f"{name}_sheer_a.png", False, seen)
@@ -8017,13 +8017,11 @@ def sheer_material(base, glass=False):
         if "Normal" in base["files"]:
             files["Normal"] = base["files"]["Normal"]
         tint = [int(round(255 * float(np.clip(value, 0, 1)))) for value in sheer["tint"]]
-        # the wiki's see-through cloth: fully rough (milky, not clear) and IOR 0.3
-        values = {"Opacity": 1.0, "IOR": 0.3, "BlurRadius": 0.0, "GlassRoughnessBias": 0.0,
-                  "MaskOpacity": float(np.clip(sheer["opacity"] * 1.3, 0.3, 0.95)),
+        # how see-through it is comes only from the fabric's opacity texture (the mask), as in DAZ
+        values = {"Opacity": 1.0, "IOR": 0.3, "BlurRadius": 0.0, "MaskOpacity": 1.0,
                   "NormalStrength": 1.0 if "Normal" in base["files"] else 0.0}
         return {"name": f"{base['name']}_glass", "files": files, "masked": True,
-                "shader": GLASS_SHADER, "values": values, "colors": {"TintColor": tint},
-                "game_files": {"Roughness": "base\\materials\\placeholder\\white.xbm"}}
+                "shader": GLASS_SHADER, "values": values, "colors": {"TintColor": tint}}
     files = {"DiffuseTexture": base["thin"], "RoughnessTexture": base["files"]["Roughness"],
              "MetalnessTexture": base["files"]["Metalness"]}
     if "Normal" in base["files"]:
