@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 21, 1),
+    "version": (5, 22, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -7704,7 +7704,7 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
     """Write the .png files of one material. Values without a picture become a plain colour."""
     pictures = material_textures(material) if material else {}
     shader = principled(material) if material else None
-    files, masked, baked, thin, soft = {}, False, [], None, False
+    files, masked, baked, thin, soft, no_mips = {}, False, [], None, False, False
     sheer = {"tint": np.array([0.5, 0.5, 0.5]), "opacity": 0.0}
 
     tint = recolor_node(shader) if shader else None
@@ -7779,6 +7779,9 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
                     alpha[area] = 0
                 elif style == "OFF":
                     alpha[area] = 1
+                elif style == "DITHER" and area.any():
+                    alpha = dither(alpha, area)
+                    no_mips = True  # smaller copies would blur the dots away
                 pixels[..., 3] = alpha
             if style == "FILM" and not thin:  # another colour is thin, this one is not
                 empty = np.zeros((64, 64, 4), dtype=np.float32)
@@ -7792,7 +7795,7 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
         lines.append(f"  {name}: baked from the nodes: {', '.join(baked)}")
     lines.append(f"  material {name}: {', '.join(p.name for p in files.values())}"
                  + (" (see-through)" if soft else " (with transparency)" if masked else ""))
-    return {"files": files, "masked": masked, "thin": thin, "sheer": sheer,
+    return {"files": files, "masked": masked, "thin": thin, "sheer": sheer, "no_mips": no_mips,
             "shader": SOFT_SHADER if soft else SHADER}
 
 
@@ -7826,12 +7829,15 @@ def import_textures(project, item, materials):
     groups = {}
     for material in materials:
         for channel, path in material["files"].items():
-            group = groups.setdefault(MOD_TEXTURES[DECAL_CHANNELS.get(channel, channel)][1:], [])
+            flat = bool(material.get("no_mips")) and channel == "BaseColor"
+            group = groups.setdefault(
+                (MOD_TEXTURES[DECAL_CHANNELS.get(channel, channel)][1:], flat), [])
             if path not in group:  # colours share textures
                 group.append(path)
-    for kind, paths in groups.items():
+    for (kind, flat), paths in groups.items():
+        more = {"XbmImportArgs__GenerateMipMaps": "false"} if flat else {}
         for start in range(0, len(paths), 40):
-            lines += make_xbm(project, paths[start:start + 40], kind, target)
+            lines += make_xbm(project, paths[start:start + 40], kind, target, **more)
     lines.append(f"  {sum(map(len, groups.values()))} .xbm files")
     return lines
 
@@ -7866,9 +7872,28 @@ GLASS_SHADER = "base\\materials\\glass_onesided.mt"
 
 
 def thin_style(garment, project=None):
-    """SOFT, CUTOUT, FILM or OFF. FILM replaces SOFT when the game's shader can not be used."""
+    """SOFT, CUTOUT, FILM, DITHER or OFF. DITHER replaces SOFT when the game's soft shader can not
+    be used on clothing: the fabric keeps its colours and pattern, and its opacity texture becomes
+    a fine pattern of dots, as Blender shows Soft."""
     style = garment.cp77_thin_mode if garment.cp77_thin else "OFF"
-    return "FILM" if style == "SOFT" and project and not soft_shader(project)[0] else style
+    return "DITHER" if style == "SOFT" and project and not soft_shader(project)[0] else style
+
+
+def bayer(size=8):
+    """Ordered dither thresholds 0..1, size x size."""
+    matrix = np.zeros((1, 1))
+    while len(matrix) < size:
+        matrix = np.block([[4 * matrix, 4 * matrix + 2], [4 * matrix + 3, 4 * matrix + 1]])
+    return (matrix + 0.5) / matrix.size
+
+
+def dither(alpha, area):
+    """Half see-through texels become fully there or fully gone; as many are there as the opacity
+    texture says. The game's temporal anti-aliasing blends the dots back into a soft fabric."""
+    steps = bayer(8)
+    rows, cols = alpha.shape
+    threshold = np.tile(steps, (rows // 8 + 1, cols // 8 + 1))[:rows, :cols]
+    return np.where(area, (alpha > threshold).astype(alpha.dtype), alpha)
 
 
 def soft_area(alpha):
@@ -7952,9 +7977,10 @@ def add_sheer(garment, objects, colors, lines, project, body=None):
     pattern, but only where there is something right behind it. Thin fabric that hangs free
     (a skirt) gets the game's see-through cloth (glass), which shows everywhere."""
     if thin_style(garment) != thin_style(garment, project):
-        lines.append(f"  Film is used instead of Soft: {soft_shader(project)[1]}")
+        lines.append(f"  Soft is made of fine dots, the game's soft shader cannot be used "
+                     f"({soft_shader(project)[1]})")
     if thin_style(garment, project) != "FILM":
-        return objects, []
+        return objects, []  # DITHER and the rest stay in the fabric's own texture
     flags = [np.zeros(len(obj.data.polygons), bool) for obj in objects]
     for color in colors:  # all colours share the mesh
         show_color(garment, color)
