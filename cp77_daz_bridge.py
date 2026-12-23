@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 22, 0),
+    "version": (5, 22, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -7782,6 +7782,8 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
                 elif style == "DITHER" and area.any():
                     alpha = dither(alpha, area)
                     no_mips = True  # smaller copies would blur the dots away
+                    lines.append(f"  {name}: see-through part as dots, {area.mean():.0%} of the "
+                                 f"texture, {alpha[area].mean():.0%} of its dots solid")
                 pixels[..., 3] = alpha
             if style == "FILM" and not thin:  # another colour is thin, this one is not
                 empty = np.zeros((64, 64, 4), dtype=np.float32)
