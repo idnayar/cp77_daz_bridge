@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 22, 1),
+    "version": (5, 23, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -81,7 +81,7 @@ DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
-    "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True,
+    "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "live": False,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -3265,12 +3265,62 @@ def picture_behind(socket):
     return None
 
 
+LOOK_NODE = "cp77_look"  # shows the chosen Look in the viewport; export reads past it
+
+
+def alpha_socket(shader):
+    """The socket that really holds the fabric's opacity: before the Look preview node."""
+    socket = shader.inputs["Alpha"]
+    if socket.links and socket.links[0].from_node.name == LOOK_NODE:
+        socket = socket.links[0].from_node.inputs[0]
+    return socket
+
+
+def preview_look(garment):
+    """Show in the viewport what the game will show for the chosen Look."""
+    style = (garment.cp77_thin_mode if garment.cp77_thin else "OFF") if hasattr(
+        garment, "cp77_thin") else "SOFT"
+    operation, value, method = {"OFF": ("MAXIMUM", 1.0, "DITHERED"),
+                                "CUTOUT": ("GREATER_THAN", 0.4, "DITHERED"),
+                                "FILM": ("MULTIPLY", 1.0, "BLENDED")}.get(style, ("MULTIPLY", 1.0, "DITHERED"))
+    materials = {m for obj in body_meshes(garment) for m in obj.data.materials if m}
+    for color in getattr(garment, "cp77_colors", ()):
+        materials |= {part.material for part in color.parts if part.material}
+    for material in materials:
+        shader = principled(material)
+        if not shader:
+            continue
+        tree, socket = material.node_tree, shader.inputs["Alpha"]
+        node = tree.nodes.get(LOOK_NODE)
+        if node is None:
+            if not socket.links and socket.default_value >= 0.999:
+                continue  # solid fabric: nothing to show
+            node = tree.nodes.new("ShaderNodeMath")
+            node.name = node.label = LOOK_NODE
+            node.location = (shader.location.x - 180, shader.location.y - 620)
+            if socket.links:
+                tree.links.new(socket.links[0].from_socket, node.inputs[0])
+            else:
+                node.inputs[0].default_value = socket.default_value
+            tree.links.new(node.outputs[0], socket)
+        node.operation, node.inputs[1].default_value = operation, value
+        if hasattr(material, "surface_render_method"):
+            material.surface_render_method = method
+        else:
+            material.blend_method = {"BLENDED": "BLEND"}.get(method, "HASHED")
+
+
+def look_changed(garment, _context):
+    if not QUIET:
+        preview_look(garment)
+
+
 def opacity_source(material):
     """(picture or None, strength) of the opacity; strength None when it is made with nodes."""
     shader = principled(material) if material else None
     if not shader:
         return None, None
-    socket, strength = shader.inputs["Alpha"], 1.0
+    socket, strength = alpha_socket(shader), 1.0
     if not socket.links:
         return None, float(socket.default_value)
     node = socket.links[0].from_node
@@ -3362,7 +3412,8 @@ def bake_socket(material, objects, channel, size):
             tree.links.new(shader.outputs[0], output.inputs["Surface"])
         else:
             light = tree.nodes.new("ShaderNodeEmission")
-            tree.links.new(shader.inputs[SOCKETS[channel]].links[0].from_socket, light.inputs[0])
+            source = alpha_socket(shader) if channel == "Opacity" else shader.inputs[SOCKETS[channel]]
+            tree.links.new(source.links[0].from_socket, light.inputs[0])
             tree.links.new(light.outputs[0], output.inputs["Surface"])
         for obj in objects:
             part = bpy.data.objects.new("cp77_bake", obj.data.copy())
@@ -6870,6 +6921,8 @@ def show_color(garment, color):
         part = part_of(color, slot_of(obj))
         if part:
             wear(obj, part.material)
+    if not QUIET:
+        preview_look(garment)
 
 
 def change_color(garment, _context):
@@ -9597,7 +9650,7 @@ def install_mod(project, packed):
     return now
 
 
-def open_item(item, fix, body, key, options, shapes=None):
+def open_item(item, fix, body, key, options, shapes=None, quick=False):
     """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
     turn = facing_turn(cyberpunk_joints(body))
     skin, tris = body_geometry(body)
@@ -9612,6 +9665,9 @@ def open_item(item, fix, body, key, options, shapes=None):
     if hasattr(garment, "cp77_title"):
         garment.cp77_title = friendly_title(garment["cp77_daz_label"], garment)
     garment["cp77_body_key"] = key
+    preview_look(garment)
+    if quick:  # live preview: the pose test takes too long
+        return garment, [f"  {info['parts']} submeshes, {info['after']} vertices"]
     before, after, _moved = pose_test(
         body_meshes(garment), body, options["repair"] and options["auto_fit"], options["loosen"])
     lines = [f"  {info['parts']} submeshes, {info['after']} vertices"
@@ -9900,6 +9956,7 @@ def open_job(job):
             lines.append(f"  with its loose parts: {', '.join(joined[item['label']])}")
         try:
             garment, notes = open_item(item, fix, body, key, options, shapes)
+            garment["cp77_job"], garment["cp77_job_item"] = str(job), item["label"]
             garments.append(garment)
             lines += notes
         except Exception as error:  # one failure does not stop the others
@@ -9917,6 +9974,84 @@ def open_job(job):
             settings.garment = garments[-1]
     keep_recent(config["jobs"])
     return garments, body, lines, failed
+
+
+# Settings that change how clothing is fitted; with Live preview on, the chosen garment is built
+# again from what DAZ Studio sent whenever one of them changes.
+LIVE_KEYS = ("auto_fit", "push", "gap", "hollows", "shape", "split", "budget", "weights",
+             "weight_smooth", "repair")
+LIVE = {"busy": False}
+
+
+def schedule_live():
+    """Rebuild a moment after the last change, so dragging a slider builds once."""
+    if bpy.app.timers.is_registered(live_rebuild):
+        bpy.app.timers.unregister(live_rebuild)
+    bpy.app.timers.register(live_rebuild, first_interval=0.7)
+
+
+def live_rebuild():
+    settings = bpy.context.scene.cp77_bridge
+    garment = settings.garment
+    if LIVE["busy"] or not settings.live or not garment or not garment.get("cp77_job"):
+        return None
+    LIVE["busy"] = True
+    try:
+        rebuild_garment(garment, settings)
+    except Exception as error:  # a failed preview must not break Blender
+        print(f"[CP77] Live preview failed: {error}", flush=True)
+        traceback.print_exc()
+    finally:
+        LIVE["busy"] = False
+    return None
+
+
+def rebuild_garment(old, settings):
+    """Build one garment again from its DAZ job with the current settings, keeping its names,
+    colours and Look. Hand edits on it are lost: that is what Live preview is for."""
+    job = Path(old["cp77_job"])
+    config = read_config()
+    data = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+    items, _joined = join_parts(data["items"])
+    item = next((i for i in items if i["label"] == old["cp77_job_item"]), None)
+    if item is None:
+        raise ValueError(f"{old['cp77_job_item']} is no longer in {job}")
+    key = old.get("cp77_body_key") or next(iter(config["bodies"]), "")
+    profile, options = body_profile(config, key), options_of(config)
+    if options["auto_fit"]:
+        fix, _note, shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
+                                              profile.get("roots", ()))
+    else:
+        fix, shapes = (lambda co: co), None
+    body = settings.body or body_of(profile)
+    new, _lines = open_item(item, fix, body, key, options, shapes, quick=True)
+    for name in ("cp77_job", "cp77_job_item", "cp77_daz_label", "cp77_item", "cp77_name_turn"):
+        if name in old:
+            new[name] = old[name]
+    for name in garment_props():
+        if name != "cp77_colors" and hasattr(old, name):
+            try:
+                setattr(new, name, getattr(old, name))
+            except (TypeError, AttributeError, ValueError):
+                pass
+    if len(getattr(old, "cp77_colors", ())) > 1:
+        copy_colors(old, new)
+    preview_look(new)
+    for obj in list(old.all_objects):
+        data_block = obj.data
+        bpy.data.objects.remove(obj)
+        if data_block is not None and data_block.users == 0:
+            if isinstance(data_block, bpy.types.Mesh):
+                bpy.data.meshes.remove(data_block)
+            elif isinstance(data_block, bpy.types.Armature):
+                bpy.data.armatures.remove(data_block)
+    for child in list(old.children_recursive):
+        bpy.data.collections.remove(child)
+    title, name = getattr(new, "cp77_title", ""), old.name
+    bpy.data.collections.remove(old)
+    new.name = name
+    settings.garment = new
+    print(f"[CP77] Live preview: {title or new.name} built again", flush=True)
 
 
 def write_report(folder, lines, done, failed):
@@ -11297,6 +11432,11 @@ def saved_props():
             name="Find colours in DAZ",
             description="Add the other colours of the clothing, from the material presets in the "
                         "DAZ library"),
+        "live": BoolProperty(
+            name="Live preview",
+            description="Show changes of the fit settings (Auto fit, Out of skin, gap, hollows and "
+                        "the rest) right away: the chosen garment is built again from what DAZ "
+                        "Studio sent. Hand edits on it are lost, so turn this off before editing"),
         "match_colors": BoolProperty(
             name="Matching colours only",
             description="For clothing of one set (the same product name, such as a top and pants), "
@@ -11409,6 +11549,16 @@ def saved_props():
         store({"line_name": known})
     made["line_name"].keywords["update"] = new_line_name
     made["mod_name"].keywords["update"] = new_mod_name
+
+    def watching(name, saving):
+        def update(settings, context):
+            saving(settings, context)
+            if not _loading and (name == "live" or settings.live):
+                schedule_live()
+        return update
+    for name in (*LIVE_KEYS, "live"):
+        if name in made:
+            made[name].keywords["update"] = watching(name, made[name].keywords["update"])
     return made
 
 
@@ -12581,6 +12731,8 @@ def draw_clothes(layout, s, _context):
     row.prop(s, "auto_fit")
     row.prop(s, "push", text="Out of skin")
     row = layout.row(align=True)
+    row.prop(s, "live", icon="PLAY" if not s.live else "PAUSE")
+    row = layout.row(align=True)
     row.operator("cp77bridge.open_project", icon="FILE_FOLDER")
     if not garments and (config_folder() / "autosave.blend").is_file():
         row.operator("cp77bridge.open_project", text="Recover", icon="RECOVER_LAST").recover = True
@@ -12843,11 +12995,11 @@ def garment_props():
         "cp77_colors": CollectionProperty(type=CP77Color),
         "cp77_color": IntProperty(update=change_color),
         "cp77_thin": BoolProperty(
-            name="See-through", default=True,
+            name="See-through", default=True, update=look_changed,
             description="Keep half see-through fabric, such as lace and net, see-through in the "
                         "game. Off: thin fabric becomes solid, only real holes stay"),
         "cp77_thin_mode": EnumProperty(
-            name="Look", description="How see-through fabric is made", items=[
+            name="Look", description="How see-through fabric is made", update=look_changed, items=[
                 ("SOFT", "Soft", "As in Blender: the fabric fades as much as its opacity texture says"),
                 ("CUTOUT", "Cutout", "Sharp: more than about 40% opaque becomes solid, the rest a hole. "
                                      "For lace with a clear pattern"),
