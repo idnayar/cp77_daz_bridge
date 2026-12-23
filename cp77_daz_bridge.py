@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 23, 0),
+    "version": (5, 24, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -78,7 +78,7 @@ REPORT = "CP77 Report"
 
 # Settings used while converting. Everything in this table is remembered between sessions.
 DEFAULTS = {
-    "budget": 16000, "split": True, "push": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
+    "budget": 16000, "split": True, "push": True, "hug": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "live": False,
@@ -2695,6 +2695,12 @@ def convert_garments(objects, body_collection, settings):
         moved = SmallParts(co, tris).keep(moved)
         move_garment(parts_made, parts, moved - co)
         co = moved
+    if settings.get("hug", True) and is_tight(objects[0].name) and not any(
+            o.type == "MESH" and o.data.get("cp77_dforce") for o in objects):
+        hugged = tighten(co, tris, body, settings["gap"], np.ones(len(co), dtype=bool))
+        hugged = SmallParts(co, tris).keep(hugged, body, settings["gap"])
+        move_garment(parts_made, parts, hugged - co)
+        co = hugged
     left = 0
     if settings["push"]:  # only points inside the skin move, so also without Auto fit
         pushed, left = push_out(co, tris, body, settings["gap"])
@@ -2858,6 +2864,29 @@ def loosen(co, tris, body, amount, mask):
     near *= mask[first]
     # Neighbours move together, so the fabric does not crease.
     shift = smooth(normal * (amount * near)[:, None], edges, 3)
+    shift[~mask[first]] = 0
+    return (start + shift)[inverse]
+
+
+def tighten(co, tris, body, gap, mask, reach=0.035):
+    """Fabric that floats a little off the skin moves onto it, keeping 'gap'. Layers stay apart:
+    every vertex moves as far as the layer nearest the skin around it needs to. Fabric that hangs
+    well away from the body (bows, a skirt, more than twice 'reach') stays where it is."""
+    first, inverse = weld(co)
+    start, edges = co[first], unique_edges(inverse[tris])
+    distance, _hit, normal = body.signed(start)
+    tree = KDTree(len(start))
+    for index, point in enumerate(start):
+        tree.insert(point, index)
+    tree.balance()
+    nearest = distance.copy()  # the closest layer within 6 mm
+    for index, point in enumerate(start):
+        for _co, other, _gap in tree.find_range(point, 0.006):
+            if np.dot(normal[index], normal[other]) > 0.5 and distance[other] < nearest[index]:
+                nearest[index] = distance[other]
+    reachable = np.clip(2 - distance / reach, 0, 1)
+    pull = np.clip(nearest - gap, 0, None) * reachable * mask[first]
+    shift = smooth(-normal * pull[:, None], edges, 3)
     shift[~mask[first]] = 0
     return (start + shift)[inverse]
 
@@ -9978,7 +10007,7 @@ def open_job(job):
 
 # Settings that change how clothing is fitted; with Live preview on, the chosen garment is built
 # again from what DAZ Studio sent whenever one of them changes.
-LIVE_KEYS = ("auto_fit", "push", "gap", "hollows", "shape", "split", "budget", "weights",
+LIVE_KEYS = ("auto_fit", "push", "hug", "gap", "hollows", "shape", "split", "budget", "weights",
              "weight_smooth", "repair")
 LIVE = {"busy": False}
 
@@ -11481,6 +11510,11 @@ def saved_props():
                         "The rest keeps its shape"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "hug": BoolProperty(
+            name="Hug the skin",
+            description="Underwear, stockings and other tight clothing that floats off the skin is "
+                        "pulled onto it (keeping the gap), so a thong does not hang loose between "
+                        "the legs. Layers of the fabric stay apart; bows and loose parts stay"),
         "auto_fit": BoolProperty(
             name="Auto fit",
             description=("Fit clothing to V's body in Blender, span hollows and loosen it for "
@@ -12496,6 +12530,31 @@ class CP77_OT_bridge_name_ideas(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CP77_OT_bridge_tighten(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.tighten"
+    bl_label = "Tighten"
+    bl_description = ("Pull fabric that floats a little off V's skin onto it, keeping the gap: a thong or "
+                      "panties that hang loose between the legs. Fabric far from the body stays. "
+                      "With 'Selected only' (Weights) only the selected vertices move. Ctrl+Z to undo")
+
+    def work(self, _context, settings):
+        source = settings.need_body()
+        _collection, objects = settings.active_garment()
+        settings.pose = "rest"
+        bpy.context.view_layer.update()
+        co, tris, parts = pack(objects)
+        mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
+        body = Surface(*body_geometry(source))
+        gap = read_config()["settings"].get("gap", DEFAULTS["gap"])
+        moved = tighten(co, tris, body, gap, mask)
+        moved, _left = push_out(moved, tris, body, gap)
+        moved = SmallParts(co, tris).keep(moved)
+        size = np.linalg.norm(moved - co, axis=1)
+        move_garment(objects, parts, moved - co)
+        return (f"{int((size > 0.0005).sum())} vertices moved up to {size.max() * 1000:.1f} mm "
+                f"towards the skin.")
+
+
 class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.loosen"
     bl_label = "Loosen"
@@ -12803,6 +12862,7 @@ def draw_motion(layout, s, _context):
     row.operator("cp77bridge.pose", text="Test").repair = False
     row.operator("cp77bridge.pose", text="Test and fix", depress=True).repair = True
     row = layout.row(align=True)
+    row.operator("cp77bridge.tighten", icon="FULLSCREEN_EXIT")
     row.operator("cp77bridge.loosen", icon="FULLSCREEN_ENTER")
     row.prop(s, "loosen_by", text="")
     layout.operator("cp77bridge.hollows", icon="MOD_SMOOTH")
@@ -12829,7 +12889,7 @@ def draw_cloth(layout, s, _context):
 
 def draw_conversion(layout, s, _context):
     hint(layout, "Used when clothing is opened.")
-    fields(layout, s, "body", "auto_fit", "shape", "budget", "split", "push", "gap", "hollows", "repair",
+    fields(layout, s, "body", "auto_fit", "shape", "budget", "split", "push", "hug", "gap", "hollows", "repair",
            "loosen")
     layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
