@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 24, 0),
+    "version": (5, 24, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4240,7 +4240,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 // blowup check. Works in DAZ Studio 4.x and 6.x.
 (function () {
     var TITLE = "CP77 dForce Helper";
-    var VERSION = "1.3";
+    var VERSION = "1.4";
     var SKIP = /eyelash|eyebrow|brows|tear|mouth|eyes|genital|anatom|graft|hair|scalp|beard/i;
     var GRAFT = /genital|anatom|graft|nipple/i;
     var NOISY = /eyelash|lashes|eyebrow|brows|tear|eye moisture|eyes$/i;
@@ -4324,6 +4324,16 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         Off: "No dForce motion; when every part of an item is Off it is left out of the simulation."
     };
 
+    // Body areas for "Move only this area" and "Keep this area still".
+    var AREAS = [
+        ["Breasts", "Bra cups and the fabric over the breasts."],
+        ["Glutes", "The fabric over the glutes."],
+        ["Front", "Everything on the front of the body."],
+        ["Back", "Everything on the back of the body: back bands, hooks, the back of a skirt."],
+        ["Shoulders and straps", "Everything above the chest: shoulder straps, halter and neck ties."],
+        ["Hanging parts", "Fabric more than 1.5 cm off the skin: skirt hems, frills, loose ends."]
+    ];
+
     var QUALITY = [
         ["Fast preview", {stabilize: 0.3, fps: 1, collisionMode: "good", collisionIterations: 1}],
         ["Safe (recommended)", {stabilize: 0.6, fps: 1, collisionMode: "best", collisionIterations: 2}],
@@ -4336,7 +4346,8 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     var aItems = [];  // {node, obj, geom, figure, label, hasDForce, checked, layer, manualLayer, mats, row, stats, sug...}
     var aRows = [];   // {item, mat} mat == null for an item row
     var oGrids = {};  // figure elementID -> grid of its vertices for skin distances
-    var wDlg, wList, wLog, wFabric, wDefault, wQuality, wTop, wSoft, wFrames, wLength, aChecks = {};
+    var oBodies = {}; // figure elementID -> the unposed body for body areas
+    var wDlg, wList, wLog, wFabric, wDefault, wQuality, wTop, wSoft, wFrames, wLength, wArea, aChecks = {};
 
     // ------------------------------------------------------------------ helpers
     var aEarly = []; // lines logged before the dialog exists
@@ -4614,6 +4625,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         var i, j, oNode, oObject, oFigure, oGeom, oItem, nFigures = 0;
         aItems = [];
         oGrids = {};
+        oBodies = {};
         for (i = 0; i < Scene.getNumNodes(); i++) {
             oNode = Scene.getNode(i);
             if (oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() && meshOf(oNode)) {
@@ -4866,6 +4878,127 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         s.topTight = nTopCount ? nTopTight / nTopCount : 0;
         s.tight = nAll ? nAllTight / nAll : 0;
         return true;
+    }
+
+    // ------------------------------------------------------------------ body areas
+    // Areas are worked out on the unposed, unmorphed body and clothing, so pose and morphs do not matter.
+    // AREAS BEGIN
+    // The unposed body in 1 cm slices: the front and back of its center line and of the whole slice.
+    function bodyShape(aX, aY, aZ) {
+        var i, b, sKey, n = aY.length, nTop = -1e9, nLow = 1e9;
+        var o = {front: {}, back: {}, allFront: {}, allBack: {}, cells: {}, p: {x: aX, y: aY, z: aZ}};
+        for (i = 0; i < n; i++) {
+            nTop = Math.max(nTop, aY[i]);
+            nLow = Math.min(nLow, aY[i]);
+        }
+        for (i = 0; i < n; i++) {
+            b = Math.floor(aY[i]);
+            o.allFront[b] = o.allFront[b] === undefined ? aZ[i] : Math.max(o.allFront[b], aZ[i]);
+            o.allBack[b] = o.allBack[b] === undefined ? aZ[i] : Math.min(o.allBack[b], aZ[i]);
+        }
+        for (i = 0; i < n; i++) {
+            b = Math.floor(aY[i]);
+            if (Math.abs(aX[i]) < 2) { // the center line: breastbone in front, spine and cleft behind
+                if (aZ[i] > (o.allFront[b] + o.allBack[b]) / 2) {
+                    o.front[b] = o.front[b] === undefined ? aZ[i] : Math.max(o.front[b], aZ[i]);
+                } else {
+                    o.back[b] = o.back[b] === undefined ? aZ[i] : Math.min(o.back[b], aZ[i]);
+                }
+            }
+            sKey = Math.floor(aX[i] / 2) + "," + Math.floor(aY[i] / 2) + "," + Math.floor(aZ[i] / 2);
+            if (!o.cells[sKey]) {
+                o.cells[sKey] = [];
+            }
+            o.cells[sKey].push(i);
+        }
+        o.low = nLow;
+        o.h = nTop - nLow;
+        // breast tips: the frontmost point on each side at chest height
+        o.tips = [null, null];
+        for (i = 0; i < n; i++) {
+            b = (aY[i] - nLow) / o.h;
+            if (b > 0.66 && b < 0.82 && Math.abs(aX[i]) > 3 && Math.abs(aX[i]) < 0.11 * o.h) {
+                sKey = aX[i] > 0 ? 0 : 1;
+                if (!o.tips[sKey] || aZ[i] > o.tips[sKey].z) {
+                    o.tips[sKey] = {x: aX[i], y: aY[i], z: aZ[i]};
+                }
+            }
+        }
+        return o;
+    }
+
+    // The value of the nearest slice that has one, within 5 cm.
+    function sliceOf(oTable, y) {
+        var k, b = Math.floor(y);
+        for (k = 0; k <= 5; k++) {
+            if (oTable[b - k] !== undefined) {
+                return oTable[b - k];
+            }
+            if (oTable[b + k] !== undefined) {
+                return oTable[b + k];
+            }
+        }
+        return undefined;
+    }
+
+    // Is this unposed clothing point in body area nArea (an index into AREAS)?
+    function inArea(o, nArea, x, y, z, fDistance) {
+        var t = (y - o.low) / o.h, nFront, nBack, oTip, nDx, nDy;
+        if (nArea === 0) { // breasts: an oval around each breast tip, on the front
+            oTip = o.tips[x > 0 ? 0 : 1];
+            if (!oTip) {
+                return false;
+            }
+            nDx = (x - oTip.x) / (Math.abs(x) > Math.abs(oTip.x) ? 0.05 * o.h : Math.abs(oTip.x) + 1);
+            nDy = (y - oTip.y) / (y > oTip.y ? 0.06 * o.h : 0.04 * o.h);
+            return nDx * nDx + nDy * nDy <= 1 && z > oTip.z - 0.05 * o.h;
+        }
+        if (nArea === 1) { // glutes: behind the cleft at hip height
+            nBack = sliceOf(o.back, y);
+            return t > 0.42 && t < 0.58 && Math.abs(x) < 0.12 * o.h && nBack !== undefined && z < nBack - 1;
+        }
+        if (nArea === 2 || nArea === 3) {
+            nFront = sliceOf(o.front, y);
+            nBack = sliceOf(o.back, y);
+            if (nFront === undefined || Math.floor(y) < o.low + 0.45 * o.h && o.front[Math.floor(y)] === undefined) {
+                nFront = sliceOf(o.allFront, y); // legs: the whole slice
+                nBack = sliceOf(o.allBack, y);
+            }
+            if (nFront === undefined) {
+                return false;
+            }
+            return nArea === 2 ? z > (nFront + nBack) / 2 : z <= (nFront + nBack) / 2;
+        }
+        if (nArea === 4) { // above the chest: shoulder straps, halter ties
+            return t >= 0.815;
+        }
+        return fDistance(o, x, y, z) > 1.5; // hanging off the skin
+    }
+    // AREAS END
+
+    function restBody(oFigure) {
+        var i, oV, oGeom, aX = [], aY = [], aZ = [];
+        if (oBodies[oFigure.elementID] === undefined) {
+            oGeom = meshOf(oFigure) ? meshOf(oFigure).getCurrentShape().getGeometry() : null;
+            for (i = 0; oGeom && i < oGeom.getNumVertices(); i++) {
+                oV = oGeom.getVertex(i);
+                aX.push(oV.x);
+                aY.push(oV.y);
+                aZ.push(oV.z);
+            }
+            oBodies[oFigure.elementID] = aX.length ? bodyShape(aX, aY, aZ) : null;
+        }
+        return oBodies[oFigure.elementID];
+    }
+
+    function areaVertices(oItem, nArea) {
+        var j, s = stats(oItem), o = restBody(oItem.figure), aOut = [];
+        for (j = 0; o && j < s.n; j++) {
+            if (inArea(o, nArea, s.x[j], s.y[j], s.z[j], skinDistance)) {
+                aOut.push(j);
+            }
+        }
+        return aOut;
     }
 
     // ------------------------------------------------------------------ suggestions
@@ -5619,6 +5752,184 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         acceptUndo("CP77 dForce pins");
     }
 
+    // ------------------------------------------------------------------ pins by body area
+    function areaTargets() {
+        var aChosen = selectedItems();
+        if (!aChosen.length) {
+            aChosen = chosenItems();
+        }
+        if (!aChosen.length) {
+            log("Tick a clothing item in the list (or pick one) first.");
+        }
+        return aChosen;
+    }
+
+    function areaName() {
+        return AREAS[wArea.currentItem][0].toLowerCase();
+    }
+
+    function resetMap(oItem) {
+        var j, oMap = influenceMap(oItem, true);
+        if (!oMap) {
+            return false;
+        }
+        if (fn(oMap, "beginEdit")) {
+            oMap.beginEdit();
+        }
+        for (j = 0; j < oMap.getNumWeights(); j++) {
+            oMap.setFloatWeight(j, 1);
+        }
+        if (fn(oMap, "finishEdit")) {
+            oMap.finishEdit();
+        }
+        return true;
+    }
+
+    // Surfaces set to Pinned or Off stay still even inside a free area: say so, but respect the choice.
+    function stillSurfaces(oItem, aVerts) {
+        var i, j, sMode, oSet = {}, s = stats(oItem), aStill = [];
+        for (i = 0; i < aVerts.length; i++) {
+            oSet[aVerts[i]] = true;
+        }
+        for (j = 0; j < oItem.mats.length; j++) {
+            sMode = modeOf(oItem.mats[j]);
+            if (sMode !== "Pinned" && sMode !== "Off") {
+                continue;
+            }
+            for (i = 0; i < s.mats[j].facets.length; i++) {
+                if (oSet[s.f[4 * s.mats[j].facets[i]]]) {
+                    aStill.push(oItem.mats[j].name + " (" + sMode + ")");
+                    break;
+                }
+            }
+        }
+        if (aStill.length) {
+            log("  These surfaces stay still anyway: " + aStill.join(", ") + ". Set them to Cloth or Stiff in " +
+                "the list if they should move, then Apply.");
+        }
+    }
+
+    // Only the area moves with dForce; the rest of the item follows the body.
+    function moveOnlyArea() {
+        var i, j, oItem, aVerts, oSet, aRest, aFailed = [], aChosen;
+        syncChecks();
+        aChosen = areaTargets();
+        beginUndo();
+        for (i = 0; i < aChosen.length; i++) {
+            oItem = aChosen[i];
+            aVerts = areaVertices(oItem, wArea.currentItem);
+            if (!aVerts.length) {
+                log(oItem.node.getLabel() + ": has no " + areaName() + " area, left as it was.");
+                continue;
+            }
+            if (!dforceOf(oItem.obj)) {
+                addDForce([oItem.node]);
+            }
+            oSet = {};
+            aRest = [];
+            for (j = 0; j < aVerts.length; j++) {
+                oSet[aVerts[j]] = true;
+            }
+            for (j = 0; j < stats(oItem).n; j++) {
+                if (!oSet[j]) {
+                    aRest.push(j);
+                }
+            }
+            if (!resetMap(oItem) || (aRest.length && !writeWeights(oItem, aRest, 0))) {
+                aFailed.push(oItem.node.getLabel());
+                continue;
+            }
+            log(oItem.node.getLabel() + ": only the " + areaName() + " area moves (" + aVerts.length +
+                " vertices), the rest follows the body.");
+            stillSurfaces(oItem, aVerts);
+        }
+        acceptUndo("CP77 dForce pins");
+        if (aFailed.length) {
+            mapHelp(aFailed);
+        }
+    }
+
+    function keepAreaStill() {
+        var i, oItem, aVerts, aFailed = [], aChosen;
+        syncChecks();
+        aChosen = areaTargets();
+        beginUndo();
+        for (i = 0; i < aChosen.length; i++) {
+            oItem = aChosen[i];
+            aVerts = areaVertices(oItem, wArea.currentItem);
+            if (!aVerts.length) {
+                log(oItem.node.getLabel() + ": has no " + areaName() + " area, left as it was.");
+                continue;
+            }
+            if (!dforceOf(oItem.obj)) {
+                addDForce([oItem.node]);
+            }
+            if (writeWeights(oItem, aVerts, 0)) {
+                log(oItem.node.getLabel() + ": the " + areaName() + " area follows the body (" + aVerts.length +
+                    " vertices).");
+            } else {
+                aFailed.push(oItem.node.getLabel());
+            }
+        }
+        acceptUndo("CP77 dForce pins");
+        if (aFailed.length) {
+            mapHelp(aFailed);
+        }
+    }
+
+    // Selects the area's polygons so it can be checked in the viewport and fixed with the Geometry Editor.
+    function selectArea() {
+        var i, j, k, f, nCount, bAll, oItem, oGeom, aVerts, oSet, s, oMgr, nShown = 0, aChosen = areaTargets();
+        for (i = 0; i < aChosen.length; i++) {
+            oItem = aChosen[i];
+            oGeom = oItem.geom;
+            if (!fn(oGeom, "selectFacet")) {
+                log("This DAZ Studio cannot select polygons from a script. Use Move only / Keep still directly.");
+                return;
+            }
+            aVerts = areaVertices(oItem, wArea.currentItem);
+            oSet = {};
+            for (j = 0; j < aVerts.length; j++) {
+                oSet[aVerts[j]] = true;
+            }
+            if (fn(oGeom, "deselectAllFacets")) {
+                oGeom.deselectAllFacets();
+            }
+            s = stats(oItem);
+            for (f = 0; f < s.nFacets; f++) {
+                nCount = s.f[4 * f + 3] >= 0 ? 4 : 3;
+                bAll = true;
+                for (k = 0; k < nCount && bAll; k++) {
+                    bAll = oSet[s.f[4 * f + k]] === true;
+                }
+                if (bAll) {
+                    oGeom.selectFacet(f, true);
+                    nShown++;
+                }
+            }
+        }
+        if (!aChosen.length) {
+            return;
+        }
+        Scene.selectAllNodes(false);
+        for (i = 0; i < aChosen.length; i++) {
+            aChosen[i].node.select(true);
+        }
+        try {
+            oMgr = MainWindow.getViewportMgr();
+            for (i = 0; i < oMgr.getNumTools(); i++) {
+                if (oMgr.getTool(i).inherits("DzGeometryEditorTool")) {
+                    oMgr.setActiveTool(oMgr.getTool(i));
+                    break;
+                }
+            }
+        } catch (e) {
+            log("Choose the Geometry Editor tool to see the selection.");
+        }
+        log("Selected the " + areaName() + " (" + nShown + " polygons). Add or remove polygons with the Geometry " +
+            "Editor if needed, then press Pin selection or Free selection.");
+    }
+
     function mapHelp(aNames) {
         log("Could not make an influence map for: " + aNames.join(", ") + ". Do this once: select the item, " +
             "Create > New dForce Modifier Weight Node, then in Tool Settings > Node Weight Map Brush > " +
@@ -6023,6 +6334,7 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         oSettings.setIntValue("fabric", wDefault.currentItem);
         oSettings.setFloatValue("top", wTop.value);
         oSettings.setIntValue("soft", wSoft.currentItem);
+        oSettings.setIntValue("area", wArea.currentItem);
         oSettings.setIntValue("frames", wFrames.currentItem);
         oSettings.setIntValue("length", wLength.value);
     }
@@ -6141,31 +6453,42 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 
         // ---- pins inside a surface
         wBox = new DzGroupBox(wDlg);
-        wBox.title = "Pin parts of a mesh";
+        wBox.title = "Move only part of a mesh";
         wGrid = new DzGridLayout(wBox);
-        wGrid.addWidget(label(wBox, "Select polygons on the clothing with the Geometry Editor tool, then " +
-            "pin them (they follow the body) or free them again.", "hint"), 0, 0, 1, 5);
+        wGrid.addWidget(label(wBox, "Pick a body area: only that part moves and the rest follows the body, or keep " +
+            "just that part still. Uses the picked items, or all ticked items. For your own shape, select " +
+            "polygons with the Geometry Editor tool and use Pin / Free selection.", "hint"), 0, 0, 1, 5);
+        wArea = combo(wBox, firstColumn(AREAS), oSettings.getIntValue("area", 0),
+            "The body area, found on the unposed body, so it works in any pose.");
+        wGrid.addWidget(wArea, 1, 0, 1, 2);
+        wGrid.addWidget(button(wBox, "Move only this", "Only this area moves with dForce, everything else on " +
+            "the item follows the body. Example: Breasts on a bra keeps the back band and straps still.",
+            moveOnlyArea), 1, 2);
+        wGrid.addWidget(button(wBox, "Keep this still", "This area follows the body, the rest keeps its pins.",
+            keepAreaStill), 1, 3);
+        wGrid.addWidget(button(wBox, "Show", "Selects the area so you can see it in the viewport (Geometry " +
+            "Editor) and add or remove polygons before Pin / Free selection.", selectArea), 1, 4);
         wGrid.addWidget(button(wBox, "Pin selection", "Selected polygons follow the body.", function () {
             pinSelection(0);
-        }), 1, 0);
+        }), 2, 0);
         wGrid.addWidget(button(wBox, "Free selection", "Selected polygons move with dForce again.", function () {
             pinSelection(1);
-        }), 1, 1);
-        wGrid.addWidget(label(wBox, "Soft edge"), 1, 2);
+        }), 2, 1);
+        wGrid.addWidget(label(wBox, "Soft edge"), 2, 2);
         wSoft = combo(wBox, ["None", "1 ring", "2 rings", "3 rings"], oSettings.getIntValue("soft", 2),
             "Polygons around the pinned area fade from pinned to free, so there is no hard crease.");
-        wGrid.addWidget(wSoft, 1, 3);
+        wGrid.addWidget(wSoft, 2, 3);
         wGrid.addWidget(button(wBox, "Clear pins", "Free every vertex of the picked (or ticked) items.",
-            clearPins), 1, 4);
-        wGrid.addWidget(label(wBox, "Top edge (cm)"), 2, 0);
+            clearPins), 2, 4);
+        wGrid.addWidget(label(wBox, "Top edge (cm)"), 3, 0);
         wTop = new DzFloatSlider(wBox);
         wTop.min = 0.5;
         wTop.max = 20;
         wTop.value = oSettings.getFloatValue("top", 3);
         wTop.toolTip = "How far down from the top edge to pin.";
-        wGrid.addWidget(wTop, 2, 1, 1, 3);
+        wGrid.addWidget(wTop, 3, 1, 1, 3);
         wGrid.addWidget(button(wBox, "Pin top edge", "Pins the waistband of skirts and pants, or the top " +
-            "of tube tops, so they do not slide down. Uses the picked items, or all ticked items.", pinTop), 2, 4);
+            "of tube tops, so they do not slide down. Uses the picked items, or all ticked items.", pinTop), 3, 4);
         wDlg.addWidget(wBox);
 
         // ---- speed and safety
