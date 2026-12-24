@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 5, 2),
+    "version": (6, 6, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2671,7 +2671,7 @@ class SmallParts:
         # Closed, not wrapped around the body: a carved piece, not fabric. It may bend a little
         # with the body, but must not stretch where the body changes shape under it.
         solid = ~self.rigid & ~open_part & (long < self.SOLID) & (area < 0.2 * long)
-        self.solid = int(solid.sum())
+        self.solid, self.carved = int(solid.sum()), solid
         self.mine = np.flatnonzero((self.rigid | cord | solid)[self.part])
         if not len(self.mine):
             return
@@ -2741,15 +2741,16 @@ class SmallParts:
                               for k in range(cells.shape[1])], axis=1) / total
         return (cells[self.reach[0]] * self.reach[1][..., None]).sum(1)
 
-    def links(self):
-        """The vertices of every rigid part."""
-        here = self.mine[self.rigid[self.part[self.mine]]]
+    def links(self, carved=False):
+        """The vertices of every rigid part (carved: also every solid ornament)."""
+        whole = self.rigid | self.carved if carved else self.rigid
+        here = self.mine[whole[self.part[self.mine]]]
         order = here[np.argsort(self.part[here], kind="stable")]
         return np.split(order, np.flatnonzero(np.diff(self.part[order])) + 1) if len(order) else []
 
-    def stiff(self, place):
+    def stiff(self, place, carved=False):
         """Put the links back in shape: each one is only moved and turned."""
-        for link in self.links():
+        for link in self.links(carved):
             old, new = self.start[link], place[link]
             middle, now = old.mean(0), new.mean(0)
             u, size, v = np.linalg.svd((old - middle).T @ (new - now))
@@ -2760,13 +2761,14 @@ class SmallParts:
             place[link] = (old - middle) @ turn + now
         return place
 
-    def keep(self, moved, body=None, gap=0.0):
-        """Correct a change of shape. body: lift the parts that ended up below gap."""
+    def keep(self, moved, body=None, gap=0.0, carved=False):
+        """Correct a change of shape. body: lift the parts that ended up below gap.
+        carved: solid ornaments (bones, horns) also move as one piece instead of bending."""
         if not len(self.mine):
             return moved
         place = moved[self.first].copy()
         place[self.mine] = self.start[self.mine] + self.spread((place - self.start)[self.mine])
-        place = self.stiff(place)
+        place = self.stiff(place, carved)
         for _ in range(3 if body else 0):
             away, _hit, outward = body.signed(place[self.mine])
             short = np.clip(gap - away, 0, 0.02)
@@ -2778,7 +2780,7 @@ class SmallParts:
             np.maximum.at(wide, self.a, need[self.b] * np.minimum(1, 1.6 * self.share))
             lift = self.spread(outward * wide[self.cell][:, None], 3)
             place[self.mine] += lift
-            place = self.stiff(place)
+            place = self.stiff(place, carved)
         result = moved.copy()
         touched = np.zeros(len(self.start), bool)
         touched[self.mine] = True
@@ -3818,13 +3820,48 @@ def opacity_of(obj):
     return found
 
 
+SUPPORT_NEAR, SUPPORT_FAR = 0.012, 0.03  # metres from the skin: pressed fully, not at all
+HARD_WORDS = re.compile(r"bone|skelet|skull|rib\b|ribs|spine|claw|horn|tusk|fang|armou?r|metal|chrome|steel|"
+                        r"gold\b|silver|plastic|resin|crystal|glass|stone|ceramic|carved", re.I)
+
+
+def hard_share(co, tris, objects):
+    """Part of the garment, 0 to 1, made of closed carved pieces rather than cloth, and whether
+    its names say it is hard (bones, horns, armour, metal)."""
+    first, inverse = weld(co)
+    start = co[first]
+    faces = proper(inverse[tris])
+    if not len(faces):
+        return 0.0, False
+    names, part = np.unique(connected(len(first), unique_edges(faces)), return_inverse=True)
+    part = part.reshape(-1)
+    low, high = np.full((len(names), 3), np.inf), np.full((len(names), 3), -np.inf)
+    np.minimum.at(low, part, start)
+    np.maximum.at(high, part, start)
+    long = np.linalg.norm(high - low, axis=1)
+    a, b, c = (start[faces[:, k]] for k in range(3))
+    area = np.bincount(part[faces[:, 0]], np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2,
+                       minlength=len(names))
+    edge = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    width = np.int64(len(start)) + 1
+    key, uses = np.unique(edge[:, 0].astype(np.int64) * width + edge[:, 1], return_counts=True)
+    open_part = np.zeros(len(names), bool)
+    open_part[part[(key[uses == 1] // width).astype(np.int64)]] = True
+    carved = ~open_part & (area < 0.2 * np.maximum(long, 1e-6))  # any size: a whole rib cage too
+    words = " ".join([o.name for o in objects] + [m.name for o in objects for m in o.data.materials if m]
+                     + [c.name for o in objects for c in o.users_collection])
+    return float(carved[part].mean()), bool(HARD_WORDS.search(words))
+
+
 @phase("weights and support")
-def add_garment_support(objects, body_collection, offset, presses):
+def add_garment_support(objects, body_collection, offset, presses, squeeze="AUTO"):
     """Create the GarmentSupport shape key and its colour attributes.
 
     The shape key is the garment while other clothing is worn over it. It stays outside the
     skin, and also outside the skin that is squeezed itself, because bodies like Angel shrink
     at the chest. 'presses': AUTO (not under see-through fabric), ON or OFF.
+    'squeeze': ON presses it onto the skin, OFF keeps its shape, AUTO keeps hard garments in shape.
+    Returns a line for the report, or "".
     """
     body, shift, squeezed = squeezed_bodies(body_collection)
     co, tris, parts = pack(objects)
@@ -3835,16 +3872,30 @@ def add_garment_support(objects, body_collection, offset, presses):
     distance = np.linalg.norm(start - hit, axis=1)
     inward = (shift[corner] * bary[:, :, None]).sum(1)
     lift = offset + 0.1 * np.minimum(distance, 0.03)
-    moved = smooth(hit + inward + normal * lift[:, None] - start, edges, 3)
-    final = start + moved
-    # Closer than this, skin shows through between the vertices and when V moves.
-    keep = np.minimum(np.maximum(body.signed(start)[0], offset), max(offset, 0.0015))
-    for _ in range(3):
-        for skin, gap in ((squeezed, offset), (body, keep)):
-            away, _hit, normal = skin.signed(final)
-            final = final + normal * np.maximum(gap - away, 0)[:, None]
-    final = cover_tips(final[inverse], tris, body, 0.0005)
-    final = SmallParts(co, tris).keep(final, body, offset)
+    note = ""
+    if squeeze == "AUTO":
+        share, named = hard_share(co, tris, objects)
+        if share >= 0.5 or named:
+            squeeze = "OFF"
+            note = "  hard garment: keeps its shape under other clothing (Under clothing: Automatic)"
+    if squeeze == "OFF":  # the same shape: the squeezed skin is inside the normal skin anyway
+        final = co.copy()
+    else:
+        # Only what lies on the skin is pressed onto it. Parts that stand off (a skirt, bones held in
+        # front of the body) keep their place, or they would be pulled flat and stretched.
+        near = np.clip((SUPPORT_FAR - distance) / (SUPPORT_FAR - SUPPORT_NEAR), 0, 1)[:, None]
+        if squeeze == "ON":  # everything onto the skin, as before 6.6
+            near = np.ones_like(near)
+        moved = smooth((hit + inward + normal * lift[:, None] - start) * near, edges, 3)
+        final = start + moved
+        # Closer than this, skin shows through between the vertices and when V moves.
+        keep = np.minimum(np.maximum(body.signed(start)[0], offset), max(offset, 0.0015))
+        for _ in range(3):
+            for skin, gap in ((squeezed, offset), (body, keep)):
+                away, _hit, normal = skin.signed(final)
+                final = final + normal * np.maximum(gap - away, 0)[:, None]
+        final = cover_tips(final[inverse], tris, body, 0.0005)
+        final = SmallParts(co, tris).keep(final, body, offset, carved=True)
     for obj, part in zip(objects, parts):
         mesh = obj.data
         if not mesh.shape_keys:
@@ -3875,6 +3926,7 @@ def add_garment_support(objects, body_collection, offset, presses):
             color = np.broadcast_to(np.array(color, np.float32), (len(layer.data), 4))
             layer.data.foreach_set("color", np.ascontiguousarray(color).ravel())
         mesh.update()
+    return note
 
 
 # ------------------------------------------------------------------ conversion
@@ -4487,8 +4539,8 @@ def make_variant(collection, source_collection, target_collection, label, settin
     moved = SmallParts(co, tris).keep(moved, target, settings["gap"])
     move_garment(objects, parts, moved - co)
     if any(o.data.shape_keys for o in objects):
-        add_garment_support(objects, target_collection,
-                            settings["support_offset"], presses_of(collection, settings))
+        add_garment_support(objects, target_collection, settings["support_offset"],
+                            presses_of(collection, settings), getattr(collection, "cp77_squeeze", "AUTO"))
     return new, left
 
 
@@ -12549,8 +12601,10 @@ def finish_item(garment, body, config, folder, project=None):
     if filled:
         lines.append(f"  {filled} vertices without weights were filled from neighbours")
     if options["support"]:
-        add_garment_support(objects, body, options["support_offset"],
-                            presses_of(garment, options))
+        note = add_garment_support(objects, body, options["support_offset"],
+                                   presses_of(garment, options), garment.cp77_squeeze)
+        if note:
+            lines.append(note)
     if project:
         sync_colors(garment)
         visible = garment.cp77_color
@@ -12708,7 +12762,7 @@ def close_garment(project, garment, name, title, slot, profile, looks, materials
     garment["cp77_built"] = f"{project['root']}|{name}"
     project["made"][name] = {
         "title": title, "slot": slot, "price": garment.cp77_price, "icon": garment.cp77_icon,
-        "press": garment.cp77_press, "code": profile["code"], "materials": looks[0]["chunks"],
+        "press": garment.cp77_press, "squeeze": garment.cp77_squeeze, "code": profile["code"], "materials": looks[0]["chunks"],
         "suffixes": [look["suffix"] for look in looks],
         "colors": [{"label": look["color"].label, "origin": look["color"].origin,
                     "also": look["color"].also,
@@ -14078,7 +14132,8 @@ def garment_from_glb(path, body, key, item, info, names):
         collection.cp77_outfit_slot = info["slot"]
     collection.cp77_price = int(info.get("price", collection.cp77_price))
     collection.cp77_icon = info.get("icon", "")
-    for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("feet", ("AUTO", *FEET))):
+    for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("squeeze", ("AUTO", "ON", "OFF")),
+                          ("feet", ("AUTO", *FEET))):
         if info.get(name) in allowed:
             setattr(collection, f"cp77_{name}", info[name])
     collection.cp77_heel = float(info.get("angle", 0))
@@ -16141,7 +16196,7 @@ def draw_garment_more(layout, s, _context):
     garment = s.garment
     if s.item_files:
         fields(layout, garment, "cp77_file", "cp77_icon", *(["cp77_price"] if s.atelier else []))
-    fields(layout, garment, *(["cp77_press"] if s.support else []))
+    fields(layout, garment, *(["cp77_press", "cp77_squeeze"] if s.support else []))
     layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
 
 
@@ -16418,6 +16473,13 @@ def garment_props():
                 ("AUTO", "Automatic", "Pressed down, except under see-through fabric"),
                 ("ON", "Press down", "Nothing pokes through, but tight layers may sink into the skin"),
                 ("OFF", "Leave as it is", "For see-through or very open clothing")]),
+        "cp77_squeeze": EnumProperty(
+            name="Under clothing", description="Its shape while another garment is worn over it", items=[
+                ("AUTO", "Automatic", "Cloth lying on the skin is pressed onto it, loose parts stay; "
+                                      "hard garments (bones, horns, armour, metal) keep their shape"),
+                ("ON", "Pressed flat", "All of it is pressed onto the skin, so nothing pokes through "
+                                       "(loose parts may stretch)"),
+                ("OFF", "Keep shape", "Never squeezed or stretched. Something worn over it may cut into it")]),
         "cp77_colors": CollectionProperty(type=CP77Color),
         "cp77_color": IntProperty(update=change_color),
         "cp77_thin": BoolProperty(

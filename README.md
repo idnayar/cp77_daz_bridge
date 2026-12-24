@@ -44,7 +44,7 @@ The panel has three tabs and a gear: **Clothes**, **Fit**, **Mod** and **Setup**
 
    **See-through** keeps lace, net and other thin fabric see-through. **Soft** fades the fabric as its opacity texture says, **Cutout** is sharp, for lace with a clear pattern, and **Film** is a smooth layer, as latex or wet fabric. Switch it off for solid fabric. **Feet** turns shoes to V's high heels or flat feet and adds the ArchiveXL tags; the angle is measured from the game when possible.
 
-   **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**.
+   **Layers:** under see-through fabric, clothing is not pressed against the skin. Change this with **Clothes > More > Below**. When another garment is worn over it, cloth lying on the skin is pressed onto it while loose parts stay where they are, and hard garments (bones, horns, armour, metal: found from closed carved pieces and from the names) keep their exact shape, so they never stretch under the breasts or over the hips. Change this with **Clothes > More > Under clothing** (Automatic, Pressed flat, Keep shape).
 
    **Open project** opens the `.cpmodproj` of an earlier mod. It uses the last safety copy, which is saved every two minutes and when Blender closes. If there is none, the clothing is rebuilt from the project's meshes and textures.
 
