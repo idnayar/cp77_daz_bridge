@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 5, 1),
+    "version": (6, 5, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -12722,11 +12722,31 @@ def close_garment(project, garment, name, title, slot, profile, looks, materials
 CLI_AT_ONCE = threading.BoundedSemaphore(2)  # garments in WolvenKit at the same time
 
 
+def blender_refs(value, path="", found=None, depth=0):
+    """Paths of Blender objects inside plain data (dicts, lists, tuples)."""
+    found = [] if found is None else found
+    if isinstance(value, bpy.types.bpy_struct):
+        found.append(path or "value")
+    elif depth < 6 and isinstance(value, dict):
+        for k, v in value.items():
+            blender_refs(v, f"{path}[{k!r}]", found, depth + 1)
+    elif depth < 6 and isinstance(value, (list, tuple, set)):
+        for i, v in enumerate(value):
+            blender_refs(v, f"{path}[{i}]", found, depth + 1)
+    return found[:5]
+
+
 def start_cli_work(project, garment, body, config, name, title, slot, tags, profile, materials, looks, todo):
     """Run the .mesh imports and the item files of one garment on a thread. Only plain data goes in:
     the thread never touches Blender."""
-    part = dict(project)  # its own lists: project["written"] belongs to the next garment soon
+    # its own lists: project["written"] belongs to the next garment soon. The waiting jobs stay out
+    part = {k: v for k, v in project.items() if k != "cli_jobs"}
     part["meshes"] = []
+    # no Blender objects may live in the thread, not even unused: freeing one there can crash Blender
+    plain = [{k: v for k, v in look.items() if k not in ("garment", "color")} for look in looks]
+    leftover = blender_refs((part, plain, materials, todo))
+    if leftover:
+        raise RuntimeError(f"Blender data would go into a WolvenKit thread: {leftover}")
     work = {"lines": [], "error": None, "retry": False}
 
     def run():
@@ -12734,14 +12754,14 @@ def start_cli_work(project, garment, body, config, name, title, slot, tags, prof
             try:
                 for path, box in todo:
                     try:
-                        work["lines"] += project_mesh(part, name, path, box, materials, looks)
+                        work["lines"] += project_mesh(part, name, path, box, materials, plain)
                     except ValueError:
                         if garment_drape or not has_upper_neck:
                             raise
                         work["retry"] = True  # needs Blender: done again on the main thread
                         return
                 if part["items"]:
-                    work["lines"] += make_item(part, name, title, slot, part["meshes"], looks, tags)
+                    work["lines"] += make_item(part, name, title, slot, part["meshes"], plain, tags)
                 else:
                     work["lines"] += [f"  mesh: {game_path(part, path)}" for path in part["meshes"]]
             except FileNotFoundError as error:
