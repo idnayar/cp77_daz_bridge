@@ -135,7 +135,7 @@ static void build_tree(Tree *t) {
 #endif
 }
 
-EXPORT int cp77_version(void) { return 5; }
+EXPORT int cp77_version(void) { return 6; }
 
 EXPORT void *cp77_build(const double *co, int nv, const int *tris, int nt) {
     Tree *t = (Tree *)calloc(1, sizeof(Tree));
@@ -639,4 +639,36 @@ EXPORT long long cp77_pairs(const double *pts, int n, double reach, int *first, 
     }
     free(g.keys); free(g.order); free(g.table);
     return total;
+}
+
+
+/* Give edges their rest length back, a little at a time (Jacobi rounds, so the order does not matter).
+   place: n x 3, changed in place. Each vertex moves by the mean of the fixes of its edges. */
+EXPORT void cp77_relax(int n, int m, const int *a, const int *b, const double *rest, double *place,
+                       int rounds) {
+    double *step = (double *)malloc(sizeof(double) * 3 * (size_t)n);
+    int *many = (int *)calloc((size_t)n, sizeof(int));
+    if (!step || !many) { free(step); free(many); return; }
+    for (int e = 0; e < m; e++) { many[a[e]]++; many[b[e]]++; }
+    for (int r = 0; r < rounds; r++) {
+        memset(step, 0, sizeof(double) * 3 * (size_t)n);
+        for (int e = 0; e < m; e++) {
+            const double *p = place + 3 * (size_t)a[e], *q = place + 3 * (size_t)b[e];
+            double d0 = q[0] - p[0], d1 = q[1] - p[1], d2 = q[2] - p[2];
+            double len = sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+            if (len < 1e-12) continue;
+            double f = 0.5 * (len - rest[e]) / len;
+            double *sp = step + 3 * (size_t)a[e], *sq = step + 3 * (size_t)b[e];
+            sp[0] += f * d0; sp[1] += f * d1; sp[2] += f * d2;
+            sq[0] -= f * d0; sq[1] -= f * d1; sq[2] -= f * d2;
+        }
+        for (int v = 0; v < n; v++) {
+            if (!many[v]) continue;
+            double k = 0.9 / many[v];
+            place[3 * v] += k * step[3 * v];
+            place[3 * v + 1] += k * step[3 * v + 1];
+            place[3 * v + 2] += k * step[3 * v + 2];
+        }
+    }
+    free(step); free(many);
 }
