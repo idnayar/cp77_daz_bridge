@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 1, 2),
+    "version": (6, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -32,6 +32,7 @@ import base64
 import contextlib
 import copy
 import datetime
+import functools
 import difflib
 import gzip
 import hashlib
@@ -83,7 +84,7 @@ DEFAULTS = {
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
-    "live": False,
+    "live": False, "gpu": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -107,6 +108,81 @@ def vertex_normals(co, tris):
     for i in range(3):
         np.add.at(out, tris[:, i], face)
     return unit(out)
+
+
+# ------------------------------------------------------------ how long things take
+PHASE_TIME = {}  # phase -> seconds of the current import or export
+_PHASES = []  # stack: (name, started, time of inner phases)
+
+
+def phase(name):
+    """Count the time of a function under a phase; inner phases count for themselves."""
+    def wrap(function):
+        @functools.wraps(function)
+        def timed(*args, **kwargs):
+            _PHASES.append([name, time.monotonic(), 0.0])
+            try:
+                return function(*args, **kwargs)
+            finally:
+                own, started, inner = _PHASES.pop()
+                spent = time.monotonic() - started
+                PHASE_TIME[own] = PHASE_TIME.get(own, 0) + spent - inner
+                if _PHASES:
+                    _PHASES[-1][2] += spent
+        return timed
+    return wrap
+
+
+def timing_start():
+    PHASE_TIME.clear()
+    return time.monotonic()
+
+
+def duration(seconds):
+    seconds = int(round(seconds))
+    return f"{seconds // 60} min {seconds % 60:02d} s" if seconds >= 60 else f"{seconds} s"
+
+
+def timing_log():
+    try:
+        return json.loads((config_folder() / "timings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def timing_save(kind, started, garments, items, extra=0.0):
+    """Add this run to the log next to the settings. Returns report lines with the averages.
+
+    'extra': seconds before Blender started counting, such as DAZ Studio writing the clothing.
+    """
+    spent = time.monotonic() - started + extra
+    record = {"kind": kind, "when": datetime.datetime.now().isoformat(timespec="seconds"),
+              "seconds": round(spent, 1), "garments": garments, "items": items,
+              "gpu": GPU["name"] if GPU["device"] == "GPU" else "",
+              "phases": {k: round(v, 1) for k, v in sorted(PHASE_TIME.items(), key=lambda e: -e[1]) if v >= 0.1}}
+    log = [*timing_log(), record][-200:]
+    try:
+        (config_folder() / "timings.json").write_text(json.dumps(log, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    lines = ["", f"Time: {duration(spent)} for {garments} garments" + (f", {items} items" if items else "")]
+    if record["phases"]:
+        lines.append("  " + ", ".join(f"{k} {duration(v)}" for k, v in record["phases"].items()))
+    lines.append(f"  rendered on {record['gpu'] or 'the processor'}")
+    summary = timing_summary(kind, log)
+    if summary:
+        lines.append("  " + summary)
+    return lines
+
+
+def timing_summary(kind, log=None):
+    """'average of 5 exports: 1 min 10 s, 25 s per garment' or ''."""
+    runs = [r for r in (log if log is not None else timing_log()) if r.get("kind") == kind]
+    if not runs:
+        return ""
+    total = sum(r["seconds"] for r in runs) / len(runs)
+    per = sum(r["seconds"] for r in runs) / max(1, sum(r.get("garments", 0) for r in runs))
+    return f"average of {len(runs)} {kind}s: {duration(total)}, {duration(per)} per garment"
 
 
 def weld(co):
@@ -2621,6 +2697,29 @@ def squeezed_body(collection):
     return Surface(co, tris), np.concatenate(shifts)[weld(co)[0]]
 
 
+def squeezed_bodies(collection):
+    """(body, how it moves when squeezed, squeezed body), kept between garments."""
+    def build():
+        body, shift = squeezed_body(collection)
+        squeezed = Surface.__new__(Surface)
+        squeezed.co, squeezed.tris = body.co + shift, body.tris
+        squeezed.refresh()
+        return body, shift, squeezed
+
+    def mark():  # the GarmentSupport key of the body counts too
+        return tuple(round(float(np.abs(key_coordinates(obj)).sum()), 4) for obj in body_meshes(collection))
+    return tuple(remembered("squeezed", collection, mark(), build))
+
+
+def key_coordinates(obj):
+    key = obj.data.shape_keys.key_blocks.get(GS_KEY) if obj.data.shape_keys else None
+    if not key:
+        return np.zeros(0)
+    moved = np.empty(len(obj.data.vertices) * 3, np.float32)
+    key.data.foreach_get("co", moved)
+    return moved
+
+
 def opacity_of(obj):
     """Opacity of the fabric around every vertex, 0 to 1. Lace counts as see-through."""
     mesh, count = obj.data, 64
@@ -2649,6 +2748,7 @@ def opacity_of(obj):
     return found
 
 
+@phase("weights and support")
 def add_garment_support(objects, body_collection, offset, presses):
     """Create the GarmentSupport shape key and its colour attributes.
 
@@ -2656,7 +2756,7 @@ def add_garment_support(objects, body_collection, offset, presses):
     skin, and also outside the skin that is squeezed itself, because bodies like Angel shrink
     at the chest. 'presses': AUTO (not under see-through fabric), ON or OFF.
     """
-    body, shift = squeezed_body(body_collection)
+    body, shift, squeezed = squeezed_bodies(body_collection)
     co, tris, parts = pack(objects)
     first, inverse = weld(co)
     start = co[first]
@@ -2666,9 +2766,6 @@ def add_garment_support(objects, body_collection, offset, presses):
     inward = (shift[corner] * bary[:, :, None]).sum(1)
     lift = offset + 0.1 * np.minimum(distance, 0.03)
     moved = smooth(hit + inward + normal * lift[:, None] - start, edges, 3)
-    squeezed = Surface.__new__(Surface)
-    squeezed.co, squeezed.tris = body.co + shift, body.tris
-    squeezed.refresh()
     final = start + moved
     # Closer than this, skin shows through between the vertices and when V moves.
     keep = np.minimum(np.maximum(body.signed(start)[0], offset), max(offset, 0.0015))
@@ -2974,6 +3071,7 @@ def chosen_vertices(objects, parts, count, only_selected):
     return mask
 
 
+@phase("weights and support")
 def tidy_weights(objects, bones):
     """Remove foreign groups, fill empty vertices from neighbours, limit to 8, normalise."""
     for obj in objects:
@@ -3109,6 +3207,7 @@ def posed_bodies(body_collection, skin, heads, turn):
     return remembered("posed", body_collection, tuple(sorted(skin.names)), build)
 
 
+@phase("pose test")
 def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
     """Count points that poke through in each pose; loosen the garment there if asked."""
     joints = cyberpunk_joints(body_collection)
@@ -3551,7 +3650,7 @@ def bake_socket(material, objects, channel, size):
             part.select_set(True)
         layer.objects.active = room.objects[0]
         scene.render.engine = "CYCLES"
-        scene.cycles.samples, scene.cycles.device = 4, "CPU"
+        scene.cycles.samples, scene.cycles.device = 4, cycles_device() if size >= 2048 else "CPU"
         bpy.ops.object.bake(
             type="NORMAL" if channel == "Normal" else "EMIT", target="IMAGE_TEXTURES",
             save_mode="INTERNAL", normal_space="TANGENT", normal_r="POS_X", normal_g="POS_Y",
@@ -3900,6 +3999,7 @@ def drop_empty_groups(meshes):
     return removed
 
 
+@phase("meshes")
 def export_garment(context, collection, path):
     meshes = [o for o in collection.all_objects if o.type == "MESH"]
     rig = armature_of(collection)
@@ -4187,6 +4287,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
 
+        var nStarted = new Date().getTime();
         oFound = findFigure();
         if (!oFound) {
             noFigure();
@@ -4289,7 +4390,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
             writeItem(oFile, aItems[i], aBase[i], nOwner, i < aItems.length - 1 ? "," : "");
         }
-        oFile.writeLine("]}");
+        oFile.writeLine("],\"daz_seconds\":" + ((new Date().getTime() - nStarted) / 1000) + "}");
         oFile.close();
         if (launcher()) {
             oStart = new DzFile(sJob + "/open.cmd");
@@ -7742,6 +7843,7 @@ def import_mesh(config, template, glb):
     return f"  {mesh.name}"
 
 
+@phase("WolvenKit")
 def run_cli(cli, *arguments, **settings):
     """Run WolvenKit.CLI. Returns (failed, last message)."""
     run = subprocess.run(
@@ -8391,6 +8493,7 @@ def library_files(root, words, seconds):
     return near, far, time.monotonic() - started <= seconds
 
 
+@phase("DAZ library")
 def find_presets(root, folders, seconds=40):
     """Material presets in a DAZ library that use textures from these folders.
 
@@ -9106,6 +9209,7 @@ def fancy_title(families, used, seed):
 
 
 
+@phase("colours")
 def safe_colors(garments, config):
     """Like add_daz_colors, but a problem with a preset never stops the clothing."""
     roots = [r for body in config["bodies"].values() for r in body.get("roots", ())]
@@ -9195,6 +9299,7 @@ def store_picture(project, pixels, path, color, seen):
     return seen[key]
 
 
+@phase("textures")
 def bake_material(project, material, objects, folder, name, size, lines, seen, style):
     """Write the .png files of one material. Values without a picture become a plain colour."""
     pictures = material_textures(material) if material else {}
@@ -9297,26 +9402,81 @@ def bake_material(project, material, objects, folder, name, size, lines, seen, s
 
 
 def make_xbm(project, paths, kind, target, **more):
-    """.png -> .xbm. 'kind' = texture group, format, compression, sRGB. Returns warnings."""
+    """.png -> .xbm. 'kind' = texture group, format, compression, sRGB. Returns warnings.
+
+    During an export the conversion runs in the background while Blender goes on; flush_xbm()
+    waits for it at the end.
+    """
     group, form, packing, gamma = kind
     target.mkdir(parents=True, exist_ok=True)
-    lines = []
-    with tempfile.TemporaryDirectory(prefix="cp77_xbm_") as work:
-        _failed, said = run_cli(
-            project["cli"], "import", *paths, "-o", work, XbmImportArgs__TextureGroup=group,
-            XbmImportArgs__RawFormat=form, XbmImportArgs__Compression=packing,
-            XbmImportArgs__IsGamma=gamma, **more)
-        for path in paths:
-            made = Path(work) / f"{path.stem}.xbm"
+    work = Path(tempfile.mkdtemp(prefix="cp77_xbm_"))
+    job = {"paths": [Path(p) for p in paths], "group": group, "target": target, "work": work,
+           "process": start_cli(project["cli"], work / "said.txt", "import", *paths, "-o", work,
+                                XbmImportArgs__TextureGroup=group, XbmImportArgs__RawFormat=form,
+                                XbmImportArgs__Compression=packing, XbmImportArgs__IsGamma=gamma, **more)}
+    if not project.get("async_xbm"):
+        copied, lines = collect_xbm(job)
+        project["written"].extend(copied)
+        return lines
+    project.setdefault("pending", []).append(job)
+    project["wanted"].extend(target / f"{path.stem}.xbm" for path in job["paths"])
+    while sum(j["process"].poll() is None for j in project["pending"]) > XBM_AT_ONCE:
+        time.sleep(0.05)
+    return []
+
+
+XBM_AT_ONCE = 2  # WolvenKit runs at the same time; more would slow Blender down
+
+
+def start_cli(cli, said, *arguments, **settings):
+    """Start WolvenKit.CLI without waiting; what it says goes to the file 'said'."""
+    with open(said, "w", encoding="utf-8", errors="replace") as out:
+        return subprocess.Popen(
+            [str(cli), *map(str, arguments)], stdout=out, stderr=subprocess.STDOUT,
+            env={**os.environ, **settings}, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def collect_xbm(job):
+    """Wait for one conversion and copy its .xbm files. Returns (copied files, warnings)."""
+    started = time.monotonic()
+    job["process"].wait()
+    PHASE_TIME["WolvenKit"] = PHASE_TIME.get("WolvenKit", 0) + time.monotonic() - started
+    try:
+        text = (job["work"] / "said.txt").read_text(encoding="utf-8", errors="replace")
+        said = [line.strip() for line in text.splitlines() if line.strip()]
+        wrong = [line for line in said if "error" in line.lower() or "failed" in line.lower()]
+        message = (wrong or said[-1:] or ["no message"])[0][:200]
+        copied, lines = [], []
+        for path in job["paths"]:
+            made = job["work"] / f"{path.stem}.xbm"
             if not made.is_file():
-                raise ValueError(f"{made.name} was not created: {said}")
+                raise ValueError(f"{made.name} was not created: {message}")
             # WolvenKit stores the names of the settings inside the file.
-            if group != "TEXG_Generic_Color" and group.encode() not in made.read_bytes():
-                lines.append(f"  Warning: {made.name} was not imported as {group}. "
+            if job["group"] != "TEXG_Generic_Color" and job["group"].encode() not in made.read_bytes():
+                lines.append(f"  Warning: {made.name} was not imported as {job['group']}. "
                              "Import it again in WolvenKit.")
-            shutil.copy2(made, target / made.name)
-            project["written"].append(target / made.name)
-    return lines
+            job["target"].mkdir(parents=True, exist_ok=True)  # tidying may have removed it meanwhile
+            shutil.copy2(made, job["target"] / made.name)
+            copied.append(job["target"] / made.name)
+        return copied, lines
+    finally:
+        shutil.rmtree(job["work"], ignore_errors=True)
+
+
+def flush_xbm(project):
+    """Wait for the textures still converting. Returns (report lines, failed)."""
+    lines, failed, copied = [], False, []
+    for job in project.pop("pending", []):
+        try:
+            made, notes = collect_xbm(job)
+            copied += made
+            lines += notes
+        except ValueError as error:
+            lines.append(f"  ERROR: {error}")
+            failed = True
+    if copied:
+        mark_made(project, copied)
+    return lines, failed
 
 
 def import_textures(project, item, materials):
@@ -10495,9 +10655,19 @@ def half_icon(pixels, step=2):
 
 def render_icon(objects, body, path, back=False):
     """Picture of a garment alone, from the front and slightly from above."""
-    scene, folder = bpy.data.scenes.new("cp77_icon"), path.parent
+    render_icons(objects, body, [(path, None)], back)
+
+
+@phase("icons")
+def render_icons(objects, body, jobs, back=False):
+    """Pictures of one garment, [(path, prepare)]: prepare() puts the next colour on before its picture.
+
+    One scene serves every colour, and Cycles keeps it loaded between pictures, so only the
+    materials change. The graphics card renders when there is one.
+    """
+    scene = bpy.data.scenes.new("cp77_icon")
     world, camera = bpy.data.worlds.new("cp77_icon"), bpy.data.cameras.new("cp77_icon")
-    lights, meshes, made = [], [], []
+    lights, meshes, made, copies = [], [], [], []
 
     def put(name, data, matrix=None):
         made.append(bpy.data.objects.new(name, data))
@@ -10511,6 +10681,7 @@ def render_icon(objects, body, path, back=False):
         for obj in objects:  # copies without rig and shape keys: the garment at rest
             copy = put("cp77_icon", obj.data.copy(), obj.matrix_world)
             copy.shape_key_clear()
+            copies.append((obj, copy))
             meshes.append(copy.data)
             co = np.empty(len(copy.data.vertices) * 3, np.float32)
             copy.data.vertices.foreach_get("co", co)
@@ -10544,16 +10715,28 @@ def render_icon(objects, body, path, back=False):
             shade.inputs["Strength"].default_value = 0.45
         render = scene.render
         render.engine, render.film_transparent = "CYCLES", True
-        scene.cycles.samples, scene.cycles.device = 24, "CPU"
+        scene.cycles.device = cycles_device()
+        # Twice the icon size and then halved: smooth edges at a fraction of the old cost.
+        scene.cycles.samples, scene.cycles.use_adaptive_sampling = ICON_SAMPLES, True
         scene.cycles.use_denoising, scene.cycles.transparent_max_bounces = False, 24
+        scene.cycles.max_bounces, scene.cycles.diffuse_bounces, scene.cycles.glossy_bounces = 6, 2, 2
+        render.use_persistent_data = True
         scene.view_settings.view_transform = "Standard"
-        render.resolution_x = render.resolution_y = ICON * 4
+        render.resolution_x = render.resolution_y = ICON * 2
         render.resolution_percentage = 100
         render.use_compositing = render.use_sequencer = False
         render.image_settings.file_format = "PNG"
         render.image_settings.color_mode = "RGBA"
-        render.filepath, render.use_file_extension = str(folder / path.name), False
-        bpy.ops.render.render(write_still=True, scene=scene.name)
+        render.use_file_extension = False
+        for path, prepare in jobs:
+            if prepare:
+                prepare()
+            for source, copy in copies:  # the colour the garment shows now
+                copy.data.materials.clear()
+                for material in source.data.materials:
+                    copy.data.materials.append(material)
+            render.filepath = str(Path(path))
+            bpy.ops.render.render(write_still=True, scene=scene.name)
     finally:
         for obj in made:
             bpy.data.objects.remove(obj)
@@ -10564,6 +10747,64 @@ def render_icon(objects, body, path, back=False):
         bpy.data.cameras.remove(camera)
         bpy.data.worlds.remove(world)
         bpy.data.scenes.remove(scene)
+
+
+ICON_SAMPLES = 16
+GPU = {"device": None, "name": ""}  # what cycles_device() found, once per session
+
+
+def cycles_device():
+    """'GPU' when the graphics card can render (OptiX for RTX, else CUDA, HIP, Metal or oneAPI), else 'CPU'.
+
+    Blender's own choice in Preferences > System is used when it has one; otherwise the add-on picks
+    the best card for this session.
+    """
+    if GPU["device"]:
+        return GPU["device"]
+    GPU["device"], GPU["name"] = "CPU", ""
+    try:
+        if not read_config()["settings"].get("gpu", True):
+            return GPU["device"]
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+    except (KeyError, AttributeError, OSError, ValueError):
+        return GPU["device"]
+
+    def cards(kind):
+        try:
+            prefs.refresh_devices()
+        except (AttributeError, RuntimeError):
+            try:
+                prefs.get_devices()
+            except (AttributeError, RuntimeError):
+                pass
+        return [d for d in prefs.devices if d.type == kind]
+
+    chosen = getattr(prefs, "compute_device_type", "NONE")
+    if chosen != "NONE" and any(d.use and d.type == chosen for d in cards(chosen)):
+        GPU["device"] = "GPU"
+        GPU["name"] = ", ".join(d.name for d in prefs.devices if d.use and d.type == chosen)
+        return GPU["device"]
+    for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+        try:
+            prefs.compute_device_type = kind
+        except (TypeError, ValueError):
+            continue
+        found = cards(kind)
+        if found:
+            for device in prefs.devices:
+                device.use = device.type == kind
+            GPU["device"], GPU["name"] = "GPU", ", ".join(d.name for d in found)
+            return GPU["device"]
+    try:
+        prefs.compute_device_type = chosen
+    except (TypeError, ValueError):
+        pass
+    return GPU["device"]
+
+
+def render_device():
+    """GPU when there is a card that can render, else the processor."""
+    return cycles_device()
 
 
 def save_icon(project, pixels, raw, target, name):
@@ -10614,23 +10855,24 @@ def garment_icons(project, garment, objects, body, item, slot, looks):
     chosen, lines, source = bpy.path.abspath(garment.cp77_icon.strip()), [], "rendered"
     wide, high = min(len(looks), ICON_ROW), (len(looks) - 1) // ICON_ROW + 1
     sheet = np.zeros((high * ICON, wide * ICON, 4), dtype=np.float32)
-    for number, look in enumerate(looks):
-        pixels = None
-        if chosen and number == 0:
-            try:
-                pixels, source = fit_icon(chosen, ICON), Path(chosen).name
-            except ValueError as error:
-                lines.append(f"  Warning: the icon is rendered instead: {error}")
-        if pixels is None:
-            show_color(garment, look["color"])
-            with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
-                picture = Path(work) / "icon.png"
-                render_icon([o for o in objects if not o.get("cp77_sheer")], body, picture,
-                            back=slot == "Back")
-                pixels = fit_icon(picture, ICON)
+    pictures = {}
+    if chosen:
+        try:
+            pictures[0], source = fit_icon(chosen, ICON), Path(chosen).name
+        except ValueError as error:
+            lines.append(f"  Warning: the icon is rendered instead: {error}")
+    with tempfile.TemporaryDirectory(prefix="cp77_icon_") as work:
+        jobs = [(Path(work) / f"icon_{number}.png",
+                 (lambda color=look["color"]: show_color(garment, color)))
+                for number, look in enumerate(looks) if number not in pictures]
+        if jobs:
+            render_icons([o for o in objects if not o.get("cp77_sheer")], body, jobs, back=slot == "Back")
+        for path, _prepare in jobs:
+            pictures[int(path.stem.split("_")[1])] = fit_icon(path, ICON)
+    for number in range(len(looks)):
         row, column = divmod(number, ICON_ROW)  # pixels start at the bottom
         row = high - 1 - row
-        sheet[row * ICON:(row + 1) * ICON, column * ICON:(column + 1) * ICON] = pixels
+        sheet[row * ICON:(row + 1) * ICON, column * ICON:(column + 1) * ICON] = pictures[number]
     show_color(garment, looks[0]["color"])
     lines += save_icon(project, sheet, in_project(project, "raw", item),
                        in_project(project, "archive", item), f"{item}_icon")
@@ -11092,6 +11334,7 @@ def install_mod(project, packed):
     return now
 
 
+@phase("fitting")
 def open_item(item, fix, body, key, options, shapes=None, quick=False):
     """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
     turn = facing_turn(cyberpunk_joints(body))
@@ -11390,7 +11633,18 @@ def open_job(job):
     body.hide_viewport = False
     lines += [line.strip() for line in neck_note(body)]
     items, joined = join_parts(data["items"])
-    started = time.monotonic()
+    started = timing_start()
+    before = 0.0
+    try:  # DAZ Studio writing the clothing, then Blender starting
+        daz = max(0.0, float(data.get("daz_seconds", 0)))
+        waiting = time.time() - (Path(job) / "scene.json").stat().st_mtime
+        if daz:
+            PHASE_TIME["DAZ Studio"] = daz
+        if 0 < waiting < 600:
+            PHASE_TIME["Blender start"] = waiting
+            before = daz + waiting
+    except (OSError, TypeError, ValueError):
+        pass
     for number, item in enumerate(items, 1):
         label = decode(item["label"])
         print(f"[CP77] {number}/{len(items)} {label} ...", flush=True)
@@ -11414,7 +11668,7 @@ def open_job(job):
         begun = time.monotonic()
         lines += ["", "Colours", *safe_colors(garments, config)]
         lines.append(f"  found in {time.monotonic() - begun:.0f} s")
-    lines.append(f"All clothing opened in {time.monotonic() - started:.0f} s")
+    lines += timing_save("import", started, len(garments), 0, before)
     keep_last_report("\n".join(["CP77 DAZ Bridge: clothing opened", "", *lines, ""]))
     if hasattr(bpy.context.scene, "cp77_bridge"):
         settings = bpy.context.scene.cp77_bridge
@@ -11525,17 +11779,26 @@ def finish_all(garments, body, config, project=None):
     lines, done, failed = [], 0, 0
     if project:
         project["names"] = [garment.get("cp77_item", "").lower() for garment in garments]
-    for garment in garments:
-        lines.append(garment.get("cp77_item", garment.name))
-        try:
-            notes, good = finish_item(garment, body, config, folder, project)
-            lines += notes
-            done, failed = done + good, failed + (not good)
-        except Exception as error:
-            failed += 1
-            lines.append(f"  FAILED: {error}")
-            if not isinstance(error, ValueError):
-                lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
+        project["async_xbm"] = bool(project["cli"])
+    try:
+        for garment in garments:
+            lines.append(garment.get("cp77_item", garment.name))
+            try:
+                notes, good = finish_item(garment, body, config, folder, project)
+                lines += notes
+                done, failed = done + good, failed + (not good)
+            except Exception as error:
+                failed += 1
+                lines.append(f"  FAILED: {error}")
+                if not isinstance(error, ValueError):
+                    lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
+    finally:
+        if project:
+            project["async_xbm"] = False
+            notes, wrong = flush_xbm(project)
+            if notes:
+                lines += ["Textures", *notes]
+            failed += wrong
     return folder, lines, done, failed
 
 
@@ -11544,7 +11807,9 @@ def run_job(job):
     config = read_config()
     try:
         garments, body, opened, failed = open_job(job)
+        started = timing_start()
         folder, lines, done, more = finish_all(garments, body, config)
+        lines += timing_save("export", started, len(garments), 0)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
         lines, failed = opened + ["", "Export"] + lines, failed + more
     except (ValueError, OSError, KeyError) as error:
@@ -11593,15 +11858,6 @@ def can_denoise():
         return bool(_cycles.with_openimagedenoise)
     except (ImportError, AttributeError):
         return False
-
-
-def render_device():
-    """GPU when it is set up in the preferences of Blender, else the processor."""
-    cycles = bpy.context.preferences.addons.get("cycles")
-    chosen = getattr(cycles, "preferences", None)
-    if getattr(chosen, "compute_device_type", "NONE") == "NONE":
-        return "CPU"
-    return "GPU" if any(d.use and d.type != "CPU" for d in chosen.devices) else "CPU"
 
 
 # Poses for the poster: (bone, axis, degrees), on a body facing -Y with its left side at +X. The whole
@@ -11671,6 +11927,7 @@ def poster_font():
     return bpy.data.fonts.load(str(path))
 
 
+@phase("poster")
 def make_poster(garments, body, title, author, path, size=(1920, 1080)):
     """A studio picture of V in every colour of the clothing, the title underneath."""
     looks = poster_looks(garments)[:12]
@@ -12947,6 +13204,10 @@ def saved_props():
             name="Find colours in DAZ",
             description="Add the other colours of the clothing, from the material presets in the "
                         "DAZ library"),
+        "gpu": BoolProperty(
+            name="Use the graphics card",
+            description="Render icons, posters and large texture bakes on the graphics card (OptiX on "
+                        "NVIDIA RTX, else CUDA, HIP, Metal or oneAPI). Off: the processor renders"),
         "live": BoolProperty(
             name="Live preview",
             description="Show changes of the fit settings (Auto fit, Out of skin, gap, hollows and "
@@ -13072,6 +13333,12 @@ def saved_props():
             _loading = False
         store({"line_name": known})
     made["line_name"].keywords["update"] = new_line_name
+
+    def new_gpu(settings, context):
+        saving_gpu(settings, context)
+        GPU["device"] = None  # look again
+    saving_gpu = made["gpu"].keywords["update"]
+    made["gpu"].keywords["update"] = new_gpu
     made["mod_name"].keywords["update"] = new_mod_name
 
     def watching(name, saving):
@@ -13177,10 +13444,122 @@ def pick_garment(settings, number):
             layer.objects.active = obj
 
 
+COLOR_SET_ITEMS = []  # Blender needs the strings of dynamic enum items to stay alive
+
+
+def color_set_items():
+    names, seen = [], set()
+    for garment in my_garments():
+        for color in getattr(garment, "cp77_colors", ()):
+            key = color.label.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                count = sum(1 for g in my_garments() for c in getattr(g, "cp77_colors", ())
+                            if c.label.strip().lower() == key)
+                names.append((key, color.label, f"Show {color.label} on every garment that has it ({count})"))
+    COLOR_SET_ITEMS[:] = names or [("none", "No colours", "")]
+    return COLOR_SET_ITEMS
+
+
+def apply_color_set(settings, key=None):
+    key = key or settings.color_set
+    for garment in my_garments():
+        colors = list(getattr(garment, "cp77_colors", ()))
+        for number, color in enumerate(colors):
+            if color.label.strip().lower() == key:
+                if garment.cp77_color != number:
+                    garment.cp77_color = number
+                break
+
+
+class CP77_OT_bridge_color_set(bpy.types.Operator):
+    bl_idname = "cp77bridge.color_set"
+    bl_label = "Next colour set"
+    bl_description = "Show the next or previous colour on every garment at once"
+    bl_options = {"REGISTER", "UNDO"}
+    step: IntProperty(default=1)
+
+    def execute(self, context):
+        settings = context.scene.cp77_bridge
+        keys = [item[0] for item in color_set_items() if item[0] != "none"]
+        if not keys:
+            return {"CANCELLED"}
+        now = settings.color_set if settings.color_set in keys else keys[0]
+        settings.color_set = keys[(keys.index(now) + self.step) % len(keys)]
+        return {"FINISHED"}
+
+
+def meshes_of(kind, name):
+    if kind == "BODY":
+        body = bpy.context.scene.cp77_bridge.body
+        return [o for o in (body.all_objects if body else ()) if o.type == "MESH"]
+    if kind == "OBJECT":
+        obj = bpy.data.objects.get(name)
+        return [obj] if obj else []
+    if kind == "ALL":
+        return [o for g in my_garments() for o in body_meshes(g)]
+    collection = bpy.data.collections.get(name)
+    return body_meshes(collection) if collection else []
+
+
+def is_hidden(objects):
+    layer = bpy.context.view_layer
+    return bool(objects) and all(o.name not in layer.objects or o.hide_get() for o in objects)
+
+
+def set_hidden(objects, hidden):
+    layer = bpy.context.view_layer
+    for obj in objects:
+        if obj.name in layer.objects:
+            obj.hide_set(hidden)
+
+
+class CP77_OT_bridge_visible(bpy.types.Operator):
+    bl_idname = "cp77bridge.visible"
+    bl_label = "Show or hide"
+    bl_options = {"REGISTER", "UNDO"}
+    kind: EnumProperty(items=[(k, k, "") for k in ("GARMENT", "OBJECT", "BODY", "ALL", "SOLO")])
+    name: StringProperty()
+
+    @classmethod
+    def description(cls, _context, properties):
+        return {"GARMENT": "Show or hide this garment", "OBJECT": "Show or hide this mesh",
+                "BODY": "Show or hide V's body", "ALL": "Show every garment",
+                "SOLO": "Show only the chosen garment, or everything again"}[properties.kind]
+
+    def execute(self, context):
+        if self.kind == "ALL":
+            set_hidden(meshes_of("ALL", ""), False)
+        elif self.kind == "SOLO":
+            garment = context.scene.cp77_bridge.garment
+            others = [o for g in my_garments() if g != garment for o in body_meshes(g)]
+            alone = is_hidden(others) and not is_hidden(body_meshes(garment) if garment else [])
+            set_hidden(others, not alone)
+            if garment:
+                set_hidden(body_meshes(garment), False)
+        else:
+            objects = meshes_of(self.kind, self.name)
+            set_hidden(objects, not is_hidden(objects))
+        return {"FINISHED"}
+
+
+class CP77_OT_bridge_clear_times(bpy.types.Operator):
+    bl_idname = "cp77bridge.clear_times"
+    bl_label = "Clear times"
+    bl_description = "Forget the logged import and export times"
+
+    def execute(self, _context):
+        (config_folder() / "timings.json").unlink(missing_ok=True)
+        return {"FINISHED"}
+
+
 class CP77BridgeSettings(bpy.types.PropertyGroup):
     loaded: BoolProperty(options={"HIDDEN"})
     tab: EnumProperty(name="Tab", items=TABS)
     garment_index: IntProperty(get=garment_index, set=pick_garment, options={"HIDDEN"})
+    color_set: EnumProperty(
+        name="Colour set", items=lambda self, context: color_set_items(), update=lambda s, c: apply_color_set(s),
+        description="Show this colour on every garment that has it")
     body: PointerProperty(
         name="V body", type=bpy.types.Collection, description="Collection with V's body")
     garment: PointerProperty(
@@ -13625,7 +14004,9 @@ class CP77_OT_bridge_finish(ExportOperator, bpy.types.Operator):
 
     def work(self, _context, settings):
         garments, config = self.garments(settings), read_config()
+        started = timing_start()
         folder, lines, done, failed = finish_all(garments, settings.body, config)
+        lines += timing_save("export", started, len(garments), 0)
         write_report(folder, lines, done, failed)
         show_report("Export", lines)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
@@ -13652,6 +14033,7 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
 
     def work(self, _context, settings):
         garments, config = self.garments(settings), read_config()
+        started = timing_start()
         project = open_project(config)
         _raw, lines, done, failed = finish_all(garments, settings.body, config, project)
         state = write_state(project, config)
@@ -13678,6 +14060,8 @@ class CP77_OT_bridge_build(ExportOperator, bpy.types.Operator):
                       *[f"  {line}" for line in project["spawn"]]]
         folder = project["root"] / "blender"  # outside 'source', so it is never packed
         folder.mkdir(exist_ok=True)
+        lines += timing_save("export", started, len(garments),
+                             sum(len(made.get("suffixes", [""])) for made in project["made"].values()))
         write_report(folder, lines, done, failed)
         show_report("Mod project", lines)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "edit.blend"), copy=True)
@@ -13763,6 +14147,9 @@ class CP77_UL_bridge_garments(bpy.types.UIList):
             side.alignment = "RIGHT"
             side.enabled = False
             side.label(text=str(count))
+        hidden = is_hidden(body_meshes(garment))
+        eye = row.operator("cp77bridge.visible", text="", icon="HIDE_ON" if hidden else "HIDE_OFF", emboss=False)
+        eye.kind, eye.name = "GARMENT", garment.name
 
 
 class CP77_UL_bridge_colors(bpy.types.UIList):
@@ -14363,6 +14750,17 @@ def draw_clothes(layout, s, _context):
     if garments:
         layout.template_list("CP77_UL_bridge_garments", "", bpy.data, "collections",
                              s, "garment_index", rows=min(max(len(garments), 2), 6))
+        row = layout.row(align=True)
+        body = meshes_of("BODY", "")
+        eye = row.operator("cp77bridge.visible", text="Body", icon="HIDE_ON" if is_hidden(body) else "HIDE_OFF")
+        eye.kind = "BODY"
+        row.operator("cp77bridge.visible", text="Solo", icon="SOLO_ON").kind = "SOLO"
+        row.operator("cp77bridge.visible", text="Show all", icon="HIDE_OFF").kind = "ALL"
+        if any(len(getattr(g, "cp77_colors", ())) > 1 for g in garments):
+            row = layout.row(align=True)
+            row.operator("cp77bridge.color_set", text="", icon="TRIA_LEFT").step = -1
+            row.prop(s, "color_set", text="")
+            row.operator("cp77bridge.color_set", text="", icon="TRIA_RIGHT").step = 1
     else:
         hint(layout, "Dress Genesis in DAZ Studio,", "then run Scripts > CP77 > Send.")
 
@@ -14380,6 +14778,18 @@ def draw_details(layout, s, _context):
         layout.row().prop(garment, "cp77_thin_mode", expand=True)
     if garment.cp77_outfit_slot == "Feet":
         fields(layout, garment, "cp77_feet", "cp77_heel")
+    meshes = body_meshes(garment)
+    if len(meshes) > 1:
+        column = layout.column(align=True)
+        for obj in meshes:
+            row = column.row(align=True)
+            eye = row.operator("cp77bridge.visible", text="",
+                               icon="HIDE_ON" if is_hidden([obj]) else "HIDE_OFF", emboss=False)
+            eye.kind, eye.name = "OBJECT", obj.name
+            row.label(text=obj.name)
+            side = row.row()
+            side.alignment, side.enabled = "RIGHT", False
+            side.label(text=f"{len(obj.data.vertices):,}")
 
 
 def draw_colors(layout, s, _context):
@@ -14569,6 +14979,31 @@ def draw_folders(layout, s, _context):
         column.prop(s, name, text=label)
 
 
+def draw_speed(layout, s, _context):
+    layout.use_property_split = False
+    layout.prop(s, "gpu")
+    if s.gpu and GPU["device"]:
+        hint(layout, f"Renders on {GPU['name']}" if GPU["device"] == "GPU" else
+             "No graphics card found that Cycles can use", icon="CHECKMARK" if GPU["device"] == "GPU" else "INFO")
+    log = timing_log()
+    column = layout.column(align=True)
+    for kind in ("import", "export"):
+        summary = timing_summary(kind, log)
+        column.label(text=summary[0].upper() + summary[1:] if summary else f"No {kind} timed yet",
+                     icon="IMPORT" if kind == "import" else "EXPORT")
+    last = next((r for r in reversed(log)), None)
+    if last:
+        column.separator()
+        column.label(text=f"Last {last['kind']}: {duration(last['seconds'])}")
+        for name, seconds in list(last.get("phases", {}).items())[:5]:
+            row = column.row()
+            row.label(text=f"    {name}")
+            side = row.row()
+            side.alignment = "RIGHT"
+            side.label(text=duration(seconds))
+        layout.operator("cp77bridge.clear_times", icon="TRASH")
+
+
 def draw_about(layout, s, _context):
     layout.use_property_split = False
     layout.prop(s, "auto_check")
@@ -14605,6 +15040,7 @@ PANELS = (  # tab, name, label ("" = no header), drawing, options
     ("MOD", "glb", "Export .glb only", draw_glb, {"closed": True}),
     ("SETUP", "body", "V's body", draw_body, {}),
     ("SETUP", "folders", "Folders", draw_folders, {"when": is_ready}),
+    ("SETUP", "speed", "Speed", draw_speed, {}),
     ("SETUP", "about", "About", draw_about, {}),
 )
 
