@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 7, 0),
+    "version": (6, 7, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -8967,7 +8967,11 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
         # Carved pieces, chains and cords keep the shape they have on plain Genesis: DAZ Studio and
         # the refit move every vertex on its own, which stretches them where the body changes most.
         every = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
-        co = SmallParts(origin, every).keep(co)
+        pieces = SmallParts(origin, every)
+        co = pieces.keep(co)
+        if pieces.hard and pieces.solid:
+            mesh["cp77_fit"] = (mesh.get("cp77_fit", "") + ". Hard pieces kept the shape they have on "
+                                "plain Genesis: the morph in DAZ Studio stretches them").lstrip(". ")
     mesh.from_pydata(co.tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
     layer = mesh.uv_layers.new(name="UVMap")
