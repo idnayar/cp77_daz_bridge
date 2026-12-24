@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 2, 0),
+    "version": (6, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -10769,22 +10769,23 @@ def cycles_device():
     except (KeyError, AttributeError, OSError, ValueError):
         return GPU["device"]
 
-    def cards(kind):
+    def cards(kind):  # asks only this kind: asking all of them warns about missing AMD or Intel drivers
         try:
-            prefs.refresh_devices()
-        except (AttributeError, RuntimeError):
+            return [d for d in prefs.get_devices_for_type(kind) if d.type == kind]
+        except (AttributeError, RuntimeError, TypeError):
             try:
-                prefs.get_devices()
+                prefs.refresh_devices()
             except (AttributeError, RuntimeError):
                 pass
-        return [d for d in prefs.devices if d.type == kind]
+            return [d for d in prefs.devices if d.type == kind]
 
     chosen = getattr(prefs, "compute_device_type", "NONE")
     if chosen != "NONE" and any(d.use and d.type == chosen for d in cards(chosen)):
         GPU["device"] = "GPU"
         GPU["name"] = ", ".join(d.name for d in prefs.devices if d.use and d.type == chosen)
         return GPU["device"]
-    for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+    kinds = ("METAL",) if sys.platform == "darwin" else ("OPTIX", "CUDA", "HIP", "ONEAPI")
+    for kind in kinds:
         try:
             prefs.compute_device_type = kind
         except (TypeError, ValueError):
