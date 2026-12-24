@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 2, 1),
+    "version": (6, 2, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -1632,6 +1632,7 @@ class SmallParts:
     move as one piece, or its links fall apart.
     """
     LINK, CORD, NEAR = 0.05, 0.05, 0.02  # metres: longest link, girth of a cord, reach
+    SOLID = 0.45  # longest solid ornament, such as a bone, a horn or a thick choker
 
     def __init__(self, co, tris):
         first, self.inverse = weld(co)
@@ -1653,7 +1654,11 @@ class SmallParts:
         open_part[self.part[edge[uses == 1, 0]]] = True
         self.rigid = (long < self.LINK) & ~open_part | (long < 0.02)
         cord = ~self.rigid & ~open_part & (area < self.CORD * long)
-        self.mine = np.flatnonzero((self.rigid | cord)[self.part])
+        # Closed, not wrapped around the body: a carved piece, not fabric. It may bend a little
+        # with the body, but must not stretch where the body changes shape under it.
+        solid = ~self.rigid & ~open_part & (long < self.SOLID) & (area < 0.2 * long)
+        self.solid = int(solid.sum())
+        self.mine = np.flatnonzero((self.rigid | cord | solid)[self.part])
         if not len(self.mine):
             return
         # Everything is averaged over cells of a few millimetres, across the gaps between links.
@@ -7704,6 +7709,12 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
                 raise ValueError(f"{label} was not updated by DAZ Studio and does not fit V's "
                                  "body. Send it again with the newest script.")
             mesh["cp77_fit"] = "shape made by DAZ Studio"
+    origin = daz_to_blender(np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3))
+    if not item.get("dforce") and len(origin) == len(co):
+        # Carved pieces, chains and cords keep the shape they have on plain Genesis: DAZ Studio and
+        # the refit move every vertex on its own, which stretches them where the body changes most.
+        every = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
+        co = SmallParts(origin, every).keep(co)
     mesh.from_pydata(co.tolist(), [], faces)
     uvs = np.array(item["uvs"], dtype=np.float32).reshape(-1, 2)
     layer = mesh.uv_layers.new(name="UVMap")
