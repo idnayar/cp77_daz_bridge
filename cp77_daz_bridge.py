@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (5, 24, 1),
+    "version": (6, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -30,6 +30,7 @@ bl_info = {
 import ast
 import base64
 import contextlib
+import copy
 import datetime
 import difflib
 import gzip
@@ -81,7 +82,8 @@ DEFAULTS = {
     "budget": 16000, "split": True, "push": True, "hug": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
-    "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "live": False,
+    "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
+    "live": False,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -110,7 +112,15 @@ def vertex_normals(co, tris):
 def weld(co):
     """Merge vertices at the same position. Returns (representatives, map back)."""
     key = np.round(co / WELD).astype(np.int64)
-    _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    if not len(key):
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    key -= key.min(0)
+    span = key.max(0) + 1
+    if np.prod(span.astype(float)) < 2 ** 62:  # one number per position: much faster than rows
+        flat = (key[:, 0] * span[1] + key[:, 1]) * span[2] + key[:, 2]
+        _, first, inverse = np.unique(flat, return_index=True, return_inverse=True)
+    else:
+        _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
     return first, inverse.reshape(-1)
 
 
@@ -118,19 +128,36 @@ def unique_edges(tris):
     e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
     e = np.sort(e, axis=1)
     e = e[e[:, 0] != e[:, 1]]
-    return np.unique(e, axis=0) if len(e) else e
+    if not len(e):
+        return e
+    n = np.int64(e.max()) + 1
+    flat = np.unique(e[:, 0].astype(np.int64) * n + e[:, 1])
+    return np.stack([flat // n, flat % n], axis=1).astype(e.dtype)
 
 
 def smooth(values, edges, rounds, strength=0.5):
     """Smooth per-vertex data along the edges."""
     if not len(edges) or rounds <= 0:
         return values
-    n = len(values)
+    values = np.array(values, dtype=float, copy=True)
+    if values.ndim == 2 and values.shape[1] > 4:  # weights: only the columns that hold something
+        busy = np.flatnonzero(np.abs(values).max(0) > 0)
+        if len(busy) < values.shape[1]:
+            values[:, busy] = smooth(values[:, busy], edges, rounds, strength)
+            return values
     i = np.concatenate([edges[:, 0], edges[:, 1]])
     j = np.concatenate([edges[:, 1], edges[:, 0]])
+    if values.ndim == 2 and values.shape[1] > 6:
+        order = np.argsort(i, kind="stable")
+        i, j = i[order], j[order]
+        rows, starts, degree = np.unique(i, return_index=True, return_counts=True)
+        share = strength / degree[:, None]
+        for _ in range(rounds):
+            values[rows] = values[rows] * (1 - strength) + np.add.reduceat(values[j], starts, axis=0) * share
+        return values
+    n = len(values)
     degree = np.bincount(i, minlength=n).astype(float)
     linked = degree > 0
-    values = values.copy()
     for _ in range(rounds):
         mean = np.stack(
             [np.bincount(i, values[j, k], minlength=n) for k in range(values.shape[1])],
@@ -159,19 +186,13 @@ class Surface:
 
     def refresh(self):
         self.normals = vertex_normals(self.co, self.tris)
-        self.tree = BVHTree.FromPolygons(
-            [Vector(p) for p in self.co], self.tris.tolist()
-        )
+        self.tree = BVHTree.FromPolygons(self.co.tolist(), self.tris.tolist())
 
     def closest(self, points):
         """Closest point, its triangle, barycentric weights and smooth normal."""
-        hit = np.empty((len(points), 3))
-        face = np.empty(len(points), dtype=np.int64)
-        find = self.tree.find_nearest
-        for n, p in enumerate(points):
-            location, _normal, index, _distance = find(Vector(p))
-            hit[n] = location
-            face[n] = index
+        found = list(map(self.tree.find_nearest, np.asarray(points, dtype=float).tolist()))
+        hit = np.array([item[0] for item in found], dtype=float).reshape(-1, 3)
+        face = np.fromiter((item[2] for item in found), dtype=np.int64, count=len(found))
         corner = self.tris[face]
         a, b, c = (self.co[corner[:, k]] for k in range(3))
         v0, v1, v2 = b - a, c - a, hit - a
@@ -260,6 +281,45 @@ def body_meshes(collection):
     if any(lods.values()):
         meshes = [o for o in meshes if not lods[o] or lods[o].group(1) == "1"]
     return sorted(meshes, key=lambda o: o.name)
+
+
+# Bodies change rarely: their surfaces and weights are kept between fits.
+_REMEMBERED = {}
+
+
+def body_signature(collection):
+    marks = [collection.name]
+    for obj in body_meshes(collection):
+        co = rest_coordinates(obj)
+        marks.append((obj.name, len(co), round(float(co.sum()), 5), round(float((co[:, 0] * co[:, 2]).sum()), 5),
+                      tuple(np.round(np.array(obj.matrix_world), 5).ravel()), len(obj.vertex_groups)))
+    return tuple(marks)
+
+
+def forget_bodies():
+    _REMEMBERED.clear()
+
+
+import atexit  # noqa: E402  (cached BVH trees must go before Blender checks its memory)
+atexit.register(forget_bodies)
+
+
+def remembered(kind, collection, extra, build):
+    key = (kind, extra, body_signature(collection))
+    if key not in _REMEMBERED:
+        while len(_REMEMBERED) > 16:
+            _REMEMBERED.pop(next(iter(_REMEMBERED)))
+        _REMEMBERED[key] = build()
+    return copy.copy(_REMEMBERED[key])
+
+
+def body_surface(collection):
+    return remembered("surface", collection, None, lambda: Surface(*body_geometry(collection)))
+
+
+def skin_source(collection, allowed=None, order=None):
+    extra = (tuple(sorted(allowed)) if allowed is not None else None, tuple(order) if order else None)
+    return remembered("skin", collection, extra, lambda: SkinSource(collection, allowed, order))
 
 
 def body_geometry(collection):
@@ -1824,8 +1884,16 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
     edges = unique_edges(faces)
     samples = Samples(len(start), edges, faces)
     delta = np.zeros_like(start)
+    distance = normal = None
+    moved = 0.0  # how far any point went since its distance was last measured
     for n in range(rounds):
-        distance, _hit, normal = body.signed(samples.at(start + delta))
+        points = samples.at(start + delta)
+        if distance is None:
+            distance, _hit, normal = body.signed(points)
+        else:  # a point moves at most `moved`, so far points cannot need a push yet
+            near = np.flatnonzero((distance < gap + moved) & (distance > -depth - moved))
+            if len(near):
+                distance[near], _hit, normal[near] = body.signed(points[near])
         short = np.where(distance > -depth, np.maximum(gap - distance, 0), 0)
         if short.max(initial=0) < 1e-5:
             break
@@ -1841,7 +1909,14 @@ def push_out(co, tris, body, gap, rounds=10, depth=0.02):
             longer = np.linalg.norm(spread, axis=1) > np.linalg.norm(push, axis=1)
             push = np.where(longer[:, None], spread, push)
         delta += push
-    distance = body.signed(samples.at(start + delta))[0]
+        moved += float(np.linalg.norm(push, axis=1).max(initial=0))
+    points = samples.at(start + delta)
+    if distance is None:
+        distance = body.signed(points)[0]
+    else:
+        near = np.flatnonzero((distance < gap + moved) & (distance > -depth - moved))
+        if len(near):
+            distance[near] = body.signed(points[near])[0]
     left = int(((distance > -depth) & (distance < -1e-4)).sum())
     return (start + delta)[inverse], left
 
@@ -2186,7 +2261,7 @@ def add_neck(collection, genesis):
     touched = np.linalg.norm(shift, axis=1) > 1e-6
     co = co + np.where(touched[:, None], smooth(shift, edges, 1), 0)
     upper = (co[:, 2] > base.z - 0.04) & (np.abs(co[:, 0] - base.x) < 0.13)
-    body = Surface(*body_geometry(collection))
+    body = body_surface(collection)
     where = np.flatnonzero(upper)
     away = np.linalg.norm(body.closest(co[where])[0] - co[where], axis=1)
     upper[where[away < 0.003]] = False
@@ -2259,7 +2334,7 @@ def refresh_neck(garment, objects, body, profile, options):
     if not mask.any():
         return []
     add_neck_bones(rig)
-    source = SkinSource(body, {bone.name for bone in rig.data.bones})
+    source = skin_source(body, {bone.name for bone in rig.data.bones})
     new = garment_weights(co, tris, source, options["weight_smooth"],
                           80 if options["weights"] == "AUTO" else 0)
     order = {name: number for number, name in enumerate([*names, *(
@@ -2436,13 +2511,7 @@ def settle_weights(co, tris, weights, names, body_collection, skin):
     def covered(table, where):
         """Vertices per pose that end up below the skin."""
         if not bodies:
-            for pose in POSES.values():
-                posed = Surface.__new__(Surface)
-                posed.co = transform(skin_matrices(skin.weights, pose_matrices(
-                    skin.names, heads, pose, turn)), skin.surface.co)
-                posed.tris = skin.surface.tris
-                posed.refresh()
-                bodies.append(posed)
+            bodies.extend(surface for _label, surface in posed_bodies(body_collection, skin, heads, turn))
         count = np.zeros(len(start), dtype=int)
         for matrices, posed in zip(bones, bodies):
             away = posed.signed(transform(skin_matrices(table[where], matrices), start[where]))[0]
@@ -2648,9 +2717,9 @@ def convert_garments(objects, body_collection, settings):
     armature = armature_of(body_collection)
     base_mesh = body_meshes(body_collection)[0]
     turn = np.linalg.inv(facing_turn(cyberpunk_joints(body_collection)))
-    body = Surface(*body_geometry(body_collection))
+    body = body_surface(body_collection)
     bones = {b.name for b in armature.data.bones}
-    skin = SkinSource(body_collection, bones)
+    skin = skin_source(body_collection, bones)
 
     meshes = [evaluated_copy(o) for o in objects]
     for mesh in meshes:
@@ -2976,10 +3045,10 @@ def use_drape_rig(garment, body_collection, base_collection, rounds):
         raise ValueError(f"'{base_collection.name}' has no extra cloth bones.")
     objects = body_meshes(garment)
     old = armature_of(garment)
-    body = SkinSource(body_collection, bones)
+    body = skin_source(body_collection, bones)
     names = body.names + [n for n in sorted(bones) if n not in body.names]
     body.weights = np.pad(body.weights, ((0, 0), (0, len(names) - len(body.names))))
-    drape = SkinSource(base_collection, bones, names)
+    drape = skin_source(base_collection, bones, names)
     co, tris, parts = pack(objects)
     weights = garment_weights(co, tris, body, rounds, drape=drape)
     new = rig.copy()
@@ -3025,6 +3094,21 @@ def garment_weight_table(objects, parts, count):
     return table, list(names)
 
 
+def posed_bodies(body_collection, skin, heads, turn):
+    """The body in each test pose: [(label, Surface)], kept between garments."""
+    def build():
+        out = []
+        for label, pose in POSES.items():
+            posed = Surface.__new__(Surface)
+            posed.co = transform(skin_matrices(
+                skin.weights, pose_matrices(skin.names, heads, pose, turn)), skin.surface.co)
+            posed.tris = skin.surface.tris
+            posed.refresh()
+            out.append((label, posed))
+        return out
+    return remembered("posed", body_collection, tuple(sorted(skin.names)), build)
+
+
 def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
     """Count points that poke through in each pose; loosen the garment there if asked."""
     joints = cyberpunk_joints(body_collection)
@@ -3034,7 +3118,7 @@ def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
         if obj.type == "ARMATURE":
             for bone in obj.data.bones:
                 heads.setdefault(bone.name, np.array(obj.matrix_world @ bone.head_local))
-    skin = SkinSource(body_collection)
+    skin = skin_source(body_collection)
     co, tris, parts = pack(objects)
     table, names = garment_weight_table(objects, parts, len(co))
     first, inverse = weld(co)
@@ -3046,14 +3130,9 @@ def pose_test(objects, body_collection, repair, limit=0.003, rounds=3):
     outside = skin.surface.signed(samples.at(start))[0] > -1e-4
 
     scenes = []
-    for label, pose in POSES.items():
-        posed = Surface.__new__(Surface)
-        posed.co = transform(skin_matrices(
-            skin.weights, pose_matrices(skin.names, heads, pose, turn)), skin.surface.co)
-        posed.tris = skin.surface.tris
-        posed.refresh()
+    for label, posed in posed_bodies(body_collection, skin, heads, turn):
         scenes.append((label, posed, skin_matrices(
-            table, pose_matrices(names, heads, pose, turn))))
+            table, pose_matrices(names, heads, POSES[label], turn))))
 
     def count(delta):
         out = {}
@@ -3196,9 +3275,9 @@ def presses_of(garment, settings):
 
 def make_variant(collection, source_collection, target_collection, label, settings):
     """Copy a Cyberpunk garment and refit it from one V body to another."""
-    target = Surface(*body_geometry(target_collection))
+    target = body_surface(target_collection)
     check_arms(target, cyberpunk_joints(target_collection), np.eye(3))
-    light = Surface(*light_body(Surface(*body_geometry(source_collection))))
+    light = Surface(*light_body(body_surface(source_collection)))
     final, _matched = wrap(light.co, light.tris, target)
     shift = final - light.co
 
@@ -3726,7 +3805,7 @@ def check_garment(collection, body_collection):
     elif not any(support):
         warnings.append("No GarmentSupport yet.")
     if body_collection:
-        body = Surface(*body_geometry(body_collection))
+        body = body_surface(body_collection)
         co, _tris, _parts = pack([o for o in meshes if o.data.polygons])
         away = body.signed(co)[0]
         inside = int(((away < -1e-4) & (away > -0.02)).sum())
@@ -3921,10 +4000,6 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function baseGeometry(oNode, oObject) {
-        var oLod = oObject.getCurrentShape().getLODControl();
-        if (oLod) {
-            oLod.setValue(0);
-        }
         oObject.forceCacheUpdate(oNode, false);
         return oObject.getCachedGeom();
     }
@@ -4094,6 +4169,14 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         if (!aItems.length) {
             MessageBox.information("Genesis is not wearing any clothing.", sTitle, "&OK");
             return;
+        }
+
+        // ---- base resolution first: every update after this is much faster, and it is put back afterwards
+        for (i = 0; i <= aItems.length; i++) {
+            oObject = meshOf(i < aItems.length ? aItems[i] : oFigure);
+            try {
+                setFor(oObject ? oObject.getCurrentShape().getLODControl() : null, 0);
+            } catch (oError) {}
         }
 
         // ---- V's body shape, zero pose
@@ -7299,8 +7382,12 @@ def copy_colors(source, target):
     for color in source.cp77_colors:
         made = add_color(target, color.label, color.origin,
                          {p.slot: p.material for p in color.parts if p.slot in slots})
-        made.use = color.use
-        made.swatch = color.swatch
+        SYNCING["on"] = True
+        try:
+            made.use, made.swatch = color.use, color.swatch
+            made.plain, made.sources, made.also, made.shared = color.plain, color.sources, color.also, color.shared
+        finally:
+            SYNCING["on"] = False
         with quiet():
             for part in made.parts:
                 for name in ("recolor", "neutral", "light", "tint"):
@@ -7312,7 +7399,7 @@ def color_files(colors):
     """(colour, suffix of the item ID, label) for every colour that is exported."""
     found, used = [], set()
     for color in colors:
-        base = safe_name(color.label).lower()
+        base = safe_name(color.plain or color.label).lower()
         suffix, number = base, 2
         if color.origin == "ORIGINAL":
             suffix = ""  # keeps the ID it had when it was the only colour
@@ -7661,38 +7748,121 @@ def plain(text):
     return re.sub("[^a-z0-9]", "", text.lower())
 
 
-def find_presets(root, folders, seconds=25):
-    """Material presets in a DAZ library that use textures from these folders."""
-    wanted = {quoted for folder in folders
-              for quoted in (folder.lower(), quote(folder, safe="/").lower(), quote(folder, safe="/()!'").lower())}
-    words = {plain(part) for folder in folders for part in folder.split("/")[3:] if len(plain(part)) > 3}
+PICTURE_FILE = re.compile(r'"([^"]+?\.(?:jpe?g|png|tiff?|bmp|tga|exr|hdr|webp))"', re.I)
+PRESET_TYPE = re.compile(r'"asset_info"\s*:\s*\{.*?"type"\s*:\s*"([^"]*)"', re.S)
+
+
+def read_preset(path):
+    """[is a material preset, texture folders it uses] of a .duf file, or None."""
+    try:
+        data = Path(path).read_bytes()
+        if data[:2] == b"\x1f\x8b":
+            data = gzip.decompress(data)
+        text = data.decode("utf-8-sig", "ignore")
+    except (OSError, EOFError, zlib.error):
+        return None
+    kind = PRESET_TYPE.search(text[:6000])
+    if not kind or "material" not in kind[1]:
+        return [False, []]
+    return [True, sorted({unquote(name).replace(chr(92), "/").rpartition("/")[0].lower()
+                          for name in PICTURE_FILE.findall(text)})]
+
+
+def library_files(root, words, seconds):
+    """(near, far) .duf files of a DAZ library with (path, mtime, size); near = folder named like the clothing."""
     near, far, started = [], [], time.monotonic()
-    for top in sorted(root.iterdir()):
-        if not top.is_dir() or top.name.lower() in {"data", "runtime"}:
-            continue
-        for place, _folders, names in os.walk(top):
-            files = [Path(place) / name for name in names if name.lower().endswith(".duf")]
-            if files:
-                (near if any(word in plain(place) for word in words) else far).extend(files)
+
+    def walk(folder, close):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        close = close or any(word in plain(Path(folder).name) for word in words)
+        for entry in entries:
             if time.monotonic() - started > seconds:
-                break
+                return
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    walk(entry.path, close)
+                elif entry.name.lower().endswith(".duf"):
+                    info = entry.stat()  # free on Windows: it comes with the folder listing
+                    (near if close else far).append((Path(entry.path), info.st_mtime, info.st_size))
+            except OSError:
+                continue
+
+    for top in sorted(root.iterdir()):
+        if top.is_dir() and top.name.lower() not in {"data", "runtime"}:
+            walk(top, False)
+    return near, far, time.monotonic() - started <= seconds
+
+
+def find_presets(root, folders, seconds=40):
+    """Material presets in a DAZ library that use textures from these folders.
+
+    What every .duf holds is kept in an index next to the settings, so only new or changed files
+    are read again on the next send.
+    """
+    wanted = {unquote(folder).lower().rstrip("/") for folder in folders}
+    words = {plain(part) for folder in folders for part in folder.split("/")[3:] if len(plain(part)) > 3}
+    store = config_folder() / "preset_index" / f"{hashlib.md5(str(root).lower().encode()).hexdigest()[:12]}.json"
+    try:
+        index = json.loads(store.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    started = time.monotonic()
+    near, far, complete = library_files(root, words, seconds)
+    fresh, todo = {}, []
+    for path, mtime, size in near + far:
+        key = str(path)
+        entry = index.get(key)
+        if entry and entry[0] == mtime and entry[1] == size:
+            fresh[key] = entry
+        else:
+            todo.append((path, mtime, size))
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = [(item, pool.submit(read_preset, item[0])) for item in todo]
+            for (path, mtime, size), job in jobs:
+                remaining = seconds - (time.monotonic() - started)
+                try:
+                    got = job.result(timeout=max(remaining, 0.01))
+                except Exception:  # too slow or unreadable: tried again next time
+                    job.cancel()
+                    complete = False
+                    continue
+                if got is not None:
+                    fresh[str(path)] = [mtime, size] + got
+    if fresh != index:
+        if complete:
+            index = fresh
+        else:
+            index.update(fresh)
+        try:
+            store.parent.mkdir(parents=True, exist_ok=True)
+            temporary = store.with_suffix(".tmp")
+            temporary.write_text(json.dumps(index, separators=(",", ":")), encoding="utf-8")
+            temporary.replace(store)
+        except OSError as error:
+            print(f"[CP77] could not save the preset index: {error}")
+
+    def uses(entry):
+        return entry[2] and any(want in place + "/" for want in wanted for place in entry[3])
+
     found = []
     for group in (near, far):
-        for path in group:
-            if time.monotonic() - started > seconds:
-                break
+        for path, _mtime, _size in group:
+            entry = fresh.get(str(path))
+            if not entry or not uses(entry):
+                continue
             try:
                 data = path.read_bytes()
                 if data[:2] == b"\x1f\x8b":
                     data = gzip.decompress(data)
-                text = data.decode("utf-8-sig", "ignore")
-                if not any(folder in text.lower() for folder in wanted):
-                    continue
-                content = json.loads(text)
+                content = json.loads(data.decode("utf-8-sig", "ignore"))
             except (OSError, ValueError, EOFError, zlib.error):
                 continue
-            if "material" in content.get("asset_info", {}).get("type", ""):
-                found.append((path, preset_materials(content)))
+            found.append((path, preset_materials(content)))
         if found:
             break
     return sorted(found, key=lambda entry: entry[0].name.lower())
@@ -7791,8 +7961,9 @@ def same_color(a, b):
 
 def garment_sets(garments):
     """Garments of one product: their names share a word that is not a kind of clothing."""
-    def words(garment):
-        text = re.sub("([a-z])([A-Z])", r"\1 \2", f"{garment.cp77_title} {garment.get('cp77_item', '')}")
+    def words(garment):  # the DAZ names: the item names in the game share the mod's own word
+        daz = f"{garment.get('cp77_daz_label', '')} {garment.get('cp77_item', '')}".strip()
+        text = re.sub("([a-z])([A-Z])", r"\1 \2", daz or garment.cp77_title)
         return {w.lower() for w in re.findall("[A-Za-z]{2,}", text)} - SET_NOISE
     sets = []
     for garment in garments:
@@ -7829,8 +8000,9 @@ def match_sets(plan):
     return lines
 
 
-def add_daz_colors(garments, extra_roots=(), match=True):
+def add_daz_colors(garments, extra_roots=(), match=True, fancy=True):
     """Find the other colours of these garments in the DAZ library. Returns report lines."""
+    OUTFIT_PRESETS.clear()
     info = {}
     for garment in garments:
         sync_colors(garment)
@@ -7886,6 +8058,8 @@ def add_daz_colors(garments, extra_roots=(), match=True):
         best = max(mark[0] for mark in marks.values())
         # A preset for the whole outfit has materials of several garments.
         outfit = not any(mark[2] == 1 for mark in marks.values())
+        if outfit and sum(1 for mark in marks.values() if mark[1]) > 1:
+            OUTFIT_PRESETS.add(str(path))
         for garment, (mark, own, _names) in marks.items():
             if own and (mark >= best - 0.02 or (outfit and own > 0.6)):
                 chosen[garment].append((mark, own, path, materials, root))
@@ -7904,11 +8078,12 @@ def add_daz_colors(garments, extra_roots=(), match=True):
             looks = [(name, changes, None, None) for name, changes in sibling_looks(maps)]
         labels = color_labels([look[0] for look in looks], garment.cp77_title) if looks else []
         plan[garment] = list(zip(labels, looks))
-    if match:
-        lines += match_sets(plan)
     for garment in garments:
         maps, slots = info[garment]
         lines += place_colors(garment, maps, slots, plan[garment], locate)
+    lines += pair_colors(garments, match)
+    if fancy:
+        name_colors(garments)
     return lines
 
 
@@ -7925,14 +8100,14 @@ def place_colors(garment, maps, slots, looks, locate):
     """Add the colours that were found, without doubles. Returns report lines."""
     colors = garment.cp77_colors
     shown = colors[min(garment.cp77_color, len(colors) - 1)].label
-    ticks = {color.label: color.use for color in colors}
+    ticks = {(color.plain or color.label): color.use for color in colors}
     if looks:  # searched again: start over, but keep colours that somebody made or changed
         for number in reversed(range(len(colors))):
             if colors[number].origin == "DAZ" and not any(p.recolor for p in colors[number].parts):
                 colors.remove(number)
     for color in colors:
         color.also = ""
-    known = {color.label.lower() for color in colors}
+    known = {name.lower() for color in colors for name in (color.label, color.plain) if name}
     seen = [(color.label, {part.slot: small_look(part.material) for part in color.parts})
             for color in colors]
     notes, untinted = [], []
@@ -7978,10 +8153,14 @@ def place_colors(garment, maps, slots, looks, locate):
                 else:
                     twin.also = f"{twin.also}|{label}".strip("|")
                     notes.append(f"    {label} looks the same as {twin.label}")
+                if path:
+                    twin.sources = f"{twin.sources}|{path}".strip("|")
                 known.add(label.lower())
             continue
         color = add_color(garment, label, "DAZ", materials)
         color.use = ticks.get(label, True)
+        color.plain = label
+        color.sources = str(path or "")
         refresh_swatch(color)
         seen.append((label, look))
         if same and any(files.get("BaseColor") for files in maps.values()):
@@ -8017,12 +8196,328 @@ def place_colors(garment, maps, slots, looks, locate):
         *notes]
 
 
+# ------------------------------------------------------------- colour pairs and catchy names
+OUTFIT_PRESETS = set()  # presets that dress several garments at once: the maker's own pairs
+
+# Words in DAZ names -> colour family. Two-word names first.
+COLOR_PHRASES = {
+    "baby blue": "babyblue", "light blue": "babyblue", "sky blue": "babyblue", "powder blue": "babyblue",
+    "pale blue": "babyblue", "ice blue": "cyan", "deep blue": "navy", "dark blue": "navy", "navy blue": "navy",
+    "royal blue": "blue", "dark red": "wine", "deep red": "wine", "blood red": "red", "hot pink": "magenta",
+    "light pink": "pink", "pale pink": "pink", "dusty pink": "pink", "dark green": "forest",
+    "deep green": "forest", "light green": "mint", "lime green": "lime", "neon green": "lime",
+    "dark purple": "purple", "deep purple": "purple", "light purple": "lavender", "dark grey": "grey",
+    "dark gray": "grey", "light grey": "silver", "light gray": "silver", "off white": "cream",
+    "rose gold": "coral", "dark brown": "brown", "light brown": "nude",
+}
+COLOR_WORDS = {
+    "black": "black", "noir": "black", "onyx": "black", "white": "white", "snow": "white",
+    "ivory": "cream", "cream": "cream", "offwhite": "cream", "grey": "grey", "gray": "grey",
+    "charcoal": "grey", "silver": "silver", "red": "red", "scarlet": "red", "crimson": "red", "ruby": "red",
+    "cherry": "red", "wine": "wine", "burgundy": "wine", "maroon": "wine", "bordeaux": "wine",
+    "merlot": "wine", "pink": "pink", "rose": "pink", "blush": "pink", "magenta": "magenta",
+    "fuchsia": "magenta", "coral": "coral", "peach": "coral", "salmon": "coral", "orange": "orange",
+    "rust": "orange", "copper": "orange", "yellow": "yellow", "lemon": "yellow", "gold": "gold",
+    "golden": "gold", "mustard": "gold", "amber": "gold", "beige": "nude", "nude": "nude", "tan": "nude",
+    "champagne": "nude", "sand": "nude", "brown": "brown", "chocolate": "brown", "coffee": "brown",
+    "mocha": "brown", "olive": "olive", "khaki": "olive", "army": "olive", "green": "green",
+    "emerald": "green", "jade": "green", "forest": "forest", "mint": "mint", "sage": "mint", "lime": "lime",
+    "teal": "teal", "turquoise": "teal", "aqua": "cyan", "cyan": "cyan", "blue": "blue", "navy": "navy",
+    "cobalt": "blue", "sapphire": "blue", "denim": "blue", "indigo": "navy", "purple": "purple",
+    "violet": "purple", "plum": "purple", "grape": "purple", "lavender": "lavender", "lilac": "lavender",
+    "mauve": "lavender", "babyblue": "babyblue",
+}
+# Catchy names per family; every name is used once per mod.
+FANCY_COLORS = {
+    "black": ["Midnight", "Onyx", "Noir", "Obsidian", "Raven", "After Dark", "Eclipse", "Night Shift"],
+    "white": ["Pearl", "Snowfall", "Moonlight", "Porcelain", "Frost", "Bridal", "Cloud"],
+    "cream": ["Vanilla", "Buttercream", "Oat Milk", "Soft Opal", "Eggshell", "Ivory Dream"],
+    "grey": ["Smoke", "Graphite", "Ash", "Storm", "Gunmetal", "Fog"],
+    "silver": ["Silver Fox", "Chrome", "Platinum", "Mercury", "Moonstone", "Steel"],
+    "red": ["Cherry Bomb", "Scarlet", "Ruby", "Lipstick", "Red Alert", "Firecracker", "Hot Sauce"],
+    "wine": ["Bordeaux", "Merlot", "Black Cherry", "Oxblood", "Vampire", "Sangria"],
+    "pink": ["Bubblegum", "Flamingo", "Rose Quartz", "Strawberry Milk", "Candy Floss", "Blush"],
+    "magenta": ["Fuchsia", "Neon Kiss", "Orchid", "Berry Rush", "Dragon Fruit", "Electric Pink"],
+    "coral": ["Coral Reef", "Peach Fizz", "Grapefruit", "Sunkissed", "Apricot", "Rose Gold"],
+    "orange": ["Tangerine", "Blaze", "Sunset", "Papaya", "Copper", "Wildfire"],
+    "yellow": ["Lemon Drop", "Sunbeam", "Canary", "Citrus", "Hazard", "Sunflower"],
+    "gold": ["Gold Rush", "Honey", "Liquid Gold", "Amber", "Brass", "Treasure"],
+    "nude": ["Latte", "Caramel", "Second Skin", "Bare", "Champagne", "Skin Deep", "Sand"],
+    "brown": ["Cocoa", "Mocha", "Espresso", "Chestnut", "Whiskey", "Cinnamon"],
+    "olive": ["Moss", "Militia", "Fatigue", "Camo", "Safari", "Bayou"],
+    "green": ["Emerald", "Jade", "Venom", "Absinthe", "Toxic", "Envy"],
+    "forest": ["Pine", "Evergreen", "Bottle Green", "Jungle", "Hunter", "Wildwood"],
+    "mint": ["Pistachio", "Matcha", "Sea Glass", "Spearmint", "Mojito", "Fresh Mint"],
+    "lime": ["Acid", "Kiwi", "Electric Lime", "Highlighter", "Neon Zest", "Sour Apple"],
+    "teal": ["Lagoon", "Peacock", "Mermaid", "Atlantis", "Tidepool", "Deep Lagoon"],
+    "cyan": ["Ice", "Glacier", "Cyber Cyan", "Neon Aqua", "Arctic", "Coolant"],
+    "babyblue": ["Sky", "Powder", "Cloud Nine", "Daydream", "Cotton Sky", "Bluebell"],
+    "blue": ["Cobalt", "Sapphire", "Electric Blue", "Ocean", "Royal", "Riptide"],
+    "navy": ["Deep Sea", "Admiral", "Abyss", "Night Sky", "Indigo", "Midnight Blue"],
+    "purple": ["Amethyst", "Ultraviolet", "Plum", "Grape", "Royal Purple", "Nightshade"],
+    "lavender": ["Wisteria", "Orchid Mist", "Heather", "Lilac Dream", "Fairy Dust", "Soft Lilac"],
+}
+
+
+def words_family(text):
+    """Colour families named in a DAZ name, in order: 'Black Green' -> ['black', 'green']."""
+    text = " " + " ".join(re.findall("[a-z]+", re.sub("([a-z])([A-Z])", r"\1 \2", text).lower())) + " "
+    found = []
+    for phrase, family in COLOR_PHRASES.items():
+        place = text.find(f" {phrase} ")
+        if place >= 0:
+            found.append((place, family))
+            text = text.replace(f" {phrase} ", " " + "_" * len(phrase) + " ")
+    for place, word in ((m.start(), m[0]) for m in re.finditer("[a-z]+", text)):
+        if word in COLOR_WORDS:
+            found.append((place, COLOR_WORDS[word]))
+    out = []
+    for _place, family in sorted(found):
+        if family not in out:
+            out.append(family)
+    return out
+
+
+def pixel_family(rgb):
+    """Colour family of an sRGB colour."""
+    import colorsys
+    h, s, v = colorsys.rgb_to_hsv(*(float(c) for c in np.clip(rgb, 0, 1)[:3]))
+    h *= 360
+    if v < 0.16 or (v < 0.3 and s < 0.35):
+        return "black"
+    if s < 0.14:
+        return "white" if v > 0.86 else "silver" if v > 0.6 else "grey"
+    if s < 0.32 and v > 0.72 and 18 <= h <= 62:
+        return "cream" if s < 0.18 else "nude"
+    if h < 12 or h >= 345:
+        return "wine" if v < 0.45 else "pink" if s < 0.45 and v > 0.7 else "red"
+    if h < 22:
+        return "brown" if v < 0.5 else "coral" if s < 0.65 and v > 0.7 else "orange"
+    if h < 45:
+        return "brown" if v < 0.55 else "nude" if s < 0.45 else "orange"
+    if h < 70:
+        return "olive" if v < 0.55 else "gold" if h < 55 and s > 0.5 else "yellow"
+    if h < 90:
+        return "olive" if v < 0.6 else "lime"
+    if h < 160:
+        return "forest" if v < 0.42 else "mint" if s < 0.45 and v > 0.7 else "green"
+    if h < 190:
+        return "teal" if v < 0.75 else "cyan"
+    if h < 200:
+        return "cyan"
+    if h < 250:
+        return "navy" if v < 0.42 else "babyblue" if s < 0.5 and v > 0.75 else "blue"
+    if h < 285:
+        return "lavender" if s < 0.45 and v > 0.7 else "purple"
+    if h < 330:
+        return "magenta" if s > 0.5 else "lavender" if h < 300 else "pink"
+    return "pink" if v > 0.7 else "magenta"
+
+
+def color_pixels(color):
+    """Base colour pixels of a colour (sRGB), without see-through parts."""
+    rows = []
+    for part in color.parts:
+        if not part.material or not principled(part.material):
+            continue
+        try:
+            pixels = small_base(part.material, 24)
+        except Exception:
+            continue
+        flat = pixels[..., :3].reshape(-1, 3)
+        opacity = opacity_source(part.material)[0] if min(pixels.shape[:2]) > 1 else None
+        cut = small_picture(opacity, 24) if opacity else None
+        if cut is not None:
+            index = (np.arange(pixels.shape[0]) * cut.shape[0] // pixels.shape[0])[:, None], \
+                (np.arange(pixels.shape[1]) * cut.shape[1] // pixels.shape[1])[None, :]
+            keep = cut[index[0], index[1]][..., 0].reshape(-1) > 0.3
+            flat = flat[keep] if keep.any() else flat
+        rows.append(flat)
+    return np.concatenate(rows) if rows else np.array(srgb(np.array(color.swatch[:3])))[None]
+
+
+def pixel_families(color):
+    """One or two colour families seen in the textures, the larger first."""
+    pixels = color_pixels(color)
+    if len(pixels) < 8:
+        return [pixel_family(pixels.mean(0))]
+    centres = np.stack([pixels[np.argmin(pixels.sum(1))], pixels[np.argmax(pixels.sum(1))]])
+    for _ in range(8):
+        group = np.argmin(((pixels[:, None] - centres[None]) ** 2).sum(2), axis=1)
+        centres = np.stack([pixels[group == k].mean(0) if (group == k).any() else centres[k] for k in (0, 1)])
+    share = np.bincount(group, minlength=2) / len(group)
+    order = np.argsort(-share)
+    first, second = (pixel_family(centres[k]) for k in order)
+    if share[order[1]] >= 0.25 and first != second and np.abs(centres[0] - centres[1]).sum() > 0.45:
+        return [first, second]
+    return [pixel_family(pixels.mean(0))]
+
+
+def color_names(color):
+    return [n for n in (color.plain or color.label, *color.also.split("|")) if n]
+
+
+def color_link(garment, color, other, candidate):
+    """How sure it is that two colours of different garments belong together (0 = not at all)."""
+    if color.origin == "ORIGINAL" and candidate.origin == "ORIGINAL":
+        return 3  # worn together in DAZ
+    kits = {p for p in color.sources.split("|") if p in OUTFIT_PRESETS}
+    if kits & {p for p in candidate.sources.split("|") if p in OUTFIT_PRESETS}:
+        return 2  # one outfit preset made both
+    if any(same_color(color_key(x, x, garment.cp77_title), color_key(y, y, other.cp77_title))
+           for x in color_names(color) for y in color_names(candidate)):
+        return 1  # same name or number
+    for x in color_names(color):
+        for y in color_names(candidate):
+            a, b = set(words_family(x)), set(words_family(y))
+            numbers_x, numbers_y = color_key(x, x, garment.cp77_title)[1], color_key(y, y, other.cp77_title)[1]
+            if a and b and a != b and (a < b or b < a) and (not numbers_x or not numbers_y or numbers_x & numbers_y):
+                return 0.5  # 'Green' with 'Black Green': the plain one matches the accent
+    return 0
+
+
+def color_groups(members):
+    """[[(garment, colour index)]]: colours of a set that go together, at most one per garment.
+
+    The surest links are joined first, so the order of the garments does not matter.
+    """
+    nodes = [(g, n) for g in members for n in range(len(g.cp77_colors))]
+    links = []
+    for i, (g, n) in enumerate(nodes):
+        for h, m in nodes[i + 1:]:
+            if h is not g:
+                mark = color_link(g, g.cp77_colors[n], h, h.cp77_colors[m])
+                if mark:
+                    links.append((mark, (g, n), (h, m)))
+    group = {node: [node] for node in nodes}
+
+    def free(a, b):  # can a and b still be joined?
+        return group[a] is not group[b] and not (
+            {id(g) for g, _n in group[a]} & {id(g) for g, _n in group[b]})
+
+    def join(a, b):
+        joined = group[a] + group[b]
+        for node in joined:
+            group[node] = joined
+
+    for mark, a, b in sorted((link for link in links if link[0] >= 1), key=lambda link: -link[0]):
+        if free(a, b):
+            join(a, b)
+    halves = [(a, b) for mark, a, b in links if mark == 0.5 and free(a, b)]
+    count = {}
+    for a, b in halves:
+        count[(a, id(b[0]))] = count.get((a, id(b[0])), 0) + 1
+        count[(b, id(a[0]))] = count.get((b, id(a[0])), 0) + 1
+    for a, b in halves:  # only when it is the one candidate on both sides
+        if count[(a, id(b[0]))] == 1 and count[(b, id(a[0]))] == 1 and free(a, b):
+            join(a, b)
+    out, seen = [], set()
+    for node in nodes:
+        if id(group[node]) not in seen:
+            seen.add(id(group[node]))
+            out.append(group[node])
+    return out
+
+
+def pair_colors(garments, match=True):
+    """Colours that belong together across the garments of one product.
+
+    Sure pairs: the colours DAZ dressed together (Original), colours from one outfit preset, and
+    colours with the same name or number. A colour without a partner on every garment of the set is
+    left out of the mod (unticked, so it can still be ticked by hand). Returns report lines.
+    """
+    lines = []
+    for garment in garments:
+        for color in garment.cp77_colors:
+            color.lonely = False
+    if not match:
+        return lines
+    for members in garment_sets(list(garments)):
+        for group in color_groups(members):
+            for g, n in group:
+                g.cp77_colors[n].lonely = len(group) < len(members)
+            if len(group) == len(members):
+                continue
+            have = {g for g, _n in group}
+            missing = [m.get("cp77_item", m.name) for m in members if m not in have]
+            for g, n in group:
+                color = g.cp77_colors[n]
+                if color.use and color.origin != "ORIGINAL":
+                    color.use = False
+                    lines.append(f"  {g.get('cp77_item', g.name)}: left out {color.plain or color.label} "
+                                 f"(no matching colour on {', '.join(missing)})")
+    return lines
+
+
+def name_colors(garments, turn=0):
+    """Give every colour a catchy name that still tells its colour; paired colours share one name."""
+    garments = [g for g in garments if len(getattr(g, "cp77_colors", ()))]
+    if not garments:
+        return
+    sets = garment_sets(garments)
+    single = [[g] for g in garments if not any(g in members for members in sets)]
+    used = set()
+    scene = getattr(bpy.context, "scene", None)
+    line = scene.cp77_bridge.line_name if scene and hasattr(scene, "cp77_bridge") else ""
+    seed = int(hashlib.md5(line.strip().lower().encode()).hexdigest()[:6], 16) + turn
+    used |= {f"word:{w}" for w in re.findall("[a-z]+", line.lower())}  # no 'Midnight Bra Midnight'
+    for members in sets + single:
+        for group in color_groups(members):
+            first = group[0][0].cp77_colors[group[0][1]]
+            families = []  # the name that tells the most, such as 'Black Green' over 'Green'
+            for g, n in group:
+                for name in color_names(g.cp77_colors[n]):
+                    found = words_family(name) if name.lower() != "original" else []
+                    if len(found) > len(families):
+                        families = found
+            if not families:
+                families = pixel_families(first)
+            title = fancy_title(families[:2], used, seed)
+            used.add(title.lower())
+            SYNCING["on"] = True
+            try:
+                for g, n in group:
+                    color = g.cp77_colors[n]
+                    if not color.plain:
+                        color.plain = color.label
+                    color.label = color.shared = title
+            finally:
+                SYNCING["on"] = False
+
+
+def fancy_title(families, used, seed):
+    blocked = {key[5:] for key in used if key.startswith("word:")}
+
+    def free(pick):
+        return pick.lower() not in used and not set(re.findall("[a-z]+", pick.lower())) & blocked
+
+    if len(families) == 1:
+        options = FANCY_COLORS.get(families[0], ["Signature"])
+        for k in range(len(options)):
+            pick = options[(seed + k) % len(options)]
+            if free(pick):
+                return pick
+        number = 2
+        while f"{options[seed % len(options)]} {number}".lower() in used:
+            number += 1
+        return f"{options[seed % len(options)]} {number}"
+    a = [w for w in FANCY_COLORS.get(families[0], ["Signature"]) if " " not in w]
+    b = [w for w in FANCY_COLORS.get(families[1], ["Signature"]) if " " not in w]
+    for k in range(len(a) * len(b)):
+        pick = f"{a[(seed + k) % len(a)]} & {b[(seed // 7 + k // len(a)) % len(b)]}"
+        if free(pick):
+            return pick
+    return f"{a[0]} & {b[0]} {len(used)}"
+
+
+
 def safe_colors(garments, config):
     """Like add_daz_colors, but a problem with a preset never stops the clothing."""
     roots = [r for body in config["bodies"].values() for r in body.get("roots", ())]
     try:
         return add_daz_colors(garments, [*roots, *filter(None, [config["settings"].get("library")])],
-                              config["settings"].get("match_colors", True))
+                              config["settings"].get("match_colors", True),
+                              config["settings"].get("fancy_colors", True))
     except Exception as error:
         traceback.print_exc()
         return [f"  the DAZ colours could not be read: {error}"]
@@ -10300,10 +10795,12 @@ def open_job(job):
     body.hide_viewport = False
     lines += [line.strip() for line in neck_note(body)]
     items, joined = join_parts(data["items"])
+    started = time.monotonic()
     for number, item in enumerate(items, 1):
         label = decode(item["label"])
         print(f"[CP77] {number}/{len(items)} {label} ...", flush=True)
         lines.append(label)
+        begun = time.monotonic()
         if item["label"] in joined:
             lines.append(f"  with its loose parts: {', '.join(joined[item['label']])}")
         try:
@@ -10311,14 +10808,18 @@ def open_job(job):
             garment["cp77_job"], garment["cp77_job_item"] = str(job), item["label"]
             garments.append(garment)
             lines += notes
+            lines.append(f"  ready in {time.monotonic() - begun:.0f} s")
         except Exception as error:  # one failure does not stop the others
             failed += 1
             lines.append(f"  FAILED: {error}")
             if not isinstance(error, ValueError):
                 lines += [f"    {line}" for line in traceback.format_exc().splitlines()]
-    if garments and options["daz_colors"] and hasattr(garments[0], "cp77_colors"):
-        lines += ["", "Colours", *safe_colors(garments, config)]
     give_line_name(garments)
+    if garments and options["daz_colors"] and hasattr(garments[0], "cp77_colors"):
+        begun = time.monotonic()
+        lines += ["", "Colours", *safe_colors(garments, config)]
+        lines.append(f"  found in {time.monotonic() - begun:.0f} s")
+    lines.append(f"All clothing opened in {time.monotonic() - started:.0f} s")
     if hasattr(bpy.context.scene, "cp77_bridge"):
         settings = bpy.context.scene.cp77_bridge
         settings.body = body
@@ -11537,6 +12038,7 @@ TABS = (("CLOTHES", "Clothes", "Open clothing from DAZ Studio and choose its nam
         ("FIT", "Fit", "Test poses, weights and moving cloth"),
         ("MOD", "Mod", "Name the mod, export it and share it"),
         ("SETUP", "Setup", "V's body, folders and updates"))
+TAB_ICONS = {"CLOTHES": "MATCLOTH", "FIT": "MOD_CLOTH", "MOD": "PACKAGE", "SETUP": "PREFERENCES"}
 STATUS = {"bodies": None, "last": None}  # prepared bodies, so drawing does not have to read a file
 
 FIGURES = (
@@ -11794,6 +12296,10 @@ def saved_props():
             description="For clothing of one set (the same product name, such as a top and pants), "
                         "keep only the colours or numbers that every part has: top 02 is left out "
                         "when there are no pants 02"),
+        "fancy_colors": BoolProperty(
+            name="Catchy colour names",
+            description="Name colours like 'Cherry Bomb' or 'Midnight & Jade' instead of 'Red' or 'Black "
+                        "Green'. Matching colours of a set share one name. The item IDs keep the DAZ name"),
         "version": StringProperty(
             name="Version", default="1.0.0", description="Version of your mod, for the ZIP file"),
         "atelier": BoolProperty(
@@ -11934,11 +12440,57 @@ class CP77ColorPart(bpy.types.PropertyGroup):
     light: FloatProperty(name="Brightness", min=0, max=4, default=1, update=change_tint)
 
 
+SYNCING = {"on": False}
+
+
+def color_partners(color):
+    """The same colour on the other garments of the set: they share its name."""
+    garment = color.id_data
+    name = color.shared or color.label
+    out = []
+    for members in garment_sets([g for g in my_garments() if hasattr(g, "cp77_colors")]):
+        if garment in members:
+            out += [c for g in members if g != garment for c in g.cp77_colors
+                    if (c.shared or c.label) == name]
+    return out
+
+
+def sync_use(color, _context):
+    if SYNCING["on"] or not color.shared:
+        return
+    SYNCING["on"] = True
+    try:
+        for other in color_partners(color):
+            other.use = color.use
+    finally:
+        SYNCING["on"] = False
+
+
+def sync_label(color, _context):
+    if SYNCING["on"] or not color.shared or color.shared == color.label:
+        return
+    SYNCING["on"] = True
+    try:
+        for other in color_partners(color):
+            other.label, other.shared = color.label, color.label
+        color.shared = color.label
+    finally:
+        SYNCING["on"] = False
+
+
 class CP77Color(bpy.types.PropertyGroup):
-    label: StringProperty(name="Name", description="Name of the colour in the game")
-    use: BoolProperty(name="Export", default=True, description="Put this colour in the mod")
+    label: StringProperty(name="Name", update=sync_label,
+                          description="Name of the colour in the game; the same colour on the other "
+                                      "garments of the set is renamed too")
+    use: BoolProperty(name="Export", default=True, update=sync_use,
+                      description="Put this colour in the mod; the same colour on the other garments of "
+                                  "the set follows")
+    shared: StringProperty()  # the name it shares with its partners
+    lonely: BoolProperty()  # no matching colour on every garment of its set
     origin: StringProperty()
     also: StringProperty()  # names of presets that look the same
+    plain: StringProperty()  # the DAZ name, such as 'Black'; the item ID comes from it
+    sources: StringProperty()  # DAZ presets this colour came from, separated by |
     swatch: FloatVectorProperty(
         name="Average colour", subtype="COLOR", size=3, min=0, max=1, default=(0.5, 0.5, 0.5))
     parts: CollectionProperty(type=CP77ColorPart)
@@ -12559,6 +13111,14 @@ class CP77_UL_bridge_colors(bpy.types.UIList):
         row.prop(color, "use", text="")
         draw_swatch(row, color)
         row.prop(color, "label", text="", emboss=False)
+        side = row.row(align=True)
+        side.alignment = "RIGHT"
+        if color.plain and color.plain.lower() != color.label.lower():
+            plain = side.row()
+            plain.enabled = False
+            plain.label(text=color.plain)
+        if color.lonely:
+            side.label(text="", icon="UNLINKED")
 
 
 class CP77_MT_bridge_colors(bpy.types.Menu):
@@ -12567,6 +13127,8 @@ class CP77_MT_bridge_colors(bpy.types.Menu):
 
     def draw(self, context):
         for action, icon, text in (("FIND", "VIEWZOOM", "Find colours in DAZ library"),
+                                   ("RENAME", "FONTPREVIEW", "New catchy names"),
+                                   ("PLAIN", "SORTALPHA", "DAZ names"),
                                    ("ALL", "CHECKBOX_HLT", "Tick all"),
                                    ("NONE", "CHECKBOX_DEHLT", "Only the selected one")):
             color_button(self.layout, context.scene.cp77_bridge.garment, action, icon, text)
@@ -12593,7 +13155,8 @@ class CP77_OT_bridge_color(bpy.types.Operator):
     bl_label = "Colours"
     bl_options = {"REGISTER", "UNDO"}
 
-    action: EnumProperty(items=[(k, k, "") for k in ("START", "ADD", "REMOVE", "ALL", "NONE", "FIND")],
+    action: EnumProperty(items=[(k, k, "") for k in ("START", "ADD", "REMOVE", "ALL", "NONE", "FIND", "RENAME",
+                                                     "PLAIN")],
                          options={"HIDDEN", "SKIP_SAVE"})
     garment: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
@@ -12604,6 +13167,8 @@ class CP77_OT_bridge_color(bpy.types.Operator):
                 "REMOVE": "Remove the selected colour from this list",
                 "ALL": "Put all colours in the mod", "NONE": "Only keep the selected colour in the mod",
                 "FIND": "Search the DAZ library for other colours of this garment",
+                "RENAME": "New catchy names for the colours of every garment; click again for others",
+                "PLAIN": "Use the DAZ names again, such as 'Black' or '02'",
                 }[properties.action]
 
     def execute(self, _context):
@@ -12619,6 +13184,22 @@ class CP77_OT_bridge_color(bpy.types.Operator):
                     refresh_swatch(color)
                 show = next((x.strip() for x in lines if garment.get("cp77_item", "") in x), "")
                 self.report({"INFO"}, show or "Click + to make a colour")
+            elif self.action in {"RENAME", "PLAIN"}:
+                garments = [g for g in my_garments() if hasattr(g, "cp77_colors") and len(g.cp77_colors)]
+                if self.action == "RENAME":
+                    scene = bpy.context.scene
+                    scene["cp77_color_turn"] = scene.get("cp77_color_turn", 0) + 1
+                    name_colors(garments, scene["cp77_color_turn"])
+                    self.report({"INFO"}, f"Colours renamed: {', '.join(c.label for c in colors)}")
+                else:
+                    SYNCING["on"] = True
+                    try:
+                        for g in garments:
+                            for color in g.cp77_colors:
+                                if color.plain:
+                                    color.label = color.shared = color.plain
+                    finally:
+                        SYNCING["on"] = False
             elif self.action == "ADD":
                 new_color(garment)
                 refresh_swatch(colors[-1])
@@ -12698,7 +13279,7 @@ class CP77_OT_bridge_weights(WeightOperator, bpy.types.Operator):
     def work(self, _context, settings):
         collection, objects = settings.active_garment()
         source = settings.need_body()
-        skin = SkinSource(source, {b.name for b in armature_of(collection).data.bones})
+        skin = skin_source(source, {b.name for b in armature_of(collection).data.bones})
         co, tris, parts, table, names = read_weights(objects)
         mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
         new = garment_weights(co, tris, skin, settings.weight_smooth,
@@ -12743,10 +13324,10 @@ class CP77_OT_bridge_hollows(BridgeOperator, bpy.types.Operator):
         collection, objects = settings.active_garment()
         settings.pose = "rest"
         bpy.context.view_layer.update()
-        skin = SkinSource(source, {b.name for b in armature_of(collection).data.bones})
+        skin = skin_source(source, {b.name for b in armature_of(collection).data.bones})
         co, tris, parts = pack(objects)
         spanned = span_hollows(co, tris, skin, settings.hollows or 1.0, settings.gap)
-        body = Surface(*body_geometry(source))
+        body = body_surface(source)
         spanned = SmallParts(co, tris).keep(spanned, body, settings.gap)
         moved = np.linalg.norm(spanned - co, axis=1)
         move_garment(objects, parts, spanned - co)
@@ -12867,7 +13448,7 @@ class CP77_OT_bridge_tighten(WeightOperator, bpy.types.Operator):
         bpy.context.view_layer.update()
         co, tris, parts = pack(objects)
         mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
-        body = Surface(*body_geometry(source))
+        body = body_surface(source)
         gap = read_config()["settings"].get("gap", DEFAULTS["gap"])
         moved = tighten(co, tris, body, gap, mask)
         moved, _left = push_out(moved, tris, body, gap)
@@ -12892,7 +13473,7 @@ class CP77_OT_bridge_loosen(WeightOperator, bpy.types.Operator):
         bpy.context.view_layer.update()
         co, tris, parts = pack(objects)
         mask = chosen_vertices(objects, parts, len(co), settings.only_selected)
-        moved = loosen(co, tris, Surface(*body_geometry(source)), settings.loosen_by, mask)
+        moved = loosen(co, tris, body_surface(source), settings.loosen_by, mask)
         moved = SmallParts(co, tris).keep(moved)
         size = np.linalg.norm(moved - co, axis=1)
         move_garment(objects, parts, moved - co)
@@ -13093,7 +13674,7 @@ def draw_top(layout, s, context):
         if key == "SETUP":
             row.prop_enum(s, "tab", key, text="", icon="PREFERENCES")
         else:
-            row.prop_enum(s, "tab", key, text=label)
+            row.prop_enum(s, "tab", key, text=label, icon=TAB_ICONS[key])
     if s.tab in {"CLOTHES", "MOD"}:  # the part that is always open
         layout.separator(factor=0.5)
         (draw_clothes if s.tab == "CLOTHES" else draw_mod)(layout, s, context)
@@ -13155,6 +13736,12 @@ def draw_colors(layout, s, _context):
     side.menu("CP77_MT_bridge_colors", text="", icon="DOWNARROW_HLT")
     if garment.cp77_color >= len(garment.cp77_colors):
         return
+    color = garment.cp77_colors[garment.cp77_color]
+    partners = [(c.id_data, c) for c in color_partners(color)] if color.shared else []
+    if partners:
+        hint(layout, "Same colour on " + ", ".join(g.cp77_title or g.name for g, _c in partners), icon="LINKED")
+    elif color.lonely:
+        hint(layout, "No matching colour on the other parts of the set", icon="UNLINKED")
     drawn = []
     for part in garment.cp77_colors[garment.cp77_color].parts:
         if not part.material or part.material in drawn:
@@ -13238,6 +13825,45 @@ def draw_mod(layout, s, _context):
         hint(layout, *filter(None, STATUS["last"]), icon="CHECKMARK" if done else "ERROR")
 
 
+def mod_problems(s):
+    """(icon, text) of what to look at before exporting; cheap, it runs while drawing."""
+    found = []
+    garments = [g for g in bpy.data.collections if is_garment(g)]
+    chosen = [g for g in garments if getattr(g, "cp77_export", True)]
+    if not s.mod_name.strip():
+        found.append(("ERROR", "Type a mod name"))
+    if garments and not chosen:
+        found.append(("ERROR", "No garment is ticked for the mod"))
+    titles = {}
+    for g in chosen:
+        titles.setdefault((g.cp77_title or g.name).strip().lower(), []).append(g)
+        colors = list(getattr(g, "cp77_colors", ()))
+        if colors and not any(c.use for c in colors):
+            found.append(("ERROR", f"{g.cp77_title or g.name}: no colour ticked"))
+        names = [c.label.strip().lower() for c in colors if c.use]
+        if len(names) != len(set(names)):
+            found.append(("ERROR", f"{g.cp77_title or g.name}: two colours with one name"))
+    for title, same in titles.items():
+        if len(same) > 1:
+            found.append(("ERROR", f"{len(same)} garments are called '{same[0].cp77_title or same[0].name}'"))
+    lonely = sum(1 for g in chosen for c in getattr(g, "cp77_colors", ()) if c.lonely and not c.use)
+    if lonely:
+        found.append(("INFO", f"{lonely} colours without a partner are left out"))
+    looks = sum(max(1, sum(c.use for c in getattr(g, "cp77_colors", ()))) for g in chosen)
+    if chosen:
+        found.append(("INFO", f"{len(chosen)} garments, {looks} items in the game"))
+    return found
+
+
+def draw_check(layout, s, _context):
+    problems = mod_problems(s)
+    if not any(icon == "ERROR" for icon, _text in problems):
+        layout.label(text="Ready to export", icon="CHECKMARK")
+    column = layout.column(align=True)
+    for icon, text in problems:
+        column.label(text=text, icon=icon)
+
+
 def draw_store(layout, s, _context):
     layout.active = s.atelier
     row = layout.row(align=True)
@@ -13257,7 +13883,7 @@ def draw_share(layout, s, _context):
 
 def draw_mod_more(layout, s, _context):
     fields(layout, s, "prefix", "appearance", "item_files", "daz_colors",
-           *(["match_colors"] if s.daz_colors else []), "all_bodies")
+           *(["match_colors", "fancy_colors"] if s.daz_colors else []), "all_bodies")
     fields(layout, s, "support", *(["support_offset", "presses"] if s.support else []))
     fields(layout, s, "textures", *(["texture_size"] if s.textures else []))
 
@@ -13310,6 +13936,7 @@ PANELS = (  # tab, name, label ("" = no header), drawing, options
     ("FIT", "weights", "Weights", draw_weights, {"when": is_open}),
     ("FIT", "cloth", "Moving cloth", draw_cloth, {"when": is_open, "closed": True}),
     ("FIT", "conversion", "Conversion", draw_conversion, {"closed": True}),
+    ("MOD", "check", "Check", draw_check, {"when": lambda s: any(is_garment(c) for c in bpy.data.collections)}),
     ("MOD", "store", "Virtual Atelier store", draw_store, {
         "toggle": "atelier", "when": lambda s: s.item_files}),
     ("MOD", "share", "Share", draw_share, {}),
