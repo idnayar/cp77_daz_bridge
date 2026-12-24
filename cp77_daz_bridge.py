@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 0, 0),
+    "version": (6, 1, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -3964,15 +3964,22 @@ def export_garment(context, collection, path):
 
 SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 // CP77 DAZ Bridge by ryourbee. Works in DAZ Studio 4.x and 6.x.
-// Sends the clothing worn by Genesis to Blender, or only the garments that are selected.
+// Send: sends the clothing worn by Genesis to Blender, or only the garments that are selected.
+// Toolkit: a window that checks the clothing first, picks what to send, has tools for posing,
+// V's shape, unfitted clothing and dForce, and keeps the add-on and these scripts up to date.
 (function () {
-    var sTitle = "CP77 Send " + %LABEL%;
-    var sLauncher = %LAUNCHER%; // .cmd file in the jobs folder (Windows)
+    var sMode = %MODE%; // "send" or "toolkit"
+    var sTitle = (sMode === "toolkit" ? "CP77 Toolkit " : "CP77 Send ") + %LABEL%;
+    var sLaunchTweak = %LAUNCH_TWEAK%; // .cmd files in the jobs folder (Windows)
+    var sLaunchAuto = %LAUNCH_AUTO%;
     var bTweak = %TWEAK%; // true = open Blender to tweak, false = export right away
     var sBlender = %BLENDER%;
     var sAddon = %ADDON%;
     var sJobs = %JOBS%;
     var sMorph = %MORPH%;
+    var sVersion = %VERSION%;
+    var sRepo = %REPO%;
+    var sHelper = %HELPER%;
     var oSkip = /eyelash|eyebrow|brows|tear|mouth|eyes|hair|scalp|beard|genital|anatom/i;
 
     function text(sValue) {
@@ -4124,9 +4131,54 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
     }
 
-    function send(aRestore) {
-        var i, k, nOwner, oOwner, oNode, oObject, oFigure = null, oMorph = null;
-        var aAll = [], aPicked = [], aBase = [], sFigure, aItems, aPose = [], lBones, sJob, oFile, oStart;
+    // The Genesis that has V's morph: {figure, morph}, or null.
+    function findFigure() {
+        var i, oNode, oObject, oMorph;
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            oObject = oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() ? meshOf(oNode) : null;
+            oMorph = oObject ? oObject.findModifier(sMorph) : null;
+            if (oMorph && oMorph.inherits("DzMorph")) {
+                return {figure: oNode, morph: oMorph};
+            }
+        }
+        return null;
+    }
+
+    // Everything with a mesh that Genesis wears: {all: every item, picked: the selected ones, worn: visible
+    // and not hair or eyes}.
+    function wornItems(oFigure) {
+        var i, oNode, oOwner, oOut = {all: [], picked: [], worn: []};
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            if (!oNode.inherits("DzBone") && oNode.elementID !== oFigure.elementID && meshOf(oNode) &&
+                belongsTo(oNode, oFigure)) {
+                oOut.all.push(oNode);
+                if (!oNode.isVisible()) {
+                    continue;
+                }
+                oOwner = garmentOf(oNode, oFigure);
+                if (oNode.isSelected() || (oOwner && oOwner.isSelected())) {
+                    oOut.picked.push(oNode);
+                }
+                if (!oSkip.test(oNode.getLabel())) {
+                    oOut.worn.push(oNode);
+                }
+            }
+        }
+        return oOut;
+    }
+
+    function noFigure() {
+        MessageBox.information("No Genesis with the morph " + sMorph + " in this scene.\n" +
+            "Load Genesis, dress it and run this again. If Genesis is already there, " +
+            "reload the scene.", sTitle, "&OK");
+    }
+
+    // aChosen: the items to send; without it, the selected garments or else everything worn.
+    function send(aRestore, aChosen) {
+        var i, k, nOwner, oOwner, oNode, oObject, oFigure, oMorph, oFound, oWorn;
+        var aBase = [], sFigure, aItems, aPose = [], lBones, sJob, oFile, oStart;
 
         function setFor(oControl, nValue) {
             if (oControl && Math.abs(oControl.getValue() - nValue) > 0.0001) {
@@ -4135,40 +4187,22 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
 
-        // ---- find the Genesis that has V's morph
-        for (i = 0; i < Scene.getNumNodes() && !oFigure; i++) {
-            oNode = Scene.getNode(i);
-            oObject = oNode.inherits("DzSkeleton") && !oNode.getFollowTarget() ? meshOf(oNode) : null;
-            oMorph = oObject ? oObject.findModifier(sMorph) : null;
-            if (oMorph && oMorph.inherits("DzMorph")) {
-                oFigure = oNode;
-            }
+        oFound = findFigure();
+        if (!oFound) {
+            noFigure();
+            return false;
         }
-        if (!oFigure) {
-            MessageBox.information("No Genesis with the morph " + sMorph + " in this scene.\n" +
-                "Load Genesis, dress it and run this again. If Genesis is already there, " +
-                "reload the scene.", sTitle, "&OK");
-            return;
+        oFigure = oFound.figure;
+        oMorph = oFound.morph;
+        if (aChosen) {
+            aItems = aChosen;
+        } else {
+            oWorn = wornItems(oFigure);
+            aItems = oWorn.picked.length ? oWorn.picked : oWorn.worn;
         }
-
-        // ---- garments to send
-        for (i = 0; i < Scene.getNumNodes(); i++) {
-            oNode = Scene.getNode(i);
-            if (!oNode.inherits("DzBone") && oNode.elementID !== oFigure.elementID && oNode.isVisible() &&
-                meshOf(oNode) && belongsTo(oNode, oFigure)) {
-                oOwner = garmentOf(oNode, oFigure);
-                if (oNode.isSelected() || (oOwner && oOwner.isSelected())) {
-                    aPicked.push(oNode);
-                }
-                if (!oSkip.test(oNode.getLabel())) {
-                    aAll.push(oNode);
-                }
-            }
-        }
-        aItems = aPicked.length ? aPicked : aAll;
         if (!aItems.length) {
             MessageBox.information("Genesis is not wearing any clothing.", sTitle, "&OK");
-            return;
+            return false;
         }
 
         // ---- base resolution first: every update after this is much faster, and it is put back afterwards
@@ -4257,15 +4291,20 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         oFile.writeLine("]}");
         oFile.close();
-        if (sLauncher) {
+        if (launcher()) {
             oStart = new DzFile(sJob + "/open.cmd");
             if (oStart.open(DzFile.WriteOnly)) {
-                oStart.writeLine("@call \"%~dp0..\\" + sLauncher + "\" \"%~dp0.\"");
+                oStart.writeLine("@call \"%~dp0..\\" + launcher() + "\" \"%~dp0.\"");
                 oStart.close();
             }
         }
         restore(aRestore);
         launch(sJob);
+        return true;
+    }
+
+    function launcher() {
+        return bTweak ? sLaunchTweak : sLaunchAuto;
     }
 
     // ---- start Blender, independent of DAZ Studio
@@ -4279,7 +4318,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     function launch(sJob) {
-        if (sLauncher && started(["cmd.exe", "/c", (sJob + "/open.cmd").replace(/\//g, "\\")])) {
+        if (launcher() && started(["cmd.exe", "/c", (sJob + "/open.cmd").replace(/\//g, "\\")])) {
             return;
         }
         if (started(bTweak ?
@@ -4303,10 +4342,509 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             "\n\nLog: " + sJobs + "/daz_error.txt", sTitle, "&OK");
     }
 
+    // ================================================================== toolkit
+    var oSettings = new DzAppSettings("CP77DazBridge");
+    var STYLE =
+        "QDialog, QWidget { background: #17181c; color: #e4e4e7; font-size: 12px; }" +
+        "QGroupBox { border: 1px solid #2c2e35; border-radius: 6px; margin-top: 14px; padding: 8px 6px 6px 6px; }" +
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #fcee0a; font-weight: bold; }" +
+        "QPushButton { background: #24262d; border: 1px solid #34363e; border-radius: 4px; padding: 5px 10px; }" +
+        "QPushButton:hover { border-color: #fcee0a; }" +
+        "QPushButton:pressed { background: #2f3139; }" +
+        "QPushButton#primary { background: #fcee0a; color: #111; border: none; font-weight: bold; }" +
+        "QPushButton#primary:hover { background: #fff35a; }" +
+        "QComboBox { background: #202228; border: 1px solid #34363e; border-radius: 4px; padding: 3px 6px; }" +
+        "QTreeView, QListView, Q3ListView, QTreeWidget { background: #1c1e23; alternate-background-color: #202228; " +
+        "border: 1px solid #2c2e35; border-radius: 4px; selection-background-color: #0e7490; }" +
+        "QHeaderView::section { background: #202228; color: #a1a1aa; border: none; padding: 4px; }" +
+        "QLabel#title { font-size: 17px; font-weight: bold; color: #fcee0a; }" +
+        "QLabel#hint { color: #8b8d96; }" +
+        "QLabel#news { color: #22d3ee; font-weight: bold; }";
+
+    function named(wWidget, sName) {
+        try {
+            wWidget.getWidget().objectName = sName;
+        } catch (ignore) {}
+        return wWidget;
+    }
+
+    function label(wParent, sText, sName) {
+        var w = new DzLabel(wParent);
+        w.text = sText;
+        w.wordWrap = true;
+        return sName ? named(w, sName) : w;
+    }
+
+    function button(wParent, sText, sTip, fClick) {
+        var w = new DzPushButton(wParent);
+        w.text = sText;
+        w.toolTip = sTip || "";
+        connect(w, "clicked()", function () {
+            try {
+                fClick();
+            } catch (oError) {
+                try {
+                    clearBusyCursor();
+                } catch (ignore) {}
+                MessageBox.warning(String(oError), sTitle, "&OK");
+            }
+        });
+        return w;
+    }
+
+    function row(wParent) {
+        var w = new DzWidget(wParent);
+        var l = new DzHBoxLayout(w);
+        l.margin = 0;
+        return {widget: w, layout: l};
+    }
+
+    // ---- files and processes
+    function wait(oProc, nSeconds) { // true when it finished in time
+        var n;
+        for (n = 0; n < nSeconds * 10 && oProc.isRunning(); n++) {
+            sleep(100);
+            processEvents();
+        }
+        return !oProc.isRunning();
+    }
+
+    function readText(sPath) {
+        var sText = "", oFile = new DzFile(sPath);
+        try {
+            if (oFile.open(DzFile.ReadOnly)) {
+                sText = String(oFile.read());
+                oFile.close();
+            }
+        } catch (ignore) {}
+        return sText.replace(/\r/g, "");
+    }
+
+    function removeFile(sPath) {
+        try {
+            var oFile = new DzFile(sPath);
+            if (oFile.exists()) {
+                oFile.remove();
+            }
+        } catch (ignore) {}
+    }
+
+    function fileExists(sPath) {
+        try {
+            return new DzFileInfo(sPath).exists();
+        } catch (oError) {
+            return true; // cannot tell: do not warn
+        }
+    }
+
+    function openPath(sPath) {
+        try {
+            App.showURL("file:///" + encodeURI(sPath.replace(/\\/g, "/")));
+        } catch (oError) {
+            MessageBox.information(sPath, sTitle, "&OK");
+        }
+    }
+
+    // ---- updates
+    function numbers(sVersionText) {
+        var a = String(sVersionText || "").split("."), i;
+        for (i = 0; i < 3; i++) {
+            a[i] = parseInt(a[i], 10) || 0;
+        }
+        return a;
+    }
+
+    function isNewer(sA, sB) {
+        var a = numbers(sA), b = numbers(sB), i;
+        for (i = 0; i < 3; i++) {
+            if (a[i] !== b[i]) {
+                return a[i] > b[i];
+            }
+        }
+        return false;
+    }
+
+    // The version on GitHub, read from the top of the add-on file; "" when it cannot be reached.
+    function latestVersion() {
+        var oProc, aMatch, sFile = sJobs + "/latest_version.txt";
+        if (!sRepo) {
+            return "";
+        }
+        removeFile(sFile);
+        try {
+            oProc = new DzProcess(["curl", "-s", "-L", "--max-time", "8", "-r", "0-4000", "-o", sFile,
+                "https://raw.githubusercontent.com/" + sRepo + "/HEAD/cp77_daz_bridge.py"]);
+            if (oProc.start() === false) {
+                return "";
+            }
+            wait(oProc, 10);
+        } catch (oError) {
+            return "";
+        }
+        aMatch = /"version":\s*\((\d+),\s*(\d+),\s*(\d+)\)/.exec(readText(sFile));
+        removeFile(sFile);
+        return aMatch ? aMatch[1] + "." + aMatch[2] + "." + aMatch[3] : "";
+    }
+
+    // Once a day at most, or every time when asked.
+    function newVersion(bNow) {
+        var nNow = Math.floor(new Date().getTime() / 1000), sLatest;
+        if (bNow || nNow - oSettings.getIntValue("lastCheck", 0) > 86400) {
+            sLatest = latestVersion();
+            if (sLatest) {
+                oSettings.setIntValue("lastCheck", nNow);
+                oSettings.setStringValue("latest", sLatest);
+            }
+        } else {
+            sLatest = oSettings.getStringValue("latest", "");
+        }
+        return isNewer(sLatest, sVersion) ? sLatest : "";
+    }
+
+    // Blender downloads the add-on and writes new DAZ scripts, in the background.
+    function runUpdate(sNew) {
+        var oProc, aLines, sResult = sJobs + "/update_result.txt";
+        if (MessageBox.question("Update CP77 DAZ Bridge from " + sVersion + " to " + sNew + "?\n\n" +
+            "Blender updates the add-on in the background and writes new scripts for DAZ Studio. It takes " +
+            "about a minute. The old add-on is kept as a backup.", sTitle, "&Update", "&Not now") !== 0) {
+            return false;
+        }
+        removeFile(sResult);
+        try {
+            oProc = new DzProcess([sBlender, "-b", "--python", sAddon, "--", "--update", "--result", sResult]);
+            if (oProc.start() === false) {
+                throw "not started";
+            }
+        } catch (oError) {
+            MessageBox.warning("Blender could not be started:\n" + sBlender, sTitle, "&OK");
+            return false;
+        }
+        setBusyCursor();
+        wait(oProc, 300);
+        clearBusyCursor();
+        aLines = readText(sResult).split("\n");
+        if (aLines[0] === "ok") {
+            oSettings.setStringValue("latest", aLines[1] || sNew);
+            MessageBox.information((aLines[2] || "Updated to " + sNew + ".") + "\n\nOpen the toolkit again " +
+                "to use the new version. Restart Blender if it is open.", sTitle, "&OK");
+            return true;
+        }
+        MessageBox.warning("The update did not work.\n\n" + (aLines[2] || aLines[0] || "Blender gave no answer."),
+            sTitle, "&OK");
+        return false;
+    }
+
+    // ---- checks
+    function smoothed(oObject) {
+        var i;
+        for (i = 0; i < oObject.getNumModifiers(); i++) {
+            if (oObject.getModifier(i).inherits("DzMeshSmoothModifier")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function missingTextures(oObject) {
+        var i, j, oShape = oObject.getCurrentShape(), oMaterial, oProperty, oTexture, sFile, nMissing = 0;
+        var oSeen = {};
+        for (i = 0; i < oShape.getNumMaterials(); i++) {
+            oMaterial = oShape.getMaterial(i);
+            for (j = 0; j < oMaterial.getNumProperties(); j++) {
+                oProperty = oMaterial.getProperty(j);
+                oTexture = null;
+                if (oProperty.inherits("DzImageProperty")) {
+                    oTexture = oProperty.getValue();
+                } else if (oProperty.inherits("DzNumericProperty") && oProperty.isMapped()) {
+                    oTexture = oProperty.getMapValue();
+                }
+                sFile = oTexture ? oTexture.getFilename() : "";
+                if (sFile && !oSeen[sFile]) {
+                    oSeen[sFile] = true;
+                    nMissing += fileExists(sFile) ? 0 : 1;
+                }
+            }
+        }
+        return nMissing;
+    }
+
+    // Short notes for the list: what Blender will do differently, or what to look at.
+    function notesOf(oNode) {
+        var aNotes = [], oObject = meshOf(oNode), nMissing, oLod;
+        var nCount = oObject.getCurrentShape().getGeometry().getNumVertices();
+        if (!oNode.isVisible()) {
+            aNotes.push("hidden");
+        }
+        if (oSkip.test(oNode.getLabel())) {
+            aNotes.push("hair, eyes or anatomy");
+        }
+        if (hasDForce(oObject)) {
+            aNotes.push("dForce: simulate first");
+        }
+        if (nCount > 40000) {
+            aNotes.push("dense: Blender simplifies it");
+        }
+        nMissing = missingTextures(oObject);
+        if (nMissing) {
+            aNotes.push(nMissing + (nMissing === 1 ? " texture" : " textures") + " missing");
+        }
+        try {
+            oLod = oObject.getCurrentShape().getLODControl();
+            if (oLod && oLod.getValue() > 0) {
+                aNotes.push("SubD: sent at base resolution");
+            }
+        } catch (ignore) {}
+        if (smoothed(oObject)) {
+            aNotes.push("smoothing");
+        }
+        return aNotes.length ? aNotes.join(", ") : "ready";
+    }
+
+    // Figures in the scene that should be worn by Genesis but are not fitted to it.
+    function looseClothing(oFigure) {
+        var i, oNode, oObject, aOut = [];
+        for (i = 0; i < Scene.getNumNodes(); i++) {
+            oNode = Scene.getNode(i);
+            oObject = oNode.inherits("DzSkeleton") ? meshOf(oNode) : null;
+            if (oObject && oNode.elementID !== oFigure.elementID && !oNode.getFollowTarget() &&
+                !oNode.getNodeParent() && !/genesis/i.test(oNode.getLabel()) && !oObject.findModifier(sMorph)) {
+                aOut.push(oNode);
+            }
+        }
+        return aOut;
+    }
+
+    // ---- tools
+    function zeroPose(oFigure) {
+        var i, k, lBones = oFigure.getAllBones(), aControls;
+        beginUndo();
+        for (i = 0; i < lBones.length; i++) {
+            aControls = [lBones[i].getXRotControl(), lBones[i].getYRotControl(), lBones[i].getZRotControl(),
+                lBones[i].getXPosControl(), lBones[i].getYPosControl(), lBones[i].getZPosControl()];
+            for (k = 0; k < aControls.length; k++) {
+                if (aControls[k] && aControls[k].getValue() !== 0) {
+                    aControls[k].setValue(0);
+                }
+            }
+        }
+        acceptUndo("CP77 zero pose");
+    }
+
+    function previewShape(oMorph, wButton) {
+        var oChannel = oMorph.getValueChannel(), bOn = oChannel.getValue() < 0.5;
+        beginUndo();
+        oChannel.setValue(bOn ? 1 : 0);
+        acceptUndo("CP77 preview V's body");
+        wButton.text = bOn ? "Show Genesis shape" : "Show V's shape";
+    }
+
+    function runHelper() {
+        try {
+            var oScript = new DzScript();
+            if (oScript.loadFromFile(sHelper)) {
+                oScript.execute();
+                return;
+            }
+        } catch (ignore) {}
+        MessageBox.information("Run Scripts > CP77 > CP77 dForce Helper.", sTitle, "&OK");
+    }
+
+    // ---- the window
+    function toolkit() {
+        var i, oFound, oFigure, oWorn, aRows = [], aLoose, sNew, oChoice = {send: false};
+        var wDlg, wBox, lBox, wList, oRow, oLine, wMode, wShape, wNews, wUpdate, oMorph;
+        oFound = findFigure();
+        if (!oFound) {
+            noFigure();
+            return;
+        }
+        oFigure = oFound.figure;
+        oMorph = oFound.morph;
+        sNew = newVersion(false);
+
+        wDlg = new DzBasicDialog();
+        wDlg.caption = sTitle + "  " + sVersion;
+        try {
+            wDlg.getWidget().styleSheet = STYLE;
+        } catch (ignore) {}
+
+        wBox = new DzWidget(wDlg);
+        lBox = new DzVBoxLayout(wBox);
+        lBox.margin = 2;
+        lBox.addWidget(label(wBox, "CP77 Toolkit", "title"));
+        lBox.addWidget(label(wBox, "Check the clothing on " + oFigure.getLabel() + ", tick what goes to " +
+            "Blender and send it. Hidden items, hair and eyes are left unticked.", "hint"));
+        oLine = row(wBox);
+        wNews = label(oLine.widget, sNew ? "Version " + sNew + " is available." : "Version " + sVersion,
+            sNew ? "news" : "hint");
+        oLine.layout.addWidget(wNews);
+        oLine.layout.addStretch(1);
+        wUpdate = button(oLine.widget, sNew ? "Update now" : "Check for updates",
+            "Updates the Blender add-on and these DAZ scripts from GitHub", function () {
+                var sFound = sNew || newVersion(true);
+                if (!sFound) {
+                    wNews.text = "Version " + sVersion + " is the latest.";
+                    return;
+                }
+                sNew = sFound;
+                wNews.text = "Version " + sNew + " is available.";
+                wUpdate.text = "Update now";
+                if (runUpdate(sNew)) {
+                    wDlg.reject();
+                }
+            });
+        if (sNew) {
+            named(wUpdate, "primary");
+        }
+        oLine.layout.addWidget(wUpdate);
+        lBox.addWidget(oLine.widget);
+        wDlg.addWidget(wBox);
+
+        // clothing
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Clothing";
+        lBox = new DzVBoxLayout(wBox);
+        wList = new DzListView(wBox);
+        wList.addColumn("Item");
+        wList.addColumn("Vertices");
+        wList.addColumn("Notes");
+        wList.allColumnsShowFocus = true;
+        try {
+            wList.setSorting(-1);
+        } catch (ignore) {}
+        wList.setColumnWidth(0, 230);
+        wList.setColumnWidth(1, 70);
+        wList.setColumnWidth(2, 300);
+        wList.minHeight = 220;
+        oWorn = wornItems(oFigure);
+        for (i = oWorn.all.length - 1; i >= 0; i--) { // each new row goes on top
+            oRow = new DzCheckListItem(wList, DzCheckListItem.CheckBox, i);
+            oRow.setText(0, oWorn.all[i].getLabel());
+            oRow.setText(1, String(meshOf(oWorn.all[i]).getCurrentShape().getGeometry().getNumVertices()));
+            oRow.setText(2, notesOf(oWorn.all[i]));
+            oRow.on = oWorn.all[i].isVisible() && !oSkip.test(oWorn.all[i].getLabel());
+            aRows.unshift({node: oWorn.all[i], row: oRow});
+        }
+        lBox.addWidget(wList);
+        oLine = row(wBox);
+        oLine.layout.addWidget(button(oLine.widget, "Tick all", "", function () {
+            for (i = 0; i < aRows.length; i++) {
+                aRows[i].row.on = true;
+            }
+        }));
+        oLine.layout.addWidget(button(oLine.widget, "Only selected", "Tick only what is selected in the scene",
+            function () {
+                var k;
+                for (k = 0; k < aRows.length; k++) {
+                    aRows[k].row.on = aRows[k].node.isSelected() || (garmentOf(aRows[k].node, oFigure) !== null &&
+                        garmentOf(aRows[k].node, oFigure).isSelected());
+                }
+            }));
+        aLoose = looseClothing(oFigure);
+        if (aLoose.length) {
+            oLine.layout.addWidget(button(oLine.widget, "Fit " + aLoose.length + " loose item" +
+                (aLoose.length > 1 ? "s" : ""), "Clothing in the scene that is not fitted to Genesis, so it " +
+                "would not be sent", function () {
+                    var k, aNames = [];
+                    for (k = 0; k < aLoose.length; k++) {
+                        aNames.push(aLoose[k].getLabel());
+                    }
+                    if (MessageBox.question("Fit to " + oFigure.getLabel() + ":\n" + aNames.join("\n"), sTitle,
+                        "&Fit", "&Cancel") !== 0) {
+                        return;
+                    }
+                    beginUndo();
+                    for (k = 0; k < aLoose.length; k++) {
+                        aLoose[k].setFollowTarget(oFigure);
+                    }
+                    acceptUndo("CP77 fit clothing");
+                    MessageBox.information("Fitted. Open the toolkit again to see them in the list.", sTitle, "&OK");
+                }));
+        }
+        oLine.layout.addStretch(1);
+        lBox.addWidget(oLine.widget);
+        wDlg.addWidget(wBox);
+
+        // tools
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Tools";
+        lBox = new DzVBoxLayout(wBox);
+        oLine = row(wBox);
+        wShape = button(oLine.widget, oMorph.getValueChannel().getValue() < 0.5 ? "Show V's shape" :
+            "Show Genesis shape", "Turns V's body morph on or off, to see how the clothing fits", function () {
+                previewShape(oMorph, wShape);
+            });
+        oLine.layout.addWidget(wShape);
+        oLine.layout.addWidget(button(oLine.widget, "Zero pose", "Puts every bone back to zero (can be undone)",
+            function () {
+                zeroPose(oFigure);
+            }));
+        oLine.layout.addWidget(button(oLine.widget, "dForce Helper", "Opens the dForce Helper", runHelper));
+        oLine.layout.addWidget(button(oLine.widget, "Jobs folder", "Where sent clothing is kept", function () {
+            openPath(sJobs);
+        }));
+        oLine.layout.addWidget(button(oLine.widget, "Last report", "The report of the last export", function () {
+            if (fileExists(sJobs + "/last_report.txt") && readText(sJobs + "/last_report.txt")) {
+                openPath(sJobs + "/last_report.txt");
+            } else {
+                MessageBox.information("There is no report yet.", sTitle, "&OK");
+            }
+        }));
+        oLine.layout.addStretch(1);
+        lBox.addWidget(oLine.widget);
+        wDlg.addWidget(wBox);
+
+        // send
+        wBox = new DzGroupBox(wDlg);
+        wBox.title = "Send";
+        lBox = new DzVBoxLayout(wBox);
+        oLine = row(wBox);
+        wMode = new DzComboBox(oLine.widget);
+        wMode.addItem("Open in Blender to tweak");
+        wMode.addItem("Export the mod right away");
+        wMode.currentItem = oSettings.getIntValue("mode", bTweak ? 0 : 1);
+        oLine.layout.addWidget(wMode);
+        oLine.layout.addStretch(1);
+        oLine.layout.addWidget(named(button(oLine.widget, "Send to Blender", "Sends the ticked items", function () {
+            var k, nCount = 0;
+            for (k = 0; k < aRows.length; k++) {
+                nCount += aRows[k].row.on ? 1 : 0;
+            }
+            if (!nCount) {
+                MessageBox.information("Tick at least one item.", sTitle, "&OK");
+                return;
+            }
+            oChoice.send = true;
+            wDlg.accept();
+        }), "primary"));
+        lBox.addWidget(oLine.widget);
+        wDlg.addWidget(wBox);
+
+        wDlg.setAcceptButtonText("Close");
+        wDlg.showCancelButton(false);
+        wDlg.exec();
+        if (!oChoice.send) {
+            return;
+        }
+        oSettings.setIntValue("mode", wMode.currentItem);
+        bTweak = wMode.currentItem === 0;
+        var aChosen = [];
+        for (i = 0; i < aRows.length; i++) {
+            if (aRows[i].row.on) {
+                aChosen.push(aRows[i].node);
+            }
+        }
+        send(aChanged, aChosen);
+    }
+
     var oProcess = null;
     var aChanged = [];
     try {
-        send(aChanged);
+        if (sMode === "toolkit") {
+            toolkit();
+        } else {
+            send(aChanged);
+        }
         restore(aChanged);
     } catch (oError) {
         restore(aChanged);
@@ -6882,21 +7420,28 @@ def prepare(settings, paths):
 
 
 def write_send_scripts(key, body, jobs, roots):
-    """Write the CP77 Send scripts of one body to each DAZ library."""
+    """Write the CP77 scripts of one body to each DAZ library: Send, Send (auto export) and Toolkit."""
     written = []
-    for tweak in (True, False):
+    try:
+        repo = repo_name(read_config()["settings"].get("repo") or "idnayar/cp77_daz_bridge")
+    except (ValueError, OSError, KeyError):
+        repo = "idnayar/cp77_daz_bridge"
+    launchers = {tweak: write_launcher(Path(jobs), tweak) if os.name == "nt" else "" for tweak in (True, False)}
+    for mode, tweak, name in (("send", True, f"CP77 Send {key}"), ("send", False, f"CP77 Send {key} (auto export)"),
+                              ("toolkit", True, f"CP77 Toolkit {key}")):
         values = {"BLENDER": Path(bpy.app.binary_path).as_posix(),
                   "ADDON": Path(__file__).resolve().as_posix(), "JOBS": Path(jobs).as_posix(),
                   "MORPH": body.get("morph", f"CP77_{key}"), "LABEL": body["label"], "TWEAK": tweak,
-                  "LAUNCHER": write_launcher(Path(jobs), tweak) if os.name == "nt" else ""}
+                  "MODE": mode, "LAUNCH_TWEAK": launchers[True], "LAUNCH_AUTO": launchers[False],
+                  "VERSION": version_text(bl_info["version"]), "REPO": repo}
         text = SEND_SCRIPT
-        for name, value in values.items():
-            text = text.replace(f"%{name}%", json.dumps(value))
+        for field, value in values.items():
+            text = text.replace(f"%{field}%", json.dumps(value))
         for root in roots:
-            name = f"CP77 Send {key}" + ("" if tweak else " (auto export)")
             target = Path(root) / "Scripts" / "CP77" / f"{name}.dsa"
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            helper = (target.parent / "CP77 dForce Helper.dsa").as_posix()
+            target.write_text(text.replace("%HELPER%", json.dumps(helper)), encoding="utf-8")
             written.append(target)
             for old in (f" Kirim {key}", f" Kirim {key} (langsung jadi)", f"_{key}",
                         f"_{key}_Lepas", f"_{key}_Kepala", f"_{key}_Kepala_Lepas"):
@@ -6913,11 +7458,11 @@ def script_stamp():
     return [*bl_info["version"], bpy.app.binary_path]
 
 
-def refresh_scripts():
+def refresh_scripts(force=False):
     """Rewrite the DAZ scripts after the add-on or Blender itself was updated."""
     try:
         config = read_config()
-        if config.get("scripts") == script_stamp() or not config["bodies"]:
+        if (config.get("scripts") == script_stamp() and not force) or not config["bodies"]:
             return
         for key, body in config["bodies"].items():
             roots = [r for r in body.get("roots", []) if Path(r).is_dir()]
@@ -10820,6 +11365,7 @@ def open_job(job):
         lines += ["", "Colours", *safe_colors(garments, config)]
         lines.append(f"  found in {time.monotonic() - begun:.0f} s")
     lines.append(f"All clothing opened in {time.monotonic() - started:.0f} s")
+    keep_last_report("\n".join(["CP77 DAZ Bridge: clothing opened", "", *lines, ""]))
     if hasattr(bpy.context.scene, "cp77_bridge"):
         settings = bpy.context.scene.cp77_bridge
         settings.body = body
@@ -10910,7 +11456,18 @@ def rebuild_garment(old, settings):
 def write_report(folder, lines, done, failed):
     text = "\n".join([f"CP77 DAZ Bridge: {done} done, {failed} failed", "", *lines, ""])
     (folder / "REPORT.txt").write_text(text, encoding="utf-8")
+    keep_last_report(text)
     print(text, flush=True)
+
+
+def keep_last_report(text):
+    """A copy in the jobs folder, for Last report in the DAZ toolkit."""
+    try:
+        jobs = Path(read_config().get("jobs", ""))
+        if jobs.is_dir():
+            (jobs / "last_report.txt").write_text(text, encoding="utf-8")
+    except (OSError, ValueError):
+        pass
 
 
 def finish_all(garments, body, config, project=None):
@@ -11999,12 +12556,53 @@ def open_folder(folder):
         os.startfile(folder)  # Windows only
 
 
+def update_from_daz(result):
+    """The DAZ toolkit asked for an update: install it and let the new version write new DAZ scripts."""
+    def answer(*lines):
+        if result:
+            Path(result).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print("[CP77]", " / ".join(lines), flush=True)
+
+    try:
+        repo = read_config()["settings"].get("repo") or "idnayar/cp77_daz_bridge"
+        version, data = fetch_release(repo)
+        if version <= bl_info["version"]:
+            refresh_scripts(force=True)
+            answer("ok", version_text(bl_info["version"]),
+                   f"Version {version_text(bl_info['version'])} is already the latest; the DAZ scripts were renewed.")
+            return
+        target = Path(__file__).resolve()
+        shutil.copy2(target, config_folder() / f"backup_{version_text(bl_info['version'])}.py")
+        fresh = target.with_suffix(".new")
+        fresh.write_bytes(data)
+        os.replace(fresh, target)
+        try:  # the new version writes its own DAZ scripts
+            done = subprocess.run([bpy.app.binary_path, "-b", "--python", str(target), "--", "--write-scripts"],
+                                  capture_output=True, text=True, timeout=240).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            done = False
+        note = "" if done else " The DAZ scripts are renewed the next time Blender opens."
+        answer("ok", version_text(version), f"Updated to version {version_text(version)}.{note}")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        answer("failed", "", str(error))
+
+
 def command_line():
-    """Called by the DAZ script: blender [-b] --python this_file.py -- --job folder [--tweak]"""
+    """Called by the DAZ script: blender [-b] --python this_file.py -- --job folder [--tweak]
+
+    Also: --update [--result file] (install the latest version) and --write-scripts (renew the DAZ scripts).
+    """
     arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    if "--update" in arguments:
+        update_from_daz(arguments[arguments.index("--result") + 1] if "--result" in arguments[:-1] else "")
+        return True
+    if "--write-scripts" in arguments:
+        refresh_scripts(force=True)
+        return True
     if "--job" not in arguments:
         return False
     job = arguments[arguments.index("--job") + 1]
+    refresh_scripts()  # after an update, also when Blender only runs in the background
     if "--tweak" not in arguments:
         folder, _done, _failed = run_job(job)
         open_folder(folder)
