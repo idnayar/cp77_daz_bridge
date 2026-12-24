@@ -20,31 +20,22 @@ typedef struct {
     int *tris; int nt;
     int *order;          /* triangle order in the tree */
     Node *nodes; int nn;
+    float *box;          /* per triangle: lo[3], hi[3] */
+    double *centre;      /* per triangle */
+    double *flat;        /* per triangle: unit face normal */
 } Tree;
 
-static void tri_box(const Tree *t, int f, float *lo, float *hi) {
-    int k, j;
-    for (j = 0; j < 3; j++) { lo[j] = FLT_MAX; hi[j] = -FLT_MAX; }
-    for (k = 0; k < 3; k++) {
-        const double *p = t->co + 3 * t->tris[3 * f + k];
-        for (j = 0; j < 3; j++) {
-            if (p[j] < lo[j]) lo[j] = (float)p[j];
-            if (p[j] > hi[j]) hi[j] = (float)p[j];
-        }
-    }
-}
 
-static double *cent;
 /* Reorder so that a[k] has the k-th smallest centre along the axis, smaller ones before it,
    larger ones after it (quickselect): far cheaper than sorting at every level. */
-static void select_median(int *a, int n, int k, int axis) {
+static void select_median(const double *c, int *a, int n, int k, int axis) {
     int lo = 0, hi = n - 1;
     while (hi > lo) {
-        double pivot = cent[3 * a[(lo + hi) / 2] + axis];
+        double pivot = c[3 * a[(lo + hi) / 2] + axis];
         int i = lo, j = hi, tmp;
         while (i <= j) {
-            while (cent[3 * a[i] + axis] < pivot) i++;
-            while (cent[3 * a[j] + axis] > pivot) j--;
+            while (c[3 * a[i] + axis] < pivot) i++;
+            while (c[3 * a[j] + axis] > pivot) j--;
             if (i <= j) { tmp = a[i]; a[i] = a[j]; a[j] = tmp; i++; j--; }
         }
         if (k <= j) hi = j;
@@ -53,66 +44,145 @@ static void select_median(int *a, int n, int k, int axis) {
     }
 }
 
-static int build_node(Tree *t, int first, int count) {
-    int me = t->nn++, i, j, axis = 0, half;
-    Node *n = &t->nodes[me];
-    float lo[3], hi[3], clo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, chi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (j = 0; j < 3; j++) { n->lo[j] = FLT_MAX; n->hi[j] = -FLT_MAX; }
-    for (i = first; i < first + count; i++) {
-        int f = t->order[i];
-        tri_box(t, f, lo, hi);
-        for (j = 0; j < 3; j++) {
-            if (lo[j] < n->lo[j]) n->lo[j] = lo[j];
-            if (hi[j] > n->hi[j]) n->hi[j] = hi[j];
-            if (cent[3 * f + j] < clo[j]) clo[j] = (float)cent[3 * f + j];
-            if (cent[3 * f + j] > chi[j]) chi[j] = (float)cent[3 * f + j];
-        }
-    }
-    for (j = 0; j < 3; j++) { /* a little wider: float boxes must never cut off the true nearest */
-        float pad = 1e-6f + 1e-6f * (fabsf(n->lo[j]) + fabsf(n->hi[j]));
-        n->lo[j] -= pad; n->hi[j] += pad;
-    }
-    if (count <= 4) { n->left = first; n->count = count; return me; }
-    for (j = 1; j < 3; j++) if (chi[j] - clo[j] > chi[axis] - clo[axis]) axis = j;
-    half = count / 2;
-    select_median(t->order + first, count, half, axis);
-    n->count = 0;
-    build_node(t, first, half);              /* left child is me + 1 */
-    t->nodes[me].left = build_node(t, first + half, count - half);
-    return me;
+/* Node 'me' covers order[first .. first+count); a subtree of c triangles uses at most 2c-1 nodes,
+   so the left child is me+1 and the right child me+2*half: subtrees never share nodes and can
+   be built at the same time. */
+static void build_node(Tree *t, int me, int first, int count);
+
+typedef struct { Tree *t; int me, first, count; } Task;
+
+#ifdef _WIN32
+static DWORD WINAPI build_task(LPVOID arg) {
+#else
+static void *build_task(void *arg) {
+#endif
+    Task *k = (Task *)arg;
+    build_node(k->t, k->me, k->first, k->count);
+    return 0;
 }
 
-EXPORT int cp77_version(void) { return 2; }
+static void box_of(Tree *t, Node *n, int first, int count, float *clo, float *chi) {
+    int i, j;
+    for (j = 0; j < 3; j++) { n->lo[j] = FLT_MAX; n->hi[j] = -FLT_MAX; clo[j] = FLT_MAX; chi[j] = -FLT_MAX; }
+    for (i = first; i < first + count; i++) {
+        int f = t->order[i];
+        const float *b = t->box + 6 * f;
+        for (j = 0; j < 3; j++) {
+            float c = (float)t->centre[3 * f + j];
+            if (b[j] < n->lo[j]) n->lo[j] = b[j];
+            if (b[3 + j] > n->hi[j]) n->hi[j] = b[3 + j];
+            if (c < clo[j]) clo[j] = c;
+            if (c > chi[j]) chi[j] = c;
+        }
+    }
+}
+
+static void build_node(Tree *t, int me, int first, int count) {
+    Node *n = &t->nodes[me];
+    float clo[3], chi[3];
+    int j, axis = 0, half;
+    box_of(t, n, first, count, clo, chi);
+    if (count <= 4) { n->left = first; n->count = count; return; }
+    for (j = 1; j < 3; j++) if (chi[j] - clo[j] > chi[axis] - clo[axis]) axis = j;
+    half = count / 2;
+    select_median(t->centre, t->order + first, count, half, axis);
+    n->count = 0;
+    n->left = me + 2 * half;  /* right child */
+    build_node(t, me + 1, first, half);
+    build_node(t, me + 2 * half, first + half, count - half);
+}
+
+/* The top levels are split on one thread, then the parts are built on all cores. */
+static void build_tree(Tree *t) {
+    Task tasks[16];
+    int count = 0, level, k, j, axis;
+    float clo[3], chi[3];
+    tasks[count].t = t; tasks[count].me = 0; tasks[count].first = 0; tasks[count].count = t->nt; count++;
+    for (level = 0; level < 3 && t->nt > 20000; level++) {
+        int made = 0;
+        Task next[16];
+        for (k = 0; k < count; k++) {
+            Task *task = &tasks[k];
+            Node *n = &t->nodes[task->me];
+            int half = task->count / 2;
+            box_of(t, n, task->first, task->count, clo, chi);
+            axis = 0;
+            for (j = 1; j < 3; j++) if (chi[j] - clo[j] > chi[axis] - clo[axis]) axis = j;
+            select_median(t->centre, t->order + task->first, task->count, half, axis);
+            n->count = 0;
+            n->left = task->me + 2 * half;
+            next[made].t = t; next[made].me = task->me + 1; next[made].first = task->first; next[made].count = half; made++;
+            next[made].t = t; next[made].me = task->me + 2 * half; next[made].first = task->first + half;
+            next[made].count = task->count - half; made++;
+        }
+        memcpy(tasks, next, sizeof(Task) * made);
+        count = made;
+    }
+    if (count == 1) { build_node(t, 0, 0, t->nt); return; }
+#ifdef _WIN32
+    {
+        HANDLE th[16];
+        for (k = 0; k < count; k++) th[k] = CreateThread(NULL, 0, build_task, &tasks[k], 0, NULL);
+        WaitForMultipleObjects(count, th, TRUE, INFINITE);
+        for (k = 0; k < count; k++) CloseHandle(th[k]);
+    }
+#else
+    {
+        pthread_t th[16];
+        for (k = 0; k < count; k++) pthread_create(&th[k], NULL, build_task, &tasks[k]);
+        for (k = 0; k < count; k++) pthread_join(th[k], NULL);
+    }
+#endif
+}
+
+EXPORT int cp77_version(void) { return 3; }
 
 EXPORT void *cp77_build(const double *co, int nv, const int *tris, int nt) {
     Tree *t = (Tree *)calloc(1, sizeof(Tree));
-    int i, k, j;
+    int i, k, j, m = nt > 0 ? nt : 1;
     t->nv = nv; t->nt = nt;
-    t->co = (double *)malloc(sizeof(double) * 3 * nv);
-    t->tris = (int *)malloc(sizeof(int) * 3 * nt);
-    t->order = (int *)malloc(sizeof(int) * (nt > 0 ? nt : 1));
-    t->nodes = (Node *)malloc(sizeof(Node) * (2 * nt + 1));
+    t->co = (double *)malloc(sizeof(double) * 3 * (nv > 0 ? nv : 1));
+    t->tris = (int *)malloc(sizeof(int) * 3 * m);
+    t->order = (int *)malloc(sizeof(int) * m);
+    t->nodes = (Node *)calloc(2 * m + 1, sizeof(Node));
+    t->box = (float *)malloc(sizeof(float) * 6 * m);
+    t->centre = (double *)malloc(sizeof(double) * 3 * m);
+    t->flat = (double *)malloc(sizeof(double) * 3 * m);
     memcpy(t->co, co, sizeof(double) * 3 * nv);
     memcpy(t->tris, tris, sizeof(int) * 3 * nt);
-    cent = (double *)malloc(sizeof(double) * 3 * (nt > 0 ? nt : 1));
     for (i = 0; i < nt; i++) {
+        const double *a = co + 3 * tris[3 * i], *b = co + 3 * tris[3 * i + 1], *c = co + 3 * tris[3 * i + 2];
+        double u[3], v[3], len;
         t->order[i] = i;
         for (j = 0; j < 3; j++) {
-            double s = 0;
-            for (k = 0; k < 3; k++) s += co[3 * tris[3 * i + k] + j];
-            cent[3 * i + j] = s / 3;
+            double lo = a[j], hi = a[j];
+            if (b[j] < lo) lo = b[j];
+            if (c[j] < lo) lo = c[j];
+            if (b[j] > hi) hi = b[j];
+            if (c[j] > hi) hi = c[j];
+            /* a little wider: float boxes must never cut off the true nearest */
+            t->box[6 * i + j] = (float)lo - 1e-6f - 1e-6f * (float)fabs(lo);
+            t->box[6 * i + 3 + j] = (float)hi + 1e-6f + 1e-6f * (float)fabs(hi);
+            t->centre[3 * i + j] = (a[j] + b[j] + c[j]) / 3;
+            u[j] = b[j] - a[j];
+            v[j] = c[j] - a[j];
         }
+        t->flat[3 * i] = u[1] * v[2] - u[2] * v[1];
+        t->flat[3 * i + 1] = u[2] * v[0] - u[0] * v[2];
+        t->flat[3 * i + 2] = u[0] * v[1] - u[1] * v[0];
+        len = sqrt(t->flat[3 * i] * t->flat[3 * i] + t->flat[3 * i + 1] * t->flat[3 * i + 1] +
+                   t->flat[3 * i + 2] * t->flat[3 * i + 2]);
+        for (k = 0; k < 3; k++) t->flat[3 * i + k] = len > 1e-30 ? t->flat[3 * i + k] / len : 0;
     }
-    if (nt > 0) build_node(t, 0, nt);
-    free(cent);
-    cent = NULL;
+    if (nt > 0) build_tree(t);
     return t;
 }
 
 EXPORT void cp77_free(void *handle) {
     Tree *t = (Tree *)handle;
     if (!t) return;
-    free(t->co); free(t->tris); free(t->order); free(t->nodes); free(t);
+    free(t->co); free(t->tris); free(t->order); free(t->nodes);
+    free(t->box); free(t->centre); free(t->flat); free(t);
 }
 
 /* Closest point on triangle abc to p (Ericson, Real-Time Collision Detection 5.1.5). */
@@ -191,7 +261,48 @@ static void query(const Tree *t, const double *p, double *hit, int *face) {
     *face = best_face;
 }
 
-typedef struct { const Tree *t; const double *pts; double *hit; int *face; int from, to; } Job;
+/* Triangles within 'reach' of p that face the way of 'normal' and have p in front of them: the best
+   'keep' by distance * (2 - agreement). For weights when the closest point is on the wrong limb. */
+static void facing(const Tree *t, const double *p, const double *normal, double reach, int keep,
+                   int *faces, double *scores) {
+    int stack[128], top = 0, i, k, found = 0;
+    double q[3], d, r2 = reach * reach;
+    for (k = 0; k < keep; k++) { faces[k] = -1; scores[k] = DBL_MAX; }
+    if (t->nt == 0) return;
+    stack[top++] = 0;
+    while (top) {
+        const Node *n = &t->nodes[stack[--top]];
+        if (box_dist2(n, p) > r2) continue;
+        if (!n->count) {
+            if (top > 125) continue;
+            stack[top++] = n->left;
+            stack[top++] = (int)(n - t->nodes) + 1;
+            continue;
+        }
+        for (i = n->left; i < n->left + n->count; i++) {
+            int f = t->order[i];
+            const double *fl = t->flat + 3 * f, *c = t->centre + 3 * f;
+            double match = fl[0] * normal[0] + fl[1] * normal[1] + fl[2] * normal[2], score;
+            if (match <= 0.5) continue;
+            if ((p[0] - c[0]) * normal[0] + (p[1] - c[1]) * normal[1] + (p[2] - c[2]) * normal[2] <= 0) continue;
+            closest_tri(p, t->co + 3 * t->tris[3 * f], t->co + 3 * t->tris[3 * f + 1],
+                        t->co + 3 * t->tris[3 * f + 2], q);
+            d = (q[0]-p[0])*(q[0]-p[0]) + (q[1]-p[1])*(q[1]-p[1]) + (q[2]-p[2])*(q[2]-p[2]);
+            if (d > r2) continue;
+            score = sqrt(d) * (2 - match);
+            if (found < keep) found++;
+            else if (score >= scores[keep - 1]) continue;
+            for (k = found - 1; k > 0 && scores[k - 1] > score; k--) { scores[k] = scores[k - 1]; faces[k] = faces[k - 1]; }
+            scores[k] = score;
+            faces[k] = f;
+        }
+    }
+}
+
+typedef struct {
+    const Tree *t; const double *pts; double *hit; int *face; int from, to;
+    const double *normals; const double *reach; int keep; double *scores;
+} Job;
 
 #ifdef _WIN32
 static DWORD WINAPI run_job(LPVOID arg) {
@@ -200,7 +311,13 @@ static void *run_job(void *arg) {
 #endif
     Job *j = (Job *)arg;
     int i;
-    for (i = j->from; i < j->to; i++) query(j->t, j->pts + 3 * i, j->hit + 3 * i, j->face + i);
+    for (i = j->from; i < j->to; i++) {
+        if (j->normals)
+            facing(j->t, j->pts + 3 * i, j->normals + 3 * i, j->reach[i], j->keep,
+                   j->face + (size_t)i * j->keep, j->scores + (size_t)i * j->keep);
+        else
+            query(j->t, j->pts + 3 * i, j->hit + 3 * i, j->face + i);
+    }
     return 0;
 }
 
@@ -215,8 +332,7 @@ static int cores(void) {
 #endif
 }
 
-EXPORT void cp77_nearest(void *handle, const double *pts, int n, double *hit, int *face, int threads) {
-    const Tree *t = (const Tree *)handle;
+static void run_jobs(Job *base, int n, int threads) {
     Job jobs[64];
     int k, count;
     if (threads <= 0) threads = cores();
@@ -224,7 +340,7 @@ EXPORT void cp77_nearest(void *handle, const double *pts, int n, double *hit, in
     if (n < 2048) threads = 1;
     count = threads;
     for (k = 0; k < count; k++) {
-        jobs[k].t = t; jobs[k].pts = pts; jobs[k].hit = hit; jobs[k].face = face;
+        jobs[k] = *base;
         jobs[k].from = (int)((long long)n * k / count);
         jobs[k].to = (int)((long long)n * (k + 1) / count);
     }
@@ -243,6 +359,22 @@ EXPORT void cp77_nearest(void *handle, const double *pts, int n, double *hit, in
         for (k = 0; k < count; k++) pthread_join(th[k], NULL);
     }
 #endif
+}
+
+EXPORT void cp77_nearest(void *handle, const double *pts, int n, double *hit, int *face, int threads) {
+    Job job;
+    memset(&job, 0, sizeof(job));
+    job.t = (const Tree *)handle; job.pts = pts; job.hit = hit; job.face = face;
+    run_jobs(&job, n, threads);
+}
+
+EXPORT void cp77_facing(void *handle, const double *pts, const double *normals, const double *reach, int n,
+                        int keep, int *faces, double *scores, int threads) {
+    Job job;
+    memset(&job, 0, sizeof(job));
+    job.t = (const Tree *)handle; job.pts = pts; job.normals = normals; job.reach = reach;
+    job.keep = keep; job.face = faces; job.scores = scores;
+    run_jobs(&job, n, threads);
 }
 
 /* ---- smoothing along mesh edges; neighbours in compressed rows (start[n + 1], next[]) ---- */
