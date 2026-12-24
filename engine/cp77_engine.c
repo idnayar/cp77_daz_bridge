@@ -135,7 +135,7 @@ static void build_tree(Tree *t) {
 #endif
 }
 
-EXPORT int cp77_version(void) { return 3; }
+EXPORT int cp77_version(void) { return 5; }
 
 EXPORT void *cp77_build(const double *co, int nv, const int *tris, int nt) {
     Tree *t = (Tree *)calloc(1, sizeof(Tree));
@@ -438,4 +438,205 @@ EXPORT int cp77_fill(int n, int k, const int *start, const int *next, double *va
     free(now);
     free(after);
     return used;
+}
+
+/* ---- k nearest points (exact), on a uniform grid ---- */
+typedef struct { long long key; int first, count; } Cell;
+typedef struct {
+    const double *ref; int nref; double size; long long *keys; int *order; Cell *table; int slots;
+    const double *query; int k; int *index; double *dist; int from, to;
+} Knn;
+
+static long long cell_key(long long x, long long y, long long z) {
+    return ((x + 1048576) << 42) | ((y + 1048576) << 21) | (z + 1048576);
+}
+
+static int find_cell(const Knn *g, long long key) {
+    unsigned long long h = (unsigned long long)key * 11400714819323198485ull;
+    int at = (int)(h % (unsigned long long)g->slots);
+    while (g->table[at].count) {
+        if (g->table[at].key == key) return at;
+        at = (at + 1) % g->slots;
+    }
+    return -1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI knn_job(LPVOID arg) {
+#else
+static void *knn_job(void *arg) {
+#endif
+    Knn *g = (Knn *)arg;
+    int q, i, r, k = g->k;
+    for (q = g->from; q < g->to; q++) {
+        const double *p = g->query + 3 * q;
+        int *best = g->index + (size_t)q * k, found = 0;
+        double *bd = g->dist + (size_t)q * k;
+        long long cx = (long long)floor(p[0] / g->size), cy = (long long)floor(p[1] / g->size),
+                  cz = (long long)floor(p[2] / g->size);
+        for (i = 0; i < k; i++) { best[i] = -1; bd[i] = DBL_MAX; }
+        for (r = 0; r < 64; r++) {
+            long long x, y, z;
+            /* every point outside the rings searched so far is at least (r - 1) * size away */
+            if (found == k && (r - 1) * g->size > sqrt(bd[k - 1])) break;
+            if (found == 0 && r > 40) break;
+            for (x = cx - r; x <= cx + r; x++)
+                for (y = cy - r; y <= cy + r; y++)
+                    for (z = cz - r; z <= cz + r; z++) {
+                        int c, e;
+                        if (x != cx - r && x != cx + r && y != cy - r && y != cy + r && z != cz - r && z != cz + r)
+                            continue; /* only the shell of this ring */
+                        c = find_cell(g, cell_key(x, y, z));
+                        if (c < 0) continue;
+                        for (e = g->table[c].first; e < g->table[c].first + g->table[c].count; e++) {
+                            int v = g->order[e], m;
+                            const double *s = g->ref + 3 * v;
+                            double d = (s[0]-p[0])*(s[0]-p[0]) + (s[1]-p[1])*(s[1]-p[1]) + (s[2]-p[2])*(s[2]-p[2]);
+                            if (found < k) found++;
+                            else if (d >= bd[k - 1]) continue;
+                            for (m = found - 1; m > 0 && bd[m - 1] > d; m--) { bd[m] = bd[m - 1]; best[m] = best[m - 1]; }
+                            bd[m] = d;
+                            best[m] = v;
+                        }
+                    }
+        }
+        for (i = 0; i < k; i++) bd[i] = best[i] >= 0 ? sqrt(bd[i]) : -1;
+    }
+    return 0;
+}
+
+static long long *sort_keys;
+static int cmp_key(const void *a, const void *b) {
+    long long x = sort_keys[*(const int *)a], y = sort_keys[*(const int *)b];
+    return (x > y) - (x < y);
+}
+
+/* For each query point the k nearest reference points: index (or -1) and distance. 'size' is the
+   grid step, about the spacing of the reference points. */
+EXPORT void cp77_knn(const double *ref, int nref, const double *query, int nq, int k, double size,
+                     int *index, double *dist, int threads) {
+    Knn g, jobs[64];
+    int i, start, count, t;
+    memset(&g, 0, sizeof(g));
+    g.ref = ref; g.nref = nref; g.size = size > 0 ? size : 0.004; g.query = query; g.k = k;
+    g.index = index; g.dist = dist;
+    g.keys = (long long *)malloc(sizeof(long long) * (nref > 0 ? nref : 1));
+    g.order = (int *)malloc(sizeof(int) * (nref > 0 ? nref : 1));
+    g.slots = 2 * nref + 1;
+    g.table = (Cell *)calloc(g.slots, sizeof(Cell));
+    for (i = 0; i < nref; i++) {
+        g.keys[i] = cell_key((long long)floor(ref[3 * i] / g.size), (long long)floor(ref[3 * i + 1] / g.size),
+                             (long long)floor(ref[3 * i + 2] / g.size));
+        g.order[i] = i;
+    }
+    sort_keys = g.keys;
+    qsort(g.order, nref, sizeof(int), cmp_key);
+    for (start = 0; start < nref; start = count) {
+        long long key = g.keys[g.order[start]];
+        unsigned long long h = (unsigned long long)key * 11400714819323198485ull;
+        int at = (int)(h % (unsigned long long)g.slots);
+        for (count = start; count < nref && g.keys[g.order[count]] == key; count++) {}
+        while (g.table[at].count) at = (at + 1) % g.slots;
+        g.table[at].key = key; g.table[at].first = start; g.table[at].count = count - start;
+    }
+    if (threads <= 0) threads = cores();
+    if (threads > 64) threads = 64;
+    if (nq < 4096) threads = 1;
+    for (t = 0; t < threads; t++) {
+        jobs[t] = g;
+        jobs[t].from = (int)((long long)nq * t / threads);
+        jobs[t].to = (int)((long long)nq * (t + 1) / threads);
+    }
+    if (threads == 1) knn_job(&jobs[0]);
+    else {
+#ifdef _WIN32
+        HANDLE th[64];
+        for (t = 0; t < threads; t++) th[t] = CreateThread(NULL, 0, knn_job, &jobs[t], 0, NULL);
+        WaitForMultipleObjects(threads, th, TRUE, INFINITE);
+        for (t = 0; t < threads; t++) CloseHandle(th[t]);
+#else
+        pthread_t th[64];
+        for (t = 0; t < threads; t++) pthread_create(&th[t], NULL, knn_job, &jobs[t]);
+        for (t = 0; t < threads; t++) pthread_join(th[t], NULL);
+#endif
+    }
+    free(g.keys); free(g.order); free(g.table);
+}
+
+/* ---- weighted averaging over a graph: cells = sum(share * cells[next]) / sum(share), each round ---- */
+EXPORT void cp77_spread(int n, int k, const int *start, const int *next, const double *share, double *values,
+                        int rounds) {
+    size_t size = sizeof(double) * (size_t)n * k;
+    double *now = (double *)malloc(size), *after = (double *)malloc(size), *swap;
+    int r, v, e, c;
+    if (!now || !after) { free(now); free(after); return; }
+    memcpy(now, values, size);
+    for (r = 0; r < rounds; r++) {
+        for (v = 0; v < n; v++) {
+            double total = 0;
+            for (e = start[v]; e < start[v + 1]; e++) total += share[e];
+            for (c = 0; c < k; c++) {
+                double sum = 0;
+                if (total <= 0) { after[(size_t)v * k + c] = now[(size_t)v * k + c]; continue; }
+                for (e = start[v]; e < start[v + 1]; e++) sum += share[e] * now[(size_t)next[e] * k + c];
+                after[(size_t)v * k + c] = sum / total;
+            }
+        }
+        swap = now; now = after; after = swap;
+    }
+    memcpy(values, now, size);
+    free(now);
+    free(after);
+}
+
+/* ---- all pairs of points closer than 'reach' (each point with itself too) ----
+   Writes up to 'room' pairs; returns how many there are (call again with more room if larger). */
+EXPORT long long cp77_pairs(const double *pts, int n, double reach, int *first, int *second, double *away,
+                            long long room) {
+    Knn g;
+    long long total = 0;
+    int i, start, count;
+    double r2 = reach * reach;
+    memset(&g, 0, sizeof(g));
+    g.size = reach > 0 ? reach : 0.01;
+    g.keys = (long long *)malloc(sizeof(long long) * (n > 0 ? n : 1));
+    g.order = (int *)malloc(sizeof(int) * (n > 0 ? n : 1));
+    g.slots = 2 * n + 1;
+    g.table = (Cell *)calloc(g.slots, sizeof(Cell));
+    for (i = 0; i < n; i++) {
+        g.keys[i] = cell_key((long long)floor(pts[3 * i] / g.size), (long long)floor(pts[3 * i + 1] / g.size),
+                             (long long)floor(pts[3 * i + 2] / g.size));
+        g.order[i] = i;
+    }
+    sort_keys = g.keys;
+    qsort(g.order, n, sizeof(int), cmp_key);
+    for (start = 0; start < n; start = count) {
+        long long key = g.keys[g.order[start]];
+        unsigned long long h = (unsigned long long)key * 11400714819323198485ull;
+        int at = (int)(h % (unsigned long long)g.slots);
+        for (count = start; count < n && g.keys[g.order[count]] == key; count++) {}
+        while (g.table[at].count) at = (at + 1) % g.slots;
+        g.table[at].key = key; g.table[at].first = start; g.table[at].count = count - start;
+    }
+    for (i = 0; i < n; i++) {
+        const double *p = pts + 3 * i;
+        long long cx = (long long)floor(p[0] / g.size), cy = (long long)floor(p[1] / g.size),
+                  cz = (long long)floor(p[2] / g.size), x, y, z;
+        for (x = cx - 1; x <= cx + 1; x++)
+            for (y = cy - 1; y <= cy + 1; y++)
+                for (z = cz - 1; z <= cz + 1; z++) {
+                    int c = find_cell(&g, cell_key(x, y, z)), e;
+                    if (c < 0) continue;
+                    for (e = g.table[c].first; e < g.table[c].first + g.table[c].count; e++) {
+                        int v = g.order[e];
+                        const double *s = pts + 3 * v;
+                        double d = (s[0]-p[0])*(s[0]-p[0]) + (s[1]-p[1])*(s[1]-p[1]) + (s[2]-p[2])*(s[2]-p[2]);
+                        if (d >= r2) continue;
+                        if (total < room) { first[total] = i; second[total] = v; away[total] = sqrt(d); }
+                        total++;
+                    }
+                }
+    }
+    free(g.keys); free(g.order); free(g.table);
+    return total;
 }
