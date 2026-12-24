@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 5, 0),
+    "version": (6, 5, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -84,7 +84,7 @@ DEFAULTS = {
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
-    "live": False, "gpu": True, "engine": True, "hot": True,
+    "live": False, "gpu": True, "engine": True, "hot": True, "cli_threads": True,
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -8493,9 +8493,14 @@ DFORCE_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
 # -------------------------------------------------------------- setup
 
 def config_folder():
-    folder = Path(bpy.utils.user_resource("CONFIG", path="cp77_bridge", create=True))
+    if not CONFIG_FOLDER or threading.current_thread() is threading.main_thread():
+        CONFIG_FOLDER[:] = [Path(bpy.utils.user_resource("CONFIG", path="cp77_bridge", create=True))]
+    folder = CONFIG_FOLDER[0]  # threads use what the main thread found: they never call Blender
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+CONFIG_FOLDER = []
 
 
 def read_config():
@@ -11871,6 +11876,12 @@ def render_icons(objects, body, jobs, back=False):
             render.filepath = str(Path(path))
             bpy.ops.render.render(write_still=True, scene=scene.name)
     finally:
+        # Cycles keeps the scene loaded for the next picture; let it go before the scene is removed,
+        # or it points at freed objects and Blender crashes later (seen when exporting a second time).
+        try:
+            scene.render.use_persistent_data = False  # frees what Cycles kept
+        except Exception:
+            pass
         for obj in made:
             bpy.data.objects.remove(obj)
         for mesh in meshes:
@@ -13032,7 +13043,8 @@ def finish_all(garments, body, config, project=None):
     lines, done, failed = [], 0, 0
     if project:
         project["names"] = [garment.get("cp77_item", "").lower() for garment in garments]
-        project["async_xbm"] = project["async_cli"] = bool(project["cli"])
+        project["async_xbm"] = bool(project["cli"])
+        project["async_cli"] = bool(project["cli"]) and config["settings"].get("cli_threads", True)
     try:
         for garment in garments:
             lines.append(garment.get("cp77_item", garment.name))
@@ -14465,6 +14477,10 @@ def saved_props():
             name="Fast engine",
             description="Compiled engine for closest points and smoothing, on every processor core. Off: "
                         "Blender's own Python tools (slower, same result)"),
+        "cli_threads": BoolProperty(
+            name="WolvenKit in the background",
+            description="During a build, WolvenKit works on each garment while Blender goes on with the next. "
+                        "Off: one step after the other (slower), for finding the cause of a problem"),
         "hot": BoolProperty(
             name="Take clothing in this Blender",
             description="When Blender is already open, DAZ Studio sends the clothing straight to it: no new "
@@ -16259,6 +16275,7 @@ def draw_speed(layout, s, _context):
         hint(layout, f"Engine on, {ENGINE['cores']} processor threads" if ENGINE["lib"] else
              "Engine could not load: Blender's own tools are used", icon="CHECKMARK" if ENGINE["lib"] else "INFO")
     layout.prop(s, "hot")
+    layout.prop(s, "cli_threads")
     layout.prop(s, "gpu")
     if s.gpu and GPU["device"]:
         hint(layout, f"Renders on {GPU['name']}" if GPU["device"] == "GPU" else
