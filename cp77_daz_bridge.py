@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 7, 1),
+    "version": (6, 8, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -89,7 +89,8 @@ DEFAULTS = {
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
           "repo", "auto_check", "mod_name", "line_name", "author", "appearance", "projects", "item_files",
-          "store_name", "store_icon", "prefix", "version")
+          "store_name", "store_icon", "prefix", "version", "logo_url", "poster_url", "nexus_extra",
+          "credits")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
 
@@ -12842,7 +12843,7 @@ def close_garment(project, garment, name, title, slot, profile, looks, materials
         "press": garment.cp77_press, "squeeze": garment.cp77_squeeze, "code": profile["code"], "materials": looks[0]["chunks"],
         "suffixes": [look["suffix"] for look in looks],
         "colors": [{"label": look["color"].label, "origin": look["color"].origin,
-                    "also": look["color"].also,
+                    "also": look["color"].also, "swatch": hex_color(look["color"].swatch[:]),
                     "chunks": look["chunks"]} for look in looks],
         "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
         "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
@@ -13933,58 +13934,7 @@ def make_release(project, config, state):
         for path in files:  # the folders match the game folder, as mod managers expect
             out.write(path, path.relative_to(packed).as_posix())
     os.replace(fresh, target)
-    name = with_prefix(saved, saved["mod_name"].strip())
-    store = saved.get("atelier", DEFAULTS["atelier"]) and state.get("stores")
-    rows, codes, bodies = [], [], set()
-    for item, info in state.get("items", {}).items():
-        uid, yaml, _xl = item_id(project, item)
-        if not yaml.is_file():
-            continue
-        colors = [c["label"] for c in info.get("colors", ()) if c["label"] != "Original"]
-        slot = SLOTS[info["slot"]][0] if info.get("slot") in SLOTS else ""
-        rows.append(f"[*][b]{info.get('title', item)}[/b]" + (f" ({slot})" if slot else "")
-                    + (f": {', '.join(colors)}" if len(colors) > 1 else ""))
-        codes += [f'Game.AddToInventory("Items.{uid}{f"_{s}" if s else ""}")'
-                  for s in info.get("suffixes", [""])]
-        bodies.add(info.get("code", ""))
-    body = ", ".join(sorted(b["label"] for b in config["bodies"].values() if b["code"] in bodies))
-    needs = [*NEEDS, *([("redscript", 1511)] if store else [])]
-    extra = [("Equipment-EX", 6945, "to use all clothing slots"),
-             *([("Virtual Atelier", 2987, "for the store")] if store else []),
-             ("Cyber Engine Tweaks", 107, "for the console commands")]
-    break_ = "\n"
-    text = f"""[size=5][b]{name}[/b][/size]
-
-Clothing for female V{f", made for the {body} body" if body else ""}.
-
-[size=4][b]Items[/b][/size]
-[list]
-{break_.join(rows)}
-[/list]
-
-[size=4][b]Requirements[/b][/size]
-[list]
-{break_.join(f"[*][url={NEXUS}{number}]{title}[/url]" for title, number in needs)}
-[/list]
-Optional:
-[list]
-{break_.join(f"[*][url={NEXUS}{number}]{title}[/url], {why}" for title, number, why in extra)}
-[/list]
-
-[size=4][b]Installation[/b][/size]
-Install with a mod manager, or extract the ZIP into the Cyberpunk 2077 folder.
-
-[size=4][b]How to get the items[/b][/size]
-{"Buy them in the Virtual Atelier store, or use the Cyber Engine Tweaks console:" if store else "Use the Cyber Engine Tweaks console:"}
-[code]{break_.join(codes)}[/code]
-
-[size=4][b]Uninstall[/b][/size]
-Delete these files from the Cyberpunk 2077 folder:
-[code]{break_.join(path.relative_to(packed).as_posix() for path in files)}[/code]
-
-[size=4][b]Credits[/b][/size]
-{saved.get("author", "").strip() or "-"}
-"""
+    text, _summary = nexus_page(project, config, state)
     (folder / "nexus_description.txt").write_text(text, encoding="utf-8")
     project_file = next(root.glob("*.cpmodproj"), None)
     if project_file:
@@ -13993,6 +13943,319 @@ Delete these files from the Cyberpunk 2077 folder:
             "<Version>.*?</Version>", lambda _m: f"<Version>{escape(version)}</Version>", old, count=1),
             encoding="utf-8")
     return target
+
+
+def hex_color(linear):
+    """Colour of Blender (linear) -> '#rrggbb' as the eye sees it."""
+    value = np.round(srgb(np.array(linear[:3], dtype=float)) * 255).astype(int)
+    return "#" + "".join(f"{int(v):02x}" for v in value)
+
+
+def accent_color(hexes):
+    """A bright colour of the clothing for titles, or Cyberpunk yellow when all are grey."""
+    import colorsys
+    best, score = None, 0.18
+    for code in hexes:
+        r, g, b = (int(code[k:k + 2], 16) / 255 for k in (1, 3, 5))
+        hue, saturation, value = colorsys.rgb_to_hsv(r, g, b)
+        if saturation * value > score and value > 0.3:
+            best, score = (hue, saturation, value), saturation * value
+    if not best:
+        return "#fcee0a"
+    hue, saturation, value = best
+    r, g, b = colorsys.hsv_to_rgb(hue, max(saturation, 0.65), max(value, 0.9))  # readable on dark
+    return "#" + "".join(f"{round(v * 255):02x}" for v in (r, g, b))
+
+
+def page_items(project, state):
+    """[(info, uid, colours [(name, hex)])] of the items that were exported."""
+    live = {garment.get("cp77_item", "").lower(): garment for garment in bpy.data.collections
+            if garment.get("cp77_item")} if bpy.data else {}
+    found = []
+    for item, info in state.get("items", {}).items():
+        uid, yaml, _xl = item_id(project, item)
+        if not yaml.is_file():
+            continue
+        garment, colors = live.get(item), []
+        for color in info.get("colors", ()):
+            code = color.get("swatch")
+            if not code and garment is not None:  # exported before 6.8
+                same = [c for c in garment.cp77_colors if c.label == color["label"]]
+                code = hex_color(same[0].swatch[:]) if same else ""
+            colors.append((color["label"], code or "#bbbbbb"))
+        found.append((info, uid, colors))
+    return found
+
+
+NEXUS_SIZE = {"title": 5, "head": 4, "text": 3}
+
+
+def nexus_page(project, config, state, logo="", poster=""):
+    """(BBCode for the description of the mod on Nexus Mods, short summary of up to 350 letters)."""
+    saved, root = config["settings"], project["root"]
+    packed = root / "packed"
+    files = sorted(path for path in packed.rglob("*") if path.is_file()) if packed.is_dir() else []
+    name = with_prefix(saved, saved["mod_name"].strip())
+    title = saved.get("line_name", "").strip() or saved["mod_name"].strip()
+    author = saved.get("author", "").strip()
+    logo = logo or saved.get("logo_url", "").strip()
+    poster = poster or saved.get("poster_url", "").strip()
+    store = saved.get("atelier", DEFAULTS["atelier"]) and state.get("stores")
+    items = page_items(project, state)
+    if not items:
+        raise ValueError("Click 'Export .archive' first: the page lists the exported items.")
+    every = {}
+    for _info, _uid, colors in items:
+        for label, code in colors:
+            every.setdefault(label, code)
+    accent = accent_color(list(every.values()))
+    bodies = {info.get("code", "") for info, _uid, _colors in items}
+    body = ", ".join(sorted(b["label"] for b in config["bodies"].values() if b["code"] in bodies))
+    variants = sum(max(1, len(colors)) for _info, _uid, colors in items)
+    slots = sorted({SLOTS[info["slot"]][0] for info, _uid, _colors in items if info.get("slot") in SLOTS})
+    see_through = any(info.get("thin", "OFF") != "OFF" and any(
+        "Opacity" in channels for channels in (info.get("textures") or {}).values())
+        for info, _uid, _colors in items)
+    heels = any(info.get("feet") in ("HIGH",) or info.get("angle", 0) > 5 for info, _uid, _colors in items)
+    moving = any(info.get("drape") for info, _uid, _colors in items)
+    plural = lambda count, word: f"{count} {word}{'' if count == 1 else 's'}"
+
+    features = [f"{plural(len(items), 'item')} in {plural(len(every), 'colour')}, "
+                f"{plural(variants, 'piece')} to wear in all"]
+    if body:
+        features.append(f"Made for the [b]{body}[/b] body: fitted to its shape, with its weights")
+    features.append("Every colour is its own item, with its own inventory icon")
+    if store:
+        features.append(f"Sold in the [b]{state['stores'][0].get('name') or saved.get('store_name') or name}[/b] "
+                        "store of Virtual Atelier")
+    if slots:
+        features.append(f"Own clothing slots for Equipment-EX: {', '.join(slots)}")
+    if saved.get("support", True):
+        features.append("Layers cleanly: clothing worn over it does not poke through")
+    if see_through:
+        features.append("See-through lace and sheer fabric stay see-through in the game")
+    if heels:
+        features.append("High heels: V's feet are posed to stand in them")
+    if moving:
+        features.append("Moving cloth")
+    features += [line.strip() for line in saved.get("nexus_extra", "").split(";") if line.strip()]
+
+    def head(text):
+        return f"[size={NEXUS_SIZE['head']}][b][color={accent}]{text.upper()}[/color][/b][/size]"
+
+    def swatch(label, code):
+        return f"[color={code}]\u2588\u2588\u2588[/color] {label}"
+
+    rows = []
+    for info, uid, colors in items:
+        slot = SLOTS[info["slot"]][0] if info.get("slot") in SLOTS else ""
+        rows.append(f"[size={NEXUS_SIZE['text']}][b]{info.get('title', uid)}[/b][/size]"
+                    + (f"  [i]{slot}[/i]" if slot else ""))
+        rows.append("   ".join(swatch(label, code) for label, code in colors) if colors else "One colour")
+        rows.append("")
+    codes = [f'Game.AddToInventory("Items.{uid}{f"_{s}" if s else ""}")'
+             for info, uid, _colors in items for s in info.get("suffixes", [""])]
+    needs = [*NEEDS, *([("redscript", 1511)] if store else [])]
+    extra = [("Equipment-EX", 6945, "to wear everything at once in its own slots"),
+             *([("Virtual Atelier", 2987, "for the store")] if store else []),
+             ("Cyber Engine Tweaks", 107, "for the console commands")]
+    credits = [line.strip() for line in saved.get("credits", "").split(";") if line.strip()]
+    top = [f"[img]{logo}[/img]" if logo else f"[size={NEXUS_SIZE['title']}][b]{name}[/b][/size]"]
+    lines = [
+        "[center]", *top, "",
+        f"[size={NEXUS_SIZE['head']}][color={accent}]Clothing for female V"
+        + (f", made for {body}" if body else "") + "[/color][/size]",
+        "", *([f"[img]{poster}[/img]", ""] if poster else []),
+        "   ".join(swatch(label, code) for label, code in list(every.items())[:16]),
+        "[/center]", "", "[line]", head("Features"), "[list]",
+        *(f"[*]{line}" for line in features), "[/list]", "",
+        "[line]", head("Items and colours"), "", *rows,
+        "[line]", head("Requirements"), "[list]",
+        *(f"[*][url={NEXUS}{number}]{label}[/url]" for label, number in needs), "[/list]",
+        "Optional:", "[list]",
+        *(f"[*][url={NEXUS}{number}]{label}[/url], {why}" for label, number, why in extra), "[/list]", "",
+        "[line]", head("Installation"),
+        "Install with Vortex or Mod Organizer 2, or extract the ZIP into the Cyberpunk 2077 folder.", "",
+        head("How to get the items"),
+        ("Buy them in the Virtual Atelier store (in-game computer), or add them with the Cyber Engine "
+         "Tweaks console:" if store else "Add them with the Cyber Engine Tweaks console:"),
+        f"[spoiler][code]{chr(10).join(codes)}[/code][/spoiler]", "",
+        head("Uninstall"), "Delete these files from the Cyberpunk 2077 folder:",
+        f"[spoiler][code]{chr(10).join(p.relative_to(packed).as_posix() for p in files) or '-'}[/code][/spoiler]",
+        "", "[line]", head("Credits"), "[list]",
+        *(f"[*]{line}" for line in credits), f"[*]Converted and fitted by [b]{author or '-'}[/b]",
+        "[/list]",
+    ]
+    if saved.get("version", "").strip():
+        lines += ["", f"[size=2][color=#888888]Version {saved['version'].strip()}[/color][/size]"]
+    text = "\n".join(lines) + "\n"
+    summary = (f"{title}: {plural(len(items), 'item')} for female V in {plural(len(every), 'colour')}" + (f", fitted to {body}" if body else "")
+               + (". Virtual Atelier store" if store else "") + ", inventory icons for every colour.")
+    return text, summary[:350]
+
+
+BB_SIZES = {1: 10, 2: 12, 3: 15, 4: 19, 5: 24, 6: 30, 7: 38}
+
+
+def bbcode_html(text, title, pictures):
+    """Preview of a Nexus Mods description as a web page. pictures: {link: file shown instead}."""
+    from html import escape as html_escape
+    body = html_escape(text, quote=False)
+    for link, local in pictures.items():
+        if link:
+            body = body.replace(f"[img]{html_escape(link, quote=False)}[/img]", f"[img]{local}[/img]")
+    simple = {"b": "strong", "i": "em", "u": "u", "s": "s"}
+    for tag, html_tag in simple.items():
+        body = re.sub(rf"\[{tag}\](.*?)\[/{tag}\]", rf"<{html_tag}>\1</{html_tag}>", body, flags=re.S)
+    body = re.sub(r"\[size=(\d)\](.*?)\[/size\]",
+                  lambda m: f'<span style="font-size:{BB_SIZES.get(int(m[1]), 15)}px">{m[2]}</span>', body, flags=re.S)
+    body = re.sub(r"\[color=(#?\w+)\](.*?)\[/color\]", r'<span style="color:\1">\2</span>', body, flags=re.S)
+    body = re.sub(r"\[url=([^\]]+)\](.*?)\[/url\]", r'<a href="\1">\2</a>', body, flags=re.S)
+    body = re.sub(r"\[img\](.*?)\[/img\]", r'<img src="\1" alt="">', body, flags=re.S)
+    body = re.sub(r"\[center\](.*?)\[/center\]", r'<div class="center">\1</div>', body, flags=re.S)
+    body = re.sub(r"\[code\](.*?)\[/code\]", r"<pre>\1</pre>", body, flags=re.S)
+    body = re.sub(r"\[spoiler\](.*?)\[/spoiler\]", r"<details><summary>Spoiler</summary>\1</details>",
+                  body, flags=re.S)
+    body = re.sub(r"\[list\]\s*(.*?)\[/list\]", lambda m: "<ul>" + "".join(
+        f"<li>{part.strip()}</li>" for part in m[1].split("[*]") if part.strip()) + "</ul>", body, flags=re.S)
+    body = body.replace("[line]", "<hr>")
+    parts = re.split(r"(<pre>.*?</pre>|<ul>.*?</ul>)", body, flags=re.S)
+    body = "".join(part if part.startswith(("<pre>", "<ul>")) else part.replace("\n", "<br>\n")
+                   for part in parts)
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>{html_escape(title)} - Nexus page preview</title>
+<style>
+body {{ background:#1d1d1d; color:#d6d6d6; font:15px/1.5 "Roboto","Segoe UI",Arial,sans-serif; margin:0; }}
+main {{ max-width:960px; margin:32px auto; background:#2a2a2a; padding:28px 36px; border-radius:4px; }}
+.note {{ max-width:960px; margin:16px auto 0; color:#999; font-size:13px; }}
+.center {{ text-align:center; }} img {{ max-width:100%; }} a {{ color:#d98f40; }}
+hr {{ border:0; border-top:1px solid #444; margin:22px 0; }}
+pre {{ background:#1b1b1b; padding:10px; overflow:auto; font-size:12px; text-align:left; }}
+details {{ background:#333; padding:6px 10px; margin:6px 0; }} summary {{ cursor:pointer; color:#aaa; }}
+</style></head><body>
+<p class="note">Preview of the description on Nexus Mods. The text to paste is in nexus_description.txt
+(also on the clipboard).</p>
+<main>{body}</main></body></html>
+"""
+
+
+@phase("poster")
+def make_mod_logo(title, author, accent, path, size=(1600, 440)):
+    """Title of the mod as a picture with a see-through background, for the top of the page."""
+    scene = bpy.data.scenes.new("cp77_logo")
+    made, materials = [], []
+
+    def glow(code, strength=1.0):
+        material = bpy.data.materials.new("cp77_logo")
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        nodes.clear()
+        out = nodes.new("ShaderNodeOutputMaterial")
+        light = nodes.new("ShaderNodeEmission")
+        rgb = [int(code[k:k + 2], 16) / 255 for k in (1, 3, 5)]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        light.inputs["Color"].default_value = (*linear, 1)
+        light.inputs["Strength"].default_value = strength
+        material.node_tree.links.new(light.outputs[0], out.inputs["Surface"])
+        materials.append(material)
+        return material
+
+    def write(text, height, code, font=None, spacing=1.0):
+        data = bpy.data.curves.new("cp77_logo", "FONT")
+        data.body, data.size, data.align_x, data.align_y = text, height, "CENTER", "CENTER"
+        data.space_character = spacing
+        if font:
+            data.font = font
+        data.materials.append(glow(code))
+        obj = bpy.data.objects.new("cp77_logo", data)
+        scene.collection.objects.link(obj)
+        made.append(obj)
+        return obj
+
+    try:
+        width = 16.0
+        label = write("CYBERPUNK 2077   \u00b7   CLOTHING FOR V", 0.36, accent, spacing=1.35)
+        name = write(title.upper(), 2.0, "#f4f1ea", poster_font(), 1.12)
+        by = write(f"by {author}" if author else "", 0.5, "#cfcac0", poster_font(), 1.05)
+        line = bpy.data.meshes.new("cp77_logo")
+        line.from_pydata([(-1, -0.025, 0), (1, -0.025, 0), (1, 0.025, 0), (-1, 0.025, 0)], [], [(0, 1, 2, 3)])
+        line.materials.append(glow(accent))
+        bar = bpy.data.objects.new("cp77_logo", line)
+        scene.collection.objects.link(bar)
+        made.append(bar)
+        def measure(obj):  # text is only laid out in a scene that is shown, so briefly in this one
+            here = bpy.context.scene.collection
+            here.objects.link(obj)
+            try:
+                bpy.context.view_layer.update()
+                graph = bpy.context.evaluated_depsgraph_get()
+                corners = np.array([list(c) for c in obj.evaluated_get(graph).bound_box])
+            finally:
+                here.objects.unlink(obj)
+            return np.ptp(corners[:, 0]), np.ptp(corners[:, 1])
+
+        name_w, name_h = measure(name)
+        fit = min(1.0, 13.6 / max(name_w, 1e-6), 2.2 / max(name_h, 1e-6))
+        name.scale = (fit, fit, 1)
+        name_h *= fit
+        label.location = (0, name_h / 2 + 0.75, 0)
+        name.location = (0, 0.05, 0)
+        bar.scale = (min(3.4, name_w * fit / 2 * 0.55), 1, 1)
+        bar.location = (0, -name_h / 2 - 0.4, 0)
+        by.location = (0, -name_h / 2 - 1.0, 0)
+        camera_data = bpy.data.cameras.new("cp77_logo")
+        camera_data.type, camera_data.ortho_scale = "ORTHO", width
+        camera = bpy.data.objects.new("cp77_logo", camera_data)
+        camera.location = (0, 0, 10)
+        scene.collection.objects.link(camera)
+        made.append(camera)
+        scene.camera = camera
+        render = scene.render
+        render.engine = "CYCLES"
+        render.resolution_x, render.resolution_y, render.resolution_percentage = *size, 100
+        render.film_transparent = True
+        render.image_settings.file_format, render.image_settings.color_mode = "PNG", "RGBA"
+        scene.view_settings.view_transform = "Standard"
+        scene.cycles.samples, scene.cycles.use_denoising = 48, False
+        scene.cycles.device = cycles_device()
+        render.filepath = str(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.render.render(write_still=True, scene=scene.name)
+    finally:
+        for obj in made:
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            if isinstance(data, bpy.types.Curve):
+                bpy.data.curves.remove(data)
+            elif isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+            elif isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+        for material in materials:
+            bpy.data.materials.remove(material)
+        bpy.data.scenes.remove(scene)
+    return path
+
+
+def make_nexus_page(project, config, state):
+    """logo.png, nexus_description.txt, nexus_summary.txt and nexus_preview.html in 'release'.
+    Returns (folder, BBCode, summary)."""
+    saved = config["settings"]
+    folder = project["root"] / "release"
+    folder.mkdir(parents=True, exist_ok=True)
+    text, summary = nexus_page(project, config, state)
+    every = [code for _info, _uid, colors in page_items(project, state) for _label, code in colors]
+    title = saved.get("line_name", "").strip() or saved["mod_name"].strip()
+    make_mod_logo(title, saved.get("author", "").strip(), accent_color(every), folder / "logo.png")
+    # the preview shows the pictures that are here when their links are not known yet
+    logo, poster = saved.get("logo_url", "").strip(), saved.get("poster_url", "").strip()
+    shown, _summary = nexus_page(project, config, state, logo or "LOGO_LINK",
+                                 poster or ("POSTER_LINK" if (folder / "poster.png").is_file() else ""))
+    pictures = {logo or "LOGO_LINK": "logo.png", poster or "POSTER_LINK": "poster.png"}
+    (folder / "nexus_description.txt").write_text(text, encoding="utf-8")
+    (folder / "nexus_summary.txt").write_text(summary + "\n", encoding="utf-8")
+    (folder / "nexus_preview.html").write_text(bbcode_html(shown, title, pictures), encoding="utf-8")
+    return folder, text, summary
 
 
 # ------------------------------------------------------- safety copies, open a project
@@ -14658,6 +14921,16 @@ def saved_props():
                         "Green'. Matching colours of a set share one name. The item IDs keep the DAZ name"),
         "version": StringProperty(
             name="Version", default="1.0.0", description="Version of your mod, for the ZIP file"),
+        "logo_url": StringProperty(
+            name="Logo link", description="Link of logo.png after you uploaded it to the Images tab of your "
+                                          "mod on Nexus Mods (right-click the picture, copy image address)"),
+        "poster_url": StringProperty(
+            name="Poster link", description="Link of poster.png after you uploaded it to Nexus Mods"),
+        "nexus_extra": StringProperty(
+            name="More features", description="Your own lines for the feature list, separated by ;"),
+        "credits": StringProperty(
+            name="Credits", description="Who made the original clothing (the DAZ product and its artist), "
+                                        "separated by ;"),
         "atelier": BoolProperty(
             name="Virtual Atelier store",
             description="Add a shop with the garments of this mod. Without the mod Virtual "
@@ -15748,6 +16021,37 @@ class CP77_OT_bridge_release(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CP77_OT_bridge_nexus_page(bpy.types.Operator):
+    bl_idname = "cp77bridge.nexus_page"
+    bl_label = "Make Nexus page"
+    bl_description = ("Write the description of the mod for Nexus Mods in BBCode, with a logo, the features "
+                      "and every colour with its swatch. Copied to the clipboard; a preview opens in the "
+                      "browser")
+
+    def execute(self, context):
+        try:
+            config = read_config()
+            root = project_root(config)
+            if not config["settings"].get("mod_name", "").strip() or not root.is_dir():
+                raise ValueError("Click 'Export .archive' first.")
+            folder, text, _summary = make_nexus_page(open_project(config), config, read_state(root))
+        except (ValueError, OSError, RuntimeError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        context.window_manager.clipboard = text
+        try:
+            bpy.ops.wm.url_open(url=(folder / "nexus_preview.html").as_uri())
+        except RuntimeError:
+            open_folder(folder)
+        saved = config["settings"]
+        missing = [label for key, label in (("logo_url", "logo.png"), ("poster_url", "poster.png"))
+                   if not saved.get(key, "").strip()]
+        hint_text = (f" Upload {' and '.join(missing)} to the Images tab of your mod, paste the links under "
+                     "Nexus page and click again." if missing else "")
+        self.report({"INFO"}, f"BBCode copied to the clipboard, saved in {folder}.{hint_text}")
+        return {"FINISHED"}
+
+
 class WeightOperator(BridgeOperator):
     """Returns to the previous mode (e.g. Weight Paint) afterwards."""
 
@@ -16391,6 +16695,14 @@ def draw_share(layout, s, _context):
     row = layout.row(align=True)
     row.operator("cp77bridge.poster", text="Poster")
     row.operator("cp77bridge.release", text="ZIP for Nexus")
+    box = layout.box()
+    box.label(text="Nexus page", icon="URL")
+    column = box.column(align=True)
+    for name in ("logo_url", "poster_url", "nexus_extra", "credits"):
+        column.prop(s, name)
+    row = box.row()
+    row.scale_y = 1.3
+    row.operator("cp77bridge.nexus_page", text="Make page (BBCode)", icon="TEXT")
 
 
 def draw_mod_more(layout, s, _context):
