@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 1, 1),
+    "version": (6, 1, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4477,16 +4477,36 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return false;
     }
 
+    // The newest commit on GitHub, so the check never reads an old copy from its 5-minute cache.
+    function latestCommit() {
+        var oProc, sSha, sFile = sJobs + "/latest_commit.txt";
+        removeFile(sFile);
+        try {
+            oProc = new DzProcess(["curl", "-s", "-L", "--max-time", "8", "-H", "Accept: application/vnd.github.sha",
+                "-o", sFile, "https://api.github.com/repos/" + sRepo + "/commits/HEAD"]);
+            if (oProc.start() === false) {
+                return "HEAD";
+            }
+            wait(oProc, 10, sFile);
+        } catch (oError) {
+            return "HEAD";
+        }
+        sSha = readText(sFile).replace(/\s/g, "");
+        removeFile(sFile);
+        return /^[0-9a-f]{40}$/.test(sSha) ? sSha : "HEAD";
+    }
+
     // The version on GitHub, read from the top of the add-on file; "" when it cannot be reached.
     function latestVersion() {
         var oProc, aMatch, sFile = sJobs + "/latest_version.txt";
         if (!sRepo) {
             return "";
         }
+        var sCommit = latestCommit();
         removeFile(sFile);
         try {
             oProc = new DzProcess(["curl", "-s", "-L", "--max-time", "8", "-r", "0-4000", "-o", sFile,
-                "https://raw.githubusercontent.com/" + sRepo + "/HEAD/cp77_daz_bridge.py"]);
+                "https://raw.githubusercontent.com/" + sRepo + "/" + sCommit + "/cp77_daz_bridge.py"]);
             if (oProc.start() === false) {
                 return "";
             }
@@ -12769,9 +12789,22 @@ def repo_name(value):
     return f"{match[1]}/{match[2]}"
 
 
+def latest_commit(repo):
+    """The newest commit, so the download is never an old copy from GitHub's 5-minute cache."""
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo_name(repo)}/commits/HEAD",
+        headers={"User-Agent": "CP77-DAZ-Bridge", "Accept": "application/vnd.github.sha"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            sha = answer.read(100).decode("ascii", "ignore").strip()
+        return sha if re.fullmatch("[0-9a-f]{40}", sha) else "HEAD"
+    except (OSError, ValueError):
+        return "HEAD"
+
+
 def fetch_release(repo):
     """Download the add-on and make sure it is complete. Returns (version, contents)."""
-    url = f"https://raw.githubusercontent.com/{repo_name(repo)}/HEAD/cp77_daz_bridge.py"
+    url = f"https://raw.githubusercontent.com/{repo_name(repo)}/{latest_commit(repo)}/cp77_daz_bridge.py"
     request = urllib.request.Request(url, headers={"User-Agent": "CP77-DAZ-Bridge"})
     try:
         with urllib.request.urlopen(request, timeout=20) as answer:
