@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 1, 0),
+    "version": (6, 1, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4400,13 +4400,26 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
     }
 
     // ---- files and processes
-    function wait(oProc, nSeconds) { // true when it finished in time
-        var n;
-        for (n = 0; n < nSeconds * 10 && oProc.isRunning(); n++) {
+    // Waits until the process ends or its answer file has text, at most nSeconds.
+    function wait(oProc, nSeconds, sAnswer) {
+        var n, bRunning;
+        for (n = 0; n < nSeconds * 10; n++) {
+            try {
+                bRunning = oProc.isRunning();
+            } catch (oError) {
+                bRunning = true; // cannot tell: wait for the answer file
+            }
+            if (!bRunning || (sAnswer && readText(sAnswer))) {
+                if (sAnswer && !readText(sAnswer) && n < 20) { // give the file a moment to appear
+                    sleep(100);
+                    continue;
+                }
+                return true;
+            }
             sleep(100);
             processEvents();
         }
-        return !oProc.isRunning();
+        return false;
     }
 
     function readText(sPath) {
@@ -4477,7 +4490,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             if (oProc.start() === false) {
                 return "";
             }
-            wait(oProc, 10);
+            wait(oProc, 10, sFile);
         } catch (oError) {
             return "";
         }
@@ -4520,7 +4533,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             return false;
         }
         setBusyCursor();
-        wait(oProc, 300);
+        wait(oProc, 300, sResult);
         clearBusyCursor();
         aLines = readText(sResult).split("\n");
         if (aLines[0] === "ok") {
@@ -4649,6 +4662,23 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         MessageBox.information("Run Scripts > CP77 > CP77 dForce Helper.", sTitle, "&OK");
     }
 
+    // DAZ Studio's dialogs have close(); accept() and reject() are not available to scripts in every version.
+    function closeDialog(wDialog) {
+        var aWays = ["close", "accept", "done"], i;
+        for (i = 0; i < aWays.length; i++) {
+            try {
+                if (typeof wDialog[aWays[i]] === "function") {
+                    if (aWays[i] === "done") {
+                        wDialog.done(1);
+                    } else {
+                        wDialog[aWays[i]]();
+                    }
+                    return;
+                }
+            } catch (ignore) {}
+        }
+    }
+
     // ---- the window
     function toolkit() {
         var i, oFound, oFigure, oWorn, aRows = [], aLoose, sNew, oChoice = {send: false};
@@ -4690,7 +4720,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 wNews.text = "Version " + sNew + " is available.";
                 wUpdate.text = "Update now";
                 if (runUpdate(sNew)) {
-                    wDlg.reject();
+                    closeDialog(wDlg);
                 }
             });
         if (sNew) {
@@ -4815,7 +4845,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 return;
             }
             oChoice.send = true;
-            wDlg.accept();
+            closeDialog(wDlg);
         }), "primary"));
         lBox.addWidget(oLine.widget);
         wDlg.addWidget(wBox);
