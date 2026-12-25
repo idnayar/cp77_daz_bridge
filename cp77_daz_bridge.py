@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 1, 3),
+    "version": (7, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4563,9 +4563,18 @@ STILL_WORDS = re.compile(r"garter|thigh|leg|belt|buckle|harness|strap_?leg|ankle
 
 
 def garment_materials(garment):
-    """Names of the materials that the garment's faces use, in order."""
+    """Names of the DAZ surfaces (or materials) that the garment's faces use, in order."""
     names = []
+    table = json.loads(garment.get("cp77_surfaces", "[]"))
     for obj in body_meshes(garment):
+        layer = obj.data.attributes.get(SURFACE)
+        if layer is not None and table:
+            found = np.zeros(len(obj.data.polygons), dtype=np.int32)
+            layer.data.foreach_get("value", found)
+            for index in np.unique(found):
+                if 0 <= index < len(table) and table[index] not in names:
+                    names.append(table[index])
+            continue
         used = set(np.unique(np.array([p.material_index for p in obj.data.polygons], dtype=int)))
         for index, slot in enumerate(obj.material_slots):
             if index in used and slot.material and slot.material.name not in names:
@@ -4587,17 +4596,57 @@ def jade_still(garment, keep=True):
         return set()
 
 
-def still_vertices(objects, still):
-    """Per vertex of pack(objects): True where a face with one of these materials touches it."""
+def still_vertices(objects, still, table=()):
+    """Per vertex of pack(objects): True where a face with one of these surfaces touches it."""
     flags = []
     for obj in objects:
         mark = np.zeros(len(obj.data.vertices), dtype=bool)
+        layer = obj.data.attributes.get(SURFACE)
+        found = None
+        if layer is not None and table:
+            found = np.zeros(len(obj.data.polygons), dtype=np.int32)
+            layer.data.foreach_get("value", found)
         names = [slot.material.name if slot.material else "" for slot in obj.material_slots]
         for polygon in obj.data.polygons:
-            if polygon.material_index < len(names) and names[polygon.material_index] in still:
+            if found is not None:
+                name = table[found[polygon.index]] if 0 <= found[polygon.index] < len(table) else ""
+            else:
+                name = names[polygon.material_index] if polygon.material_index < len(names) else ""
+            if name in still:
                 mark[list(polygon.vertices)] = True
         flags.append(mark)
     return np.concatenate(flags) if flags else np.zeros(0, dtype=bool)
+
+
+PHYSICS = "cp77_physics"  # vertex group: how much each point moves with the JADE cloth
+
+
+def read_group(objects, name):
+    """Weights of one vertex group per vertex of pack(objects), or None when no object has it."""
+    found, values = False, []
+    for obj in objects:
+        own = np.zeros(len(obj.data.vertices))
+        group = obj.vertex_groups.get(name)
+        if group is not None:
+            found = True
+            for vertex in obj.data.vertices:
+                for g in vertex.groups:
+                    if g.group == group.index:
+                        own[vertex.index] = g.weight
+        values.append(own)
+    return np.concatenate(values) if found and values else None
+
+
+def write_group(objects, parts, values, name):
+    for obj, part in zip(objects, parts):
+        old = obj.vertex_groups.get(name)
+        if old is not None:
+            obj.vertex_groups.remove(old)
+        group = obj.vertex_groups.new(name=name)
+        own = values[part]
+        for level in np.unique(np.round(own, 3)):
+            if level > 0:
+                group.add([int(i) for i in np.flatnonzero(np.round(own, 3) == level)], float(level), "REPLACE")
 
 
 def use_jade(garment, body_collection, module, rounds):
@@ -4649,8 +4698,14 @@ def use_jade(garment, body_collection, module, rounds):
     still = jade_still(garment)
     if still:  # garters, belts: on the body, wherever they are
         held = np.zeros(len(start), dtype=bool)
-        np.logical_or.at(held, inverse, still_vertices(objects, still))
+        np.logical_or.at(held, inverse, still_vertices(objects, still, json.loads(garment.get("cp77_surfaces", "[]"))))
         share[held] = 0
+    painted = read_group(objects, PHYSICS) if garment.get("cp77_jade_paint") else None
+    if painted is not None:  # painted by hand: 1 moves with the cloth, 0 follows the body
+        total, count = np.zeros(len(start)), np.zeros(len(start))
+        np.add.at(total, inverse, painted)
+        np.add.at(count, inverse, 1)
+        share = (total / np.maximum(count, 1))[:, None]
     weights = weights * (1 - share) + from_jade * share
     split = jade_split(parts)
     if split is not None:  # both meshes must give the cut the same weights: only bones they share
@@ -4665,6 +4720,7 @@ def use_jade(garment, body_collection, module, rounds):
         del garment["cp77_jade_split"]
     weights = limit_weights(weights)
     set_weights(objects, place, weights[inverse], names)
+    write_group(objects, place, share[:, 0][inverse], PHYSICS)  # shown, and painted over by hand
     garment["cp77_drape"] = True
     garment["cp77_jade_done"] = module["key"]
     return len(jade), float((weights[:, len(keep):].sum(1) > 0.5).mean())
@@ -5295,6 +5351,7 @@ def load_picture(path, channel):
 
 def show_textures(material, maps, color=None):
     """Connect the DAZ textures to a Principled BSDF, where they can be seen and replaced."""
+    material["cp77_maps"] = json.dumps({k: str(v) for k, v in maps.items()}, sort_keys=True)  # its look
     material.use_nodes = True
     tree, shader = material.node_tree, principled(material)
 
@@ -5887,6 +5944,17 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             MessageBox.information("Genesis is not wearing any clothing.", sTitle, "&OK");
             return false;
         }
+
+        // ---- the last frame of the timeline: where a simulation (and a transition to V's shape) ends.
+        // The current frame comes back afterwards with the other values.
+        try {
+            var oRange = Scene.getPlayRange(), nNow = Scene.getTime();
+            if (oRange && oRange.end > oRange.start && oRange.end !== nNow) {
+                aRestore.push([{setValue: function (nTime) { Scene.setTime(nTime); }}, nNow]);
+                Scene.setTime(oRange.end);
+                refresh();
+            }
+        } catch (oError) {}
 
         // ---- dForce clothing before anything else: its shape is the simulation result, and changing the
         // resolution, the pose or the morph below can make DAZ Studio drop it.
@@ -9672,6 +9740,102 @@ def part_of(color, slot):
 
 def first_material(obj):
     return next(iter(obj.data.materials), None)
+
+
+SURFACE = "cp77_surface"  # face attribute: which DAZ surface a face came from, after submeshes were joined
+
+
+def material_look(material):
+    """What a material looks like: its pictures and plain values. Same look = same submesh."""
+    if material is None:
+        return None
+    if not material.use_nodes or not material.node_tree:
+        return ("plain", tuple(round(v, 3) for v in material.diffuse_color))
+    pictures, values = [], []
+    for node in material.node_tree.nodes:
+        if node.type == "TEX_IMAGE" and node.image:
+            pictures.append(node.image.filepath_raw or node.image.name)
+        for socket in node.inputs:
+            if socket.is_linked or not hasattr(socket, "default_value"):
+                continue
+            value = socket.default_value
+            try:
+                value = tuple(round(float(v), 3) for v in value)
+            except TypeError:
+                value = round(float(value), 3) if isinstance(value, (int, float)) else str(value)
+            values.append((node.bl_idname, socket.identifier, value))
+    extra = tuple(sorted((k, str(material[k])) for k in material.keys() if k != "cp77_name"))
+    return tuple(sorted(pictures)), tuple(sorted(values, key=str)), extra, material.blend_method
+
+
+def merge_same_looks(garment):
+    """Join submeshes whose material looks the same in every colour (DAZ often gives each seam its
+    own surface): fewer submeshes in Blender and in the game. The DAZ surface of every face stays
+    readable for 'Stays on the body'. Returns how many submeshes were joined away."""
+    objects = [o for o in body_meshes(garment) if not o.name.endswith("_sheer")]
+    if len(objects) < 2:
+        return 0
+    colors = list(getattr(garment, "cp77_colors", ()))
+    names = list(json.loads(garment.get("cp77_surfaces", "[]")))
+
+    def surface_names(obj):
+        mesh = obj.data
+        known = mesh.attributes.get(SURFACE)
+        if known is None:
+            own = first_material(obj)
+            name = own.get("cp77_name", own.name) if own else obj.name
+            if name not in names:
+                names.append(name)
+            layer = mesh.attributes.new(SURFACE, "INT", "FACE")
+            layer.data.foreach_set("value", [names.index(name)] * len(mesh.polygons))
+
+    def key(obj):
+        slot = slot_of(obj)
+        looks = [material_look(first_material(obj))]
+        for color in colors:
+            part = part_of(color, slot)
+            looks.append(material_look(part.material) if part else None)
+        return repr(looks), bool(obj.data.shape_keys)
+    groups = {}
+    for obj in objects:
+        groups.setdefault(key(obj), []).append(obj)
+    joined = 0
+    context = bpy.context
+    if context.object and context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        keep = max(members, key=lambda o: len(o.data.vertices))
+        for obj in members:
+            surface_names(obj)
+        gone = {slot_of(o) for o in members if o is not keep}
+        shown = [(o, o.hide_viewport, o.hide_get()) for o in members]
+        for obj in members:
+            obj.hide_viewport = False
+            obj.hide_set(False)
+        with context.temp_override(active_object=keep, object=keep, selected_objects=members,
+                                   selected_editable_objects=members):
+            bpy.ops.object.join()
+        for obj, hidden, off in shown:
+            if obj is keep:
+                obj.hide_viewport = hidden
+                obj.hide_set(off)
+        mesh = keep.data
+        mesh.polygons.foreach_set("material_index", [0] * len(mesh.polygons))
+        while len(mesh.materials) > 1:
+            mesh.materials.pop(index=len(mesh.materials) - 1)
+        mesh.update()
+        for color in colors:
+            for index in reversed([n for n, part in enumerate(color.parts) if part.slot in gone]):
+                color.parts.remove(index)
+        joined += len(members) - 1
+    garment["cp77_surfaces"] = json.dumps(names)
+    for number, obj in enumerate(sorted(body_meshes(garment), key=lambda o: o.name)):
+        obj.name = f"cp77_tmp_{number}"
+    for number, obj in enumerate(sorted(body_meshes(garment), key=lambda o: o.name)):
+        obj.name = f"submesh_{number:02d}_LOD_1"
+    return joined
 
 
 def wear(obj, material):
@@ -13819,6 +13983,15 @@ def open_job(job):
     if garments and options["daz_colors"] and hasattr(garments[0], "cp77_colors"):
         begun = time.monotonic()
         lines += ["", "Colours", *safe_colors(garments, config)]
+        for garment in garments:  # submeshes that look the same in every colour become one
+            try:
+                gone = merge_same_looks(garment)
+            except (RuntimeError, ValueError) as error:
+                lines.append(f"  {garment.name}: submeshes not joined ({error})")
+                continue
+            if gone:
+                lines.append(f"  {garment.get('cp77_item', garment.name)}: {gone} submeshes with the same look "
+                             f"joined, {len(body_meshes(garment))} left")
         lines.append(f"  found in {time.monotonic() - begun:.0f} s")
     lines += timing_save("import", started, len(garments), 0, before)
     keep_last_report("\n".join(["CP77 DAZ Bridge: clothing opened", "", *lines, ""]))
@@ -17186,10 +17359,75 @@ class CP77_OT_bridge_jade(WeightOperator, bpy.types.Operator):
         if garment.cp77_jade == "NONE":
             raise ValueError("Choose a JADE module under Cloth physics.")
         settings.pose = "rest"
+        if _context.object and _context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")  # takes the painting along
         module = jade_module(read_config(), garment.cp77_jade)
         count, share = use_jade(garment, settings.body, module, settings.weight_smooth)
-        return (f"JADE {module['label']}: {count} cloth bones, {share:.0%} of the vertices mainly move "
-                "with the cloth")
+        painted = " (painted)" if garment.get("cp77_jade_paint") else ""
+        return (f"JADE {module['label']}{painted}: {count} cloth bones, {share:.0%} of the vertices mainly "
+                "move with the cloth")
+
+
+class CP77_OT_bridge_jade_paint(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.jade_paint"
+    bl_label = "Paint physics"
+    bl_description = ("Paint how much each part moves with the JADE cloth (vertex group cp77_physics): "
+                      "1 moves with the cloth, 0 follows the body. Starts from the automatic result; "
+                      "click Apply when done")
+
+    def work(self, context, settings):
+        garment, _objects = settings.active_garment()
+        if garment.cp77_jade == "NONE":
+            raise ValueError("Choose a JADE module under Cloth physics.")
+        objects = body_meshes(garment)
+        if not any(o.vertex_groups.get(PHYSICS) for o in objects):
+            if not settings.body:
+                raise ValueError("Pick V's body first.")
+            use_jade(garment, settings.body, jade_module(read_config(), garment.cp77_jade), settings.weight_smooth)
+        garment["cp77_jade_paint"] = True
+        if "cp77_jade_done" in garment:
+            del garment["cp77_jade_done"]  # the bones' weights follow the painting at Apply or export
+        target = max(objects, key=lambda o: len(o.data.vertices))
+        if context.object and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        target.hide_set(False)
+        target.select_set(True)
+        context.view_layer.objects.active = target
+        target.vertex_groups.active_index = target.vertex_groups[PHYSICS].index
+        bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
+        return "Paint cp77_physics: 1 moves with the cloth, 0 follows the body. Then click Apply."
+
+
+class CP77_OT_bridge_jade_auto(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.jade_auto"
+    bl_label = "Automatic physics"
+    bl_description = "Forget the painting and let the add-on decide again what moves with the JADE cloth"
+
+    def work(self, context, settings):
+        garment, _objects = settings.active_garment()
+        if garment.cp77_jade == "NONE" or not settings.body:
+            raise ValueError("Pick V's body and a JADE module first.")
+        garment["cp77_jade_paint"] = False
+        if context.object and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        module = jade_module(read_config(), garment.cp77_jade)
+        count, share = use_jade(garment, settings.body, module, settings.weight_smooth)
+        return f"Automatic again: {share:.0%} of the vertices mainly move with the cloth"
+
+
+class CP77_OT_bridge_merge_looks(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.merge_looks"
+    bl_label = "Join same looks"
+    bl_description = ("Join the submeshes whose material looks the same in every colour into one: fewer "
+                      "submeshes in Blender and in the game. Each submesh still has one material, as the "
+                      "game needs")
+
+    def work(self, _context, settings):
+        garment, _objects = settings.active_garment()
+        gone = merge_same_looks(garment)
+        return f"{gone} submeshes joined, {len(body_meshes(garment))} left"
 
 
 class CP77_OT_bridge_jade_still(bpy.types.Operator):
@@ -17435,7 +17673,9 @@ def draw_garment_more(layout, s, _context):
     if s.item_files:
         fields(layout, garment, "cp77_file", "cp77_icon", *(["cp77_price"] if s.atelier else []))
     fields(layout, garment, *(["cp77_press", "cp77_squeeze"] if s.support else []))
-    layout.operator("cp77bridge.split", icon="MOD_EXPLODE")
+    row = layout.row(align=True)
+    row.operator("cp77bridge.merge_looks", icon="AUTOMERGE_ON")
+    row.operator("cp77bridge.split", icon="MOD_EXPLODE")
 
 
 def draw_motion(layout, s, _context):
@@ -17478,6 +17718,12 @@ def draw_cloth(layout, s, _context):
         elif done:
             hint(box, f"Uses JADE {JADE.get(done, ('?', 0))[0]}.")
         if garment.cp77_jade != "NONE":
+            row = box.row(align=True)
+            row.operator("cp77bridge.jade_paint", text="Paint physics", icon="BRUSH_DATA",
+                         depress=bool(garment.get("cp77_jade_paint")))
+            row.operator("cp77bridge.jade_auto", text="Automatic", icon="LOOP_BACK")
+            if garment.get("cp77_jade_paint"):
+                hint(box, "Painted: 1 moves with the cloth, 0 follows the body. Apply after painting.")
             names = garment_materials(garment)
             if len(names) > 1:
                 still = jade_still(garment, keep=False)
