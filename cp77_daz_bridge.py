@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 0, 0),
+    "version": (7, 1, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -4536,6 +4536,47 @@ def add_jade_bones(rig, parts):
     return len(missing)
 
 
+STILL_WORDS = re.compile(r"garter|thigh|leg|belt|buckle|harness|strap_?leg|anklet|ring|chain|holster", re.I)
+
+
+def garment_materials(garment):
+    """Names of the materials that the garment's faces use, in order."""
+    names = []
+    for obj in body_meshes(garment):
+        used = set(np.unique(np.array([p.material_index for p in obj.data.polygons], dtype=int)))
+        for index, slot in enumerate(obj.material_slots):
+            if index in used and slot.material and slot.material.name not in names:
+                names.append(slot.material.name)
+    return names
+
+
+def jade_still(garment, keep=True):
+    """Materials that keep following the body instead of the JADE bones (garters, belts).
+    keep=False: only read (panels may not write)."""
+    if "cp77_jade_still" not in garment:  # first time: the usual names are ticked, change it in the panel
+        guess = [n for n in garment_materials(garment) if STILL_WORDS.search(n)]
+        if not keep:
+            return set(guess)
+        garment["cp77_jade_still"] = json.dumps(guess)
+    try:
+        return set(json.loads(garment["cp77_jade_still"]))
+    except (TypeError, ValueError):
+        return set()
+
+
+def still_vertices(objects, still):
+    """Per vertex of pack(objects): True where a face with one of these materials touches it."""
+    flags = []
+    for obj in objects:
+        mark = np.zeros(len(obj.data.vertices), dtype=bool)
+        names = [slot.material.name if slot.material else "" for slot in obj.material_slots]
+        for polygon in obj.data.polygons:
+            if polygon.material_index < len(names) and names[polygon.material_index] in still:
+                mark[list(polygon.vertices)] = True
+        flags.append(mark)
+    return np.concatenate(flags) if flags else np.zeros(0, dtype=bool)
+
+
 def use_jade(garment, body_collection, module, rounds):
     """JADE cloth physics: the skirt part of the garment follows the JADE bones (weights of the
     JADE meshes), the rest the body bones that a JADE mesh carries. Returns (bones, share)."""
@@ -4582,6 +4623,11 @@ def use_jade(garment, body_collection, module, rounds):
              * np.clip((drape.surface.co[:, 2].max() - start[:, 2]) / 0.06, 0, 1)
              * (1 - np.clip(arm, 0, 1)))
     share = smooth((share * share * (3 - 2 * share))[:, None], edges, 8)
+    still = jade_still(garment)
+    if still:  # garters, belts: on the body, wherever they are
+        held = np.zeros(len(start), dtype=bool)
+        np.logical_or.at(held, inverse, still_vertices(objects, still))
+        share[held] = 0
     weights = weights * (1 - share) + from_jade * share
     split = jade_split(parts)
     if split is not None:  # both meshes must give the cut the same weights: only bones they share
@@ -17049,6 +17095,26 @@ class CP77_OT_bridge_jade(WeightOperator, bpy.types.Operator):
                 "with the cloth")
 
 
+class CP77_OT_bridge_jade_still(bpy.types.Operator):
+    bl_idname = "cp77bridge.jade_still"
+    bl_label = "Stays on the body"
+    bl_description = ("Ticked: this material keeps following the body (garters, belts, straps on the legs) "
+                      "instead of moving with the JADE cloth. Click Apply again afterwards")
+    bl_options = {"REGISTER", "UNDO"}
+    name: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        garment = context.scene.cp77_bridge.garment
+        if not garment:
+            return {"CANCELLED"}
+        still = jade_still(garment)
+        still ^= {self.name}
+        garment["cp77_jade_still"] = json.dumps(sorted(still))
+        if "cp77_jade_done" in garment:
+            del garment["cp77_jade_done"]  # weights must be made again
+        return {"FINISHED"}
+
+
 class CP77_OT_bridge_reset(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.reset"
     bl_label = "Reset settings"
@@ -17314,6 +17380,15 @@ def draw_cloth(layout, s, _context):
             hint(box, "Click Apply (export also does it).")
         elif done:
             hint(box, f"Uses JADE {JADE.get(done, ('?', 0))[0]}.")
+        if garment.cp77_jade != "NONE":
+            names = garment_materials(garment)
+            if len(names) > 1:
+                still = jade_still(garment, keep=False)
+                box.label(text="Stays on the body (garters, belts):")
+                column = box.column(align=True)
+                for name in names:
+                    column.operator("cp77bridge.jade_still", text=name,
+                                    icon="CHECKBOX_HLT" if name in still else "CHECKBOX_DEHLT").name = name
     layout.label(text="Other cloth rig (.glb):")
     layout.operator("cp77bridge.import_base", icon="IMPORT")
     layout.prop(s, "base")
