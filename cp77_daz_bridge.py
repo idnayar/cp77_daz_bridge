@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 1, 1),
+    "version": (7, 1, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -5752,7 +5752,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oParent && oParent.elementID !== oFigure.elementID ? oParent : null;
     }
 
-    function writeItem(oFile, oNode, sBase, nOwner, sEnd) {
+    function writeItem(oFile, oNode, sBase, nOwner, sEnd, oSim) {
         var i, uv, f, bQuad;
         var oObject = meshOf(oNode);
         var oGeom = baseGeometry(oNode, oObject);
@@ -5780,7 +5780,11 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
         oFile.writeLine("\"faces\":[" + aFaces.join(",\n") + "],");
         oFile.writeLine("\"base\":" + sBase + ",\"dforce\":" + hasDForce(oObject) + ",");
-        writeVertices(oFile, oGeom);
+        if (oSim && oSim.count === oGeom.getNumVertices()) {
+            oFile.writeLine("\"vertices\":" + oSim.text); // the simulation, read before anything changed
+        } else {
+            writeVertices(oFile, oGeom);
+        }
         oFile.writeLine("}" + sEnd);
     }
 
@@ -5884,12 +5888,35 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             return false;
         }
 
+        // ---- dForce clothing before anything else: its shape is the simulation result, and changing the
+        // resolution, the pose or the morph below can make DAZ Studio drop it.
+        var aSim = [], aSimBase = [];
+        function simShapes(aOut) {
+            var n, oSimObject, oSimGeom;
+            for (n = 0; n < aItems.length; n++) {
+                oSimObject = meshOf(aItems[n]);
+                if (hasDForce(oSimObject)) {
+                    oSimGeom = oSimObject.getCachedGeom();
+                    aOut[n] = {count: oSimGeom.getNumVertices(), text: vertexText(oSimGeom)};
+                }
+            }
+        }
+        simShapes(aSim);
+
         // ---- base resolution first: every update after this is much faster, and it is put back afterwards
         for (i = 0; i <= aItems.length; i++) {
             oObject = meshOf(i < aItems.length ? aItems[i] : oFigure);
             try {
                 setFor(oObject ? oObject.getCurrentShape().getLODControl() : null, 0);
             } catch (oError) {}
+        }
+
+        refresh();
+        simShapes(aSimBase); // at base resolution, for clothing that was simulated subdivided
+        for (i = 0; i < aItems.length; i++) {
+            if (aSim[i] && aSimBase[i] && aSim[i].count !== aSimBase[i].count) {
+                aSim[i] = aSimBase[i];
+            }
         }
 
         // ---- V's body shape, zero pose
@@ -5966,7 +5993,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             for (k = 0; oOwner && k < aItems.length; k++) {
                 nOwner = aItems[k].elementID === oOwner.elementID ? k : nOwner;
             }
-            writeItem(oFile, aItems[i], aBase[i], nOwner, i < aItems.length - 1 ? "," : "");
+            writeItem(oFile, aItems[i], aBase[i], nOwner, i < aItems.length - 1 ? "," : "", aSim[i]);
         }
         oFile.writeLine("],\"daz_seconds\":" + ((new Date().getTime() - nStarted) / 1000) + "}");
         oFile.close();
@@ -9303,6 +9330,8 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
         raise ValueError(f"{label}: has no surface.")
     co = fix(co)
     base = np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3)
+    if item.get("dforce"):
+        mesh["cp77_dforce"] = True
     if method == "DIRECT":
         mesh["cp77_fit"] = "kept exactly as it was in DAZ Studio"
     elif item.get("dforce"):
@@ -13688,6 +13717,30 @@ def join_parts(items):
     return kept, names
 
 
+def unsimulated(data, item):
+    """True when dForce clothing only followed the morph: every part moved like the skin under it,
+    also the loose parts that a simulation lets fall."""
+    try:
+        base = np.array(item["base"], dtype=float).reshape(-1, 3)
+        now = np.array(item["vertices"], dtype=float).reshape(-1, 3)
+        skin = np.array(data["figure"]["base"], dtype=float).reshape(-1, 3)
+        moved = np.array(data["figure"]["vertices"], dtype=float).reshape(-1, 3)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if len(base) != len(now) or len(skin) != len(moved) or not len(base):
+        return False
+    tree = KDTree(len(skin))
+    for index, point in enumerate(skin):
+        tree.insert(point, index)
+    tree.balance()
+    found = [tree.find(point) for point in base]
+    nearest = np.array([f[1] for f in found], dtype=int)
+    away = np.array([f[2] for f in found])
+    apart = np.linalg.norm((now - base) - (moved - skin)[nearest], axis=1)  # centimetres
+    loose = away > 3  # more than 3 cm from the skin: a simulation moves these
+    return bool(loose.sum() > 20 and np.percentile(apart[loose], 95) < 2.0)
+
+
 def open_job(job):
     """Open a DAZ job for tweaking. Returns (garments, body, report, failures)."""
     config = read_config()
@@ -13732,6 +13785,10 @@ def open_job(job):
             lines.append(f"  with its loose parts: {', '.join(joined[item['label']])}")
         try:
             garment, notes = open_item(item, fix, body, key, options, shapes)
+            if item.get("dforce") and unsimulated(data, item):
+                notes = [*notes, "  dForce: this clothing looks unsimulated (it only followed V's morph). "
+                                 "Simulate it in DAZ Studio (CP77 dForce Helper or Simulate) and send it again; "
+                                 "ignore this if it is tight and was simulated"]
             garment["cp77_job"], garment["cp77_job_item"] = str(job), item["label"]
             garments.append(garment)
             lines += notes
