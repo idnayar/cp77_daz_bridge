@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 8, 0),
+    "version": (6, 9, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -89,8 +89,8 @@ DEFAULTS = {
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
           "repo", "auto_check", "mod_name", "line_name", "author", "appearance", "projects", "item_files",
-          "store_name", "store_icon", "prefix", "version", "logo_url", "poster_url", "nexus_extra",
-          "credits")
+          "store_name", "store_icon", "store_mode", "store_link", "prefix", "version", "logo_url",
+          "poster_url", "nexus_extra", "credits")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
 
@@ -10226,6 +10226,133 @@ FANCY_COLORS = {
 }
 
 
+PAIR_COLORS = {  # two colours in one name: "Black White" -> Tuxedo
+    "black white": ["Tuxedo", "Panda", "Domino", "Checkmate", "Magpie", "Monochrome", "Zebra"],
+    "black red": ["Black Widow", "Ladybug", "Blood Moon", "Vampire Kiss", "Red Queen", "Dark Cherry"],
+    "black gold": ["Black Gold", "Art Deco", "Gilded Night", "Night Gala", "Golden Noir"],
+    "black silver": ["Gunsmoke", "Black Ice", "Chrome Night", "Moonless"],
+    "black pink": ["Punk Rose", "Black Orchid", "Dark Bloom", "Cyber Rose"],
+    "black magenta": ["Neon Noir", "Night Club", "Black Fuchsia"],
+    "black purple": ["Witching Hour", "Dark Violet", "Night Bloom"],
+    "black lavender": ["Gothic Lilac", "Dark Wisteria"],
+    "black blue": ["Deep Space", "Black Sapphire", "Midnight Ocean"],
+    "black navy": ["Abyssal", "Dark Tide"],
+    "babyblue black": ["Storm Sky", "Night Frost"],
+    "black cyan": ["Neon Night", "Cyber Ice", "Black Light"],
+    "black teal": ["Black Pearl", "Deep Lagoon"],
+    "black green": ["Black Mamba", "Toxic Night", "Dark Venom"],
+    "black forest": ["Black Forest", "Night Pine"],
+    "black mint": ["Dark Mint", "Mint Noir"],
+    "black lime": ["Acid Rain", "Radioactive"],
+    "black olive": ["Tactical", "Night Ops"],
+    "black yellow": ["Bumblebee", "Wasp", "Hazard Tape"],
+    "black orange": ["Tiger", "Ember Night", "Jack Lantern"],
+    "black coral": ["Black Coral", "Dark Peach"],
+    "black grey": ["Charcoal", "Shadow", "Smoke Signal"],
+    "black cream": ["Typewriter", "Tiramisu", "Ink Wash"],
+    "black nude": ["Burlesque", "Boudoir", "Mocha Noir"],
+    "black wine": ["Gothic Rose", "Dark Romance"],
+    "black brown": ["Dark Roast", "Espresso Noir"],
+    "red white": ["Candy Cane", "Peppermint", "Strawberry Cream", "Valentine"],
+    "blue white": ["Sailor", "Delft", "Porcelain Blue"],
+    "navy white": ["Nautical", "Marina", "Yacht Club"],
+    "babyblue white": ["Baby Breath", "Sky Cotton"],
+    "cyan white": ["Glacier Peak", "Arctic Frost"],
+    "teal white": ["Seafoam", "Coastline"],
+    "green white": ["Matcha Latte", "Mint Julep", "Fresh Cut"],
+    "mint white": ["Mint Frost", "Peppermint Cream"],
+    "forest white": ["Snowy Pine", "Winter Pine"],
+    "lime white": ["Key Lime", "Lime Sorbet"],
+    "olive white": ["Olive Branch", "Safari Linen"],
+    "pink white": ["Cherry Blossom", "Sakura", "Cotton Candy"],
+    "magenta white": ["Orchid Frost", "Neon Bride"],
+    "white wine": ["Rose Wine", "Raspberry Swirl"],
+    "coral white": ["Peach Cream", "Coral Shell"],
+    "orange white": ["Creamsicle", "Orange Cream"],
+    "white yellow": ["Lemon Meringue", "Daisy"],
+    "gold white": ["Royal Wedding", "Champagne Toast", "Gilded Pearl"],
+    "silver white": ["Snow Queen", "Ice Palace", "Frostbite"],
+    "grey white": ["Overcast", "Silver Lining", "Cloud Cover"],
+    "cream white": ["Vanilla Bean", "Linen"],
+    "nude white": ["Bridal Lace", "Barely There"],
+    "brown white": ["Cappuccino", "Latte Art"],
+    "purple white": ["Lilac Frost", "Orchid Bloom"],
+    "lavender white": ["Fairy Tale", "Lilac Snow"],
+    "gold red": ["Imperial", "Royal Flush", "Dynasty", "Lucky Charm"],
+    "pink red": ["Sweetheart", "Love Letter", "Heartbreaker"],
+    "blue red": ["Thermal", "Fire Opal"],
+    "navy red": ["Regatta", "Varsity"],
+    "green red": ["Watermelon", "Poison Apple"],
+    "orange red": ["Wildfire", "Inferno", "Lava Flow"],
+    "red yellow": ["Flame", "Phoenix"],
+    "purple red": ["Royal Velvet", "Berry Crush"],
+    "red silver": ["Speedster", "Racing Chrome"],
+    "brown red": ["Rust", "Rosewood"],
+    "cream red": ["Red Velvet", "Cherry Cream"],
+    "grey red": ["Smoky Rouge", "Ash Rose"],
+    "nude red": ["Rouge", "Lip Gloss"],
+    "gold pink": ["Pink Champagne", "Rose Gilt"],
+    "pink purple": ["Berry Sorbet", "Unicorn"],
+    "babyblue pink": ["Cotton Cloud", "Pastel Dream"],
+    "blue pink": ["Bubble Pop", "Twilight Pop"],
+    "grey pink": ["Dusty Rose", "Faded Bloom"],
+    "pink silver": ["Pink Chrome", "Pearl Blush"],
+    "green pink": ["Rose Garden", "Lotus"],
+    "pink yellow": ["Pink Lemonade", "Tutti Frutti"],
+    "orange pink": ["Sunset Sorbet", "Guava"],
+    "lavender pink": ["Fairy Floss", "Sugarplum"],
+    "gold silver": ["Jewel Box", "Precious Metal"],
+    "blue gold": ["Starry Night", "Royal Seal"],
+    "gold navy": ["Admiral Gold", "Regal Night"],
+    "gold green": ["Emerald Crown", "Jungle Gold"],
+    "gold purple": ["Royalty", "Empress"],
+    "brown gold": ["Bronze Age", "Toffee"],
+    "gold wine": ["Opulence", "Velvet Crown"],
+    "cream gold": ["Champagne Cream", "Honey Butter"],
+    "gold nude": ["Golden Hour", "Gilded Skin"],
+    "blue green": ["Peacock Feather", "Earthrise"],
+    "blue silver": ["Cobalt Chrome", "Blue Steel"],
+    "blue yellow": ["Sunny Coast", "Sunflower Sky"],
+    "blue orange": ["Retro Racer", "Ocean Sunset"],
+    "blue purple": ["Galaxy", "Nebula"],
+    "navy purple": ["Deep Nebula", "Midnight Plum"],
+    "green purple": ["Aurora", "Northern Lights"],
+    "cyan magenta": ["Synthwave", "Vaporwave", "Neon Dream"],
+    "magenta teal": ["Electric Reef", "Neon Lagoon"],
+    "orange teal": ["Tropical", "Cinematic"],
+    "lime magenta": ["Rave", "Glowstick"],
+    "lime purple": ["Acid Trip", "Rave Night"],
+    "navy pink": ["Twilight", "Dusk"],
+    "brown olive": ["Safari", "Desert Ops"],
+    "nude olive": ["Khaki Drill", "Field Day"],
+    "green olive": ["Camouflage", "Woodland"],
+    "forest olive": ["Ranger", "Wilderness"],
+    "brown cream": ["Mocha Cream", "Tiramisu Cream"],
+    "brown nude": ["Caramel Latte", "Cinnamon Skin"],
+    "cream nude": ["Soft Linen", "Oat Latte"],
+    "cream grey": ["Pebble", "Driftwood"],
+    "grey silver": ["Titanium", "Steel Storm"],
+    "grey navy": ["Harbour", "Slate Sea"],
+    "blue grey": ["Rainy Day", "Denim"],
+    "brown orange": ["Autumn", "Pumpkin Spice"],
+    "orange yellow": ["Mango", "Sunrise"],
+    "green yellow": ["Lemon Lime", "Citrus Grove"],
+    "lime yellow": ["Highlighter Pop", "Zest"],
+    "coral teal": ["Coral Lagoon", "Reef"],
+    "lavender mint": ["Pastel Garden", "Sweet Pea"],
+    "babyblue lavender": ["Daydream Mist", "Lullaby"],
+    "babyblue yellow": ["Easter", "Spring Sky"],
+    "mint pink": ["Macaron", "Neapolitan Mint"],
+    "purple yellow": ["Iris", "Pansy"],
+    "silver wine": ["Garnet Steel", "Ruby Chrome"],
+    "pink wine": ["Rosé", "Raspberry"],
+    "navy wine": ["Oxford", "Old Money"],
+    "cyan silver": ["Hologram", "Liquid Chrome"],
+    "magenta silver": ["Disco", "Glam Rock"],
+}
+NEUTRALS = ("black", "white", "cream", "grey", "silver", "nude")
+
+
 def words_family(text):
     """Colour families named in a DAZ name, in order: 'Black Green' -> ['black', 'green']."""
     text = " " + " ".join(re.findall("[a-z]+", re.sub("([a-z])([A-Z])", r"\1 \2", text).lower())) + " "
@@ -10468,13 +10595,18 @@ def fancy_title(families, used, seed):
         while f"{options[seed % len(options)]} {number}".lower() in used:
             number += 1
         return f"{options[seed % len(options)]} {number}"
-    a = [w for w in FANCY_COLORS.get(families[0], ["Signature"]) if " " not in w]
-    b = [w for w in FANCY_COLORS.get(families[1], ["Signature"]) if " " not in w]
-    for k in range(len(a) * len(b)):
-        pick = f"{a[(seed + k) % len(a)]} & {b[(seed // 7 + k // len(a)) % len(b)]}"
-        if free(pick):
-            return pick
-    return f"{a[0]} & {b[0]} {len(used)}"
+    # Two colours get one name: a name made for the pair, else the name of the brighter colour.
+    lead = families[1] if families[0] in NEUTRALS and families[1] not in NEUTRALS else families[0]
+    for options in (PAIR_COLORS.get(" ".join(sorted(families[:2])), []), FANCY_COLORS.get(lead, ["Signature"])):
+        for k in range(len(options)):
+            pick = options[(seed + k) % len(options)]
+            if free(pick):
+                return pick
+    options = PAIR_COLORS.get(" ".join(sorted(families[:2]))) or FANCY_COLORS.get(lead, ["Signature"])
+    number = 2
+    while f"{options[0]} {number}".lower() in used:
+        number += 1
+    return f"{options[0]} {number}"
 
 
 
@@ -12170,7 +12302,8 @@ def write_state(project, config):
     state = read_state(project["root"])
     items = {**state.get("items", {}), **project["made"]}
     state = {**{k: saved.get(k, "") for k in ("mod_name", "line_name", "author", "appearance",
-                                              "store_name", "store_icon")},
+                                              "store_name", "store_icon", "store_link")},
+             "store_mode": saved.get("store_mode", "OWN"),
              "prefix": saved.get("prefix", PREFIX),
              "ids": [{k: p[k] for k in ("tag", "parts")} for p in (*earlier_names(project), project)],
              "items": {k: v for k, v in items.items()
@@ -12199,14 +12332,16 @@ def find_store(config, name):
                  if " ".join(e["name"].split()).casefold() == wanted), None)
 
 
-def save_store(name, icon):
-    """Remember a store, so other mods can use it. Returns its entry."""
+def save_store(name, icon, **more):
+    """Remember a store, so other mods can use it. more: its ID ('words', 'shown', 'folder'),
+    'link' of its own mod on Nexus. Returns its entry."""
     config = read_config()
     entry = find_store(config, name)
     if not entry:
         entry = {"name": " ".join(name.split())}
         config["stores"] = [*saved_stores(config), entry]
     entry["icon"] = icon
+    entry.update({k: v for k, v in more.items() if v not in (None, "")})
     write_config(config)
     return entry
 
@@ -12223,8 +12358,11 @@ def store_info(project, config):
     words = re.findall("[a-z0-9]+", name.lower())
     if not words or not name.isascii():  # letters that an ID cannot hold
         words.append("x" + hashlib.sha1(name.casefold().encode()).hexdigest()[:8])
+    if known and known.get("words"):  # the ID it was made with, also if the prefix changed since
+        words, name = list(known["words"]), known.get("shown", name)
     return {"name": name, "icon": icon, "words": words,
-            "folder": project["tag"] or "atelier_stores"}
+            "folder": (known or {}).get("folder") or project["tag"] or "atelier_stores",
+            "link": (known or {}).get("link", "")}
 
 
 def store_places(project, store):
@@ -12324,11 +12462,56 @@ def make_store_icon(project, pixels, raw, folder, atlas):
     return lines
 
 
-def make_store(project, config, state):
+def make_store_mod(config):
+    """The store alone as its own mod (script and icon, no clothing), for example to put on Nexus
+    as the shop of all your mods. Its items come from the mods that use it. Returns (zip, lines)."""
+    saved = config["settings"]
+    if not saved.get("store_name", "").strip():
+        raise ValueError("Type or choose the name of the store first (Mod > Store > Name).")
+    base = open_project(config)
+    if base["problem"]:
+        raise ValueError(base["problem"])
+    store = store_info(base, config)
+    stem = "_".join(store["words"])
+    root = project_root(config).parent / f"{stem}_store"
+    for part in ("archive", "raw", "resources"):
+        (root / "source" / part).mkdir(parents=True, exist_ok=True)
+    version = saved.get("version", "").strip() or "1.0.0"
+    if not any(root.glob("*.cpmodproj")):
+        tags = {"Name": stem, "ModName": stem, "Author": saved.get("author", "").strip(), "Version": version}
+        body = "".join(f"  <{tag}>{escape(text)}</{tag}>\n" for tag, text in tags.items())
+        (root / f"{stem}.cpmodproj").write_text(
+            f'<?xml version="1.0" encoding="utf-8"?>\n<CP77Mod>\n{body}</CP77Mod>\n', encoding="utf-8")
+    project = {**base, "root": root, "written": [], "made": {}, "meshes": [], "spawn": [], "wanted": []}
+    state = read_state(root)
+    if base.get("header") or read_state(base["root"]).get("header"):
+        project["header"] = base.get("header") or read_state(base["root"])["header"]
+    file_header(project, state)
+    save_state(project, state)
+    store_saved = dict(saved, store_mode="OWN")
+    lines = make_store(project, {**config, "settings": store_saved}, state, own_mod=True)
+    shutil.rmtree(root / "packed", ignore_errors=True)
+    packed = pack_mod(project)
+    if project["game"]:
+        install_mod(project, packed)
+        lines.append("  Installed in the game.")
+    folder = root / "release"
+    folder.mkdir(exist_ok=True)
+    target = folder / f"{stem} {re.sub('[^0-9A-Za-z._-]', '_', version)}.zip"
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
+        for path in sorted(packed.rglob("*")):
+            if path.is_file():
+                out.write(path, path.relative_to(packed).as_posix())
+    save_store(saved["store_name"], store["icon"], words=store["words"], shown=store["name"],
+               folder=store["folder"], link=saved.get("store_link", "").strip(), own_mod=True)
+    return target, lines
+
+
+def make_store(project, config, state, own_mod=False):
     """A shop with all garments of the mod for Virtual Atelier. Returns report lines."""
     saved, store = config["settings"], store_info(project, config)
-    items = store_items(project, state)
-    wanted = saved.get("atelier", DEFAULTS["atelier"]) and items
+    items = [] if own_mod else store_items(project, state)
+    wanted = own_mod or (saved.get("atelier", DEFAULTS["atelier"]) and items)
     for old in (project, *earlier_names(project)):
         remove_store(old)
         for used in state.get("stores", ()):
@@ -12340,11 +12523,30 @@ def make_store(project, config, state):
     save_state(project, state)
     if not wanted:
         return []
+    join = saved.get("store_mode", "OWN") == "JOIN"
     if saved.get("store_name", "").strip():
-        save_store(saved["store_name"], store["icon"])
+        save_store(saved["store_name"], store["icon"], words=store["words"], shown=store["name"],
+                   folder=store["folder"], link=saved.get("store_link", "").strip())
+    elif join:
+        raise ValueError("Choose the store that already exists (Mod > Store > Name).")
     script, listed, raw, folder = store_places(project, store)
     atlas = folder / "store_icon.inkatlas"
     project["written"], lines = [], []
+    if join:  # only the list of items: the script and the icon come with the mod that has the store
+        for path in (script, *store_files(folder), *(raw / f"store_icon{size}.png" for size in ("", "_1080p"))):
+            if path.is_file() and may_write(project, path):
+                path.unlink()
+                clear_folders(path.parent)
+        number = "".join(word.capitalize() for word in store["words"]) + "Shop"
+        entries = "".join(f"    - !append-once Items.{uid}\n" for uid, _price in items)
+        listed.parent.mkdir(parents=True, exist_ok=True)
+        listed.write_text(f"{number}.Inventory:\n  $type: array:String\n  $value:\n{entries}"
+                          + "".join(f"Items.{uid}.atelierPrice: {price}\n" for uid, price in items),
+                          encoding="utf-8")
+        project["written"].append(listed)
+        mark_made(project, project["written"])
+        return ["", f"Virtual Atelier store '{store['name']}' (already made), {len(items)} items of this "
+                    "mod added to it", "  players also need the mod that has the store"]
     pixels, chosen = None, bpy.path.abspath(store["icon"])
     if chosen:
         try:
@@ -12407,7 +12609,7 @@ protected cb func Register{number}(event: ref<VirtualShopRegistration>) -> Bool 
     entries = "".join(f"    - !append-once Items.{uid}\n" for uid, _price in items)
     tweaks = (f"{number}.Inventory:\n  $type: array:String\n  $value:\n{entries}"
               + "".join(f"Items.{uid}.atelierPrice: {price}\n" for uid, price in items))
-    for path, text in ((script, made), (listed, tweaks)):
+    for path, text in ((script, made), *(() if own_mod else ((listed, tweaks),))):
         if may_write(project, path):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
@@ -12415,6 +12617,9 @@ protected cb func Register{number}(event: ref<VirtualShopRegistration>) -> Bool 
         else:
             lines.append(f"  kept your own changes in {path.name}")
     mark_made(project, project["written"])
+    if own_mod:
+        return ["", f"Virtual Atelier store '{store['name']}' as its own mod: the script and the icon, "
+                    "no items. The items come from the mods that use this store"]
     return ["", f"Virtual Atelier store '{store['name']}', {len(items)} items of this mod",
             *(["  the store was already made, so only its list of items was updated"]
               if known else []), *lines]
@@ -14056,6 +14261,8 @@ def nexus_page(project, config, state, logo="", poster=""):
     codes = [f'Game.AddToInventory("Items.{uid}{f"_{s}" if s else ""}")'
              for info, uid, _colors in items for s in info.get("suffixes", [""])]
     needs = [*NEEDS, *([("redscript", 1511)] if store else [])]
+    joined = store and saved.get("store_mode", "OWN") == "JOIN"
+    shop = store_info(project, config) if joined else {}
     extra = [("Equipment-EX", 6945, "to wear everything at once in its own slots"),
              *([("Virtual Atelier", 2987, "for the store")] if store else []),
              ("Cyber Engine Tweaks", 107, "for the console commands")]
@@ -14071,7 +14278,10 @@ def nexus_page(project, config, state, logo="", poster=""):
         *(f"[*]{line}" for line in features), "[/list]", "",
         "[line]", head("Items and colours"), "", *rows,
         "[line]", head("Requirements"), "[list]",
-        *(f"[*][url={NEXUS}{number}]{label}[/url]" for label, number in needs), "[/list]",
+        *(f"[*][url={NEXUS}{number}]{label}[/url]" for label, number in needs),
+        *([f"[*][url={saved.get('store_link', '').strip() or shop.get('link')}]{shop['name']}[/url], the store"
+           if (saved.get("store_link", "").strip() or shop.get("link")) else f"[*]{shop['name']}, the store"]
+          if joined else []), "[/list]",
         "Optional:", "[list]",
         *(f"[*][url={NEXUS}{number}]{label}[/url], {why}" for label, number, why in extra), "[/list]", "",
         "[line]", head("Installation"),
@@ -14343,7 +14553,7 @@ def adopt_project(root):
     settings.store_name = state.get("store_name", "")
     if state.get("line_name"):
         settings.line_name = state["line_name"]
-    for key in ("appearance", "store_icon"):
+    for key in ("appearance", "store_icon", "store_mode", "store_link"):
         if key in state:
             setattr(settings, key, state[key])
     for garment in my_garments():  # the folder may have been moved
@@ -14942,6 +15152,16 @@ def saved_props():
         "store_icon": StringProperty(
             name="Icon", subtype="FILE_PATH",
             description="Picture of the shop, square, at least 200 x 200. Empty = standard icon"),
+        "store_mode": EnumProperty(
+            name="Store", default="OWN", items=[
+                ("OWN", "Made in this mod", "This mod carries the store itself (its script and icon), "
+                                            "so it works on its own"),
+                ("JOIN", "Already made", "The store already exists in another mod of yours, such as the "
+                                         "store's own mod. This mod only adds its items to it, and players "
+                                         "need that mod too")]),
+        "store_link": StringProperty(
+            name="Store mod link", description="Nexus Mods page of the mod that has the store, for the "
+                                               "requirements on the page of this mod"),
         "cli": StringProperty(
             name="WolvenKit.CLI.exe", subtype="FILE_PATH",
             description="Optional. Reads and writes .mesh files without opening WolvenKit"),
@@ -15638,6 +15858,9 @@ class CP77_OT_bridge_store(bpy.types.Operator):
         else:
             entry = find_store(read_config(), self.name) or {"name": ""}
             settings.store_name, settings.store_icon = entry["name"], entry.get("icon", "")
+            settings.store_link = entry.get("link", "")
+            # a store that has its own mod is not made again in this one
+            settings.store_mode = "JOIN" if entry.get("own_mod") else "OWN"
         return {"FINISHED"}
 
 
@@ -16019,6 +16242,22 @@ class CP77_OT_bridge_release(bpy.types.Operator):
         open_folder(target.parent)
         self.report({"INFO"}, f"{target.name} and nexus_description.txt saved in {target.parent}")
         return {"FINISHED"}
+
+
+class CP77_OT_bridge_store_mod(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.store_mod"
+    bl_label = "Store as its own mod"
+    bl_description = ("Make the store alone as a separate mod (its script and icon, no clothing), as a ZIP "
+                      "to put on Nexus Mods. Then your clothing mods only add their items to it "
+                      "(Store: Already made). Close the game first")
+
+    def work(self, context, settings):
+        target, lines = make_store_mod(read_config())
+        settings.store_mode = "JOIN"
+        show_report("Store as its own mod", [*lines, f"  ZIP: {target}",
+                    "  This mod now only adds its items to the store (Store: Already made)."])
+        open_folder(target.parent)
+        return f"Store mod ready: {target.name}"
 
 
 class CP77_OT_bridge_nexus_page(bpy.types.Operator):
@@ -16686,8 +16925,15 @@ def draw_store(layout, s, _context):
     row.prop(s, "store_name", text="Name")
     row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
     row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
-    layout.prop(s, "store_icon")
-    layout.operator("cp77bridge.store_only", icon="HOME")
+    layout.row().prop(s, "store_mode", expand=True)
+    if s.store_mode == "JOIN":
+        hint(layout, "Only the items go in this mod. Players need the mod with the store too.")
+        layout.prop(s, "store_link")
+    else:
+        layout.prop(s, "store_icon")
+    row = layout.row(align=True)
+    row.operator("cp77bridge.store_only", icon="HOME")
+    row.operator("cp77bridge.store_mod", icon="PACKAGE")
 
 
 def draw_share(layout, s, _context):
