@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 9, 1),
+    "version": (7, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -89,7 +89,7 @@ DEFAULTS = {
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
           "repo", "auto_check", "mod_name", "line_name", "author", "appearance", "projects", "item_files",
-          "store_name", "store_icon", "store_mode", "store_link", "prefix", "version", "logo_url",
+          "store_name", "store_icon", "store_mode", "store_link", "jade_folder", "prefix", "version", "logo_url",
           "poster_url", "nexus_extra", "credits")
 PREFIX = "ryb VP"  # shown in the game; file names and IDs use ryb_VP
 HOME = Path.home()
@@ -4363,6 +4363,308 @@ def use_drape_rig(garment, body_collection, base_collection, rounds):
     garment["cp77_drape"] = True
     columns = [names.index(n) for n in cloth]
     return len(cloth), float((weights[:, columns].sum(1) > 0.5).mean())
+
+
+JADE = {  # module: (name in the panel, Nexus page of the mod that players install)
+    "short_skirt": ("Short skirt", 9130), "long_skirt": ("Long skirt", 9131),
+    "short_jacket": ("Short jacket", 0), "long_jacket": ("Long jacket", 0)}
+ARM_BONES = ("LeftArm", "RightArm")
+
+
+def jade_module(config, key):
+    """A JADE module from its 'FOR MODDERS' package: game paths of its rig and animgraph, and its
+    meshes, which carry the bones (one, or upper and lower when the bones do not fit in one mesh)."""
+    label = JADE[key][0]
+    folder = Path(config["settings"].get("jade_folder", "").strip() or "")
+    if not str(folder).strip(".") or not folder.is_dir():
+        raise ValueError("Choose the folder with the unpacked JADE 'FOR MODDERS' packages "
+                         "(Setup > Folders > JADE).")
+    rigs = sorted(folder.rglob(f"jade_{key}_*.rig"))
+    if not rigs:
+        raise ValueError(f"JADE {label} is not in {folder}: unpack its 'FOR MODDERS' package there.")
+    rig = rigs[0]
+    meshes = sorted(rig.parent.glob(f"jade_{key}*.mesh"), key=lambda p: ("lower" in p.stem, p.stem))
+    parts = [{"mesh": m, "blend": m.with_suffix(".blend")} for m in meshes]
+    missing = [p["blend"].name for p in parts if not p["blend"].is_file()]
+    if not parts or missing:
+        raise ValueError(f"JADE {label}: {', '.join(missing) or 'the .mesh and .blend files'} missing in "
+                         f"{rig.parent}.")
+    place = rf"base\johnson\jade_{key}"
+    return {"key": key, "label": label, "name": f"jade_{key}", "rig": rf"{place}\{rig.name}",
+            "graph": rf"{place}\{rig.stem}.animgraph", "parts": parts, "nexus": JADE[key][1]}
+
+
+def jade_parts(module):
+    """The meshes of a JADE module in Blender, hidden: they give the bones and the weights.
+    Returns (collection with all of them, [{'collection', 'rig', 'names', 'low', 'high'}])."""
+    title = f"JADE {module['label']}"
+    stamp = "|".join(f"{p['blend']}:{p['blend'].stat().st_mtime}" for p in module["parts"])
+    top = bpy.data.collections.get(title)
+    if top and top.get("cp77_stamp") != stamp:
+        for obj in list(top.all_objects):
+            bpy.data.objects.remove(obj)
+        for child in list(top.children):
+            bpy.data.collections.remove(child)
+        bpy.data.collections.remove(top)
+        top = None
+    if not top:
+        top = bpy.data.collections.new(title)
+        top["cp77_stamp"] = stamp
+        bpy.context.scene.collection.children.link(top)
+        for number, part in enumerate(module["parts"], 1):
+            child = bpy.data.collections.new(f"{title} {number}")
+            top.children.link(child)
+            with bpy.data.libraries.load(str(part["blend"]), link=False) as (_source, target):
+                target.objects = list(_source.objects)
+            for obj in target.objects:
+                if obj is not None:
+                    child.objects.link(obj)
+        bpy.context.view_layer.update()  # so the objects get their place (FBX: centimetres, Y up)
+        for obj in top.all_objects:  # they come selected from their file: keep them out of every export
+            obj.select_set(False)
+        top.hide_render = True
+        layer = bpy.context.view_layer.layer_collection.children.get(top.name)
+        if layer:
+            layer.hide_viewport = True  # still evaluated, unlike a collection hidden for good
+    for obj in top.all_objects:  # read their place from their own values, also when not evaluated
+        if obj.parent is None:
+            obj.matrix_world = obj.matrix_basis
+    for obj in top.all_objects:
+        if obj.parent is not None:
+            obj.matrix_world = obj.parent.matrix_world @ obj.matrix_parent_inverse @ obj.matrix_basis
+    parts = []
+    for child in sorted(top.children, key=lambda c: c.name):
+        rig = armature_of(child)
+        heights = np.concatenate([to_world(o, rest_coordinates(o))[:, 2] for o in body_meshes(child)])
+        parts.append({"collection": child, "rig": rig, "names": [b.name for b in rig.data.bones],
+                      "low": float(heights.min()), "high": float(heights.max())})
+    return top, parts
+
+
+JADE_ANCHORS = ("Hips", "LeftUpLeg", "RightUpLeg", "Spine", "Spine3", "Neck", "LeftShoulder", "RightShoulder")
+
+
+def align_jade(top, parts, body_rig):
+    """Turn and move the JADE meshes onto V's skeleton (their FBX faces the other way)."""
+    source = parts[0]["rig"]
+    names = [n for n in JADE_ANCHORS if n in source.data.bones and n in body_rig.data.bones]
+    theirs = np.array([list(source.matrix_world @ source.data.bones[n].head_local) for n in names])
+    ours = np.array([list(body_rig.matrix_world @ body_rig.data.bones[n].head_local) for n in names])
+    a, b = theirs - theirs.mean(0), ours - ours.mean(0)
+    u, _s, vt = np.linalg.svd(a.T @ b)
+    flip = np.diag([1, 1, np.sign(np.linalg.det(vt.T @ u.T))])
+    turn = vt.T @ flip @ u.T  # a proper rotation, no mirror
+    move = ours.mean(0) - turn @ theirs.mean(0)
+    if np.abs(turn - np.eye(3)).max() < 1e-4 and np.abs(move).max() < 1e-4:
+        return
+    fit = Matrix.Translation(Vector(move)) @ Matrix([list(r) for r in turn]).to_4x4()
+    for obj in top.all_objects:
+        if obj.parent is None:
+            obj.matrix_world = fit @ obj.matrix_world
+    for obj in top.all_objects:
+        if obj.parent is not None:
+            obj.matrix_world = obj.parent.matrix_world @ obj.matrix_parent_inverse @ obj.matrix_basis
+    for part in parts:  # heights changed
+        heights = np.concatenate([to_world(o, rest_coordinates(o))[:, 2] for o in body_meshes(part["collection"])])
+        part["low"], part["high"] = float(heights.min()), float(heights.max())
+
+
+def jade_split(parts):
+    """Height where an upper and a lower JADE mesh meet, or None for one mesh."""
+    return (parts[0]["low"] + parts[1]["high"]) / 2 if len(parts) > 1 else None
+
+
+def edit_rig(rig, work):
+    """Run work(edit_bones) with rig in edit mode, and leave everything as it was."""
+    context = bpy.context
+    active, chosen = context.view_layer.objects.active, list(context.selected_objects)
+    shown = rig.hide_viewport, rig.hide_get()
+    if context.object and context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    rig.hide_viewport = False
+    rig.hide_set(False)
+    for obj in chosen:
+        obj.select_set(False)
+    rig.select_set(True)
+    context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    try:
+        return work(rig.data.edit_bones)
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+        rig.select_set(False)
+        rig.hide_viewport = shown[0]
+        rig.hide_set(shown[1])
+        for obj in chosen:
+            obj.select_set(True)
+        context.view_layer.objects.active = active
+
+
+def add_jade_bones(rig, parts):
+    """Give the garment's rig the JADE bones, where the JADE rig has them."""
+    found = {}
+    for part in parts:
+        source = part["rig"]
+        for bone in source.data.bones:
+            if bone.name.startswith("jade") and bone.name not in found:
+                head = source.matrix_world @ bone.head_local
+                tail = source.matrix_world @ bone.tail_local
+                found[bone.name] = (source.matrix_world @ bone.matrix_local, (tail - head).length,
+                                    bone.parent.name if bone.parent else None)
+    missing = [name for name in found if name not in rig.data.bones]
+    if not missing:
+        return 0
+    # Importers turn the axes of the bones in their own way: compare a bone that both rigs have.
+    source = parts[0]["rig"]
+    theirs = (source.matrix_world @ source.data.bones["Hips"].matrix_local).to_3x3().normalized()
+    ours = (rig.matrix_world @ rig.data.bones["Hips"].matrix_local).to_3x3().normalized()
+    turn = theirs.inverted() @ ours
+    back = rig.matrix_world.inverted()
+
+    def work(bones):
+        for name in missing:
+            matrix, length, _parent = found[name]
+            bone = bones.new(name)
+            bone.head, bone.tail = (0, 0, 0), (0, max(length, 0.01), 0)
+            bone.matrix = back @ (Matrix.Translation(matrix.translation)
+                                  @ (matrix.to_3x3().normalized() @ turn).to_4x4())
+        for name in missing:
+            parent = found[name][2]
+            if parent and parent in bones:
+                bones[name].parent = bones[parent]
+    edit_rig(rig, work)
+    return len(missing)
+
+
+def use_jade(garment, body_collection, module, rounds):
+    """JADE cloth physics: the skirt part of the garment follows the JADE bones (weights of the
+    JADE meshes), the rest the body bones that a JADE mesh carries. Returns (bones, share)."""
+    top, parts = jade_parts(module)
+    align_jade(top, parts, armature_of(body_collection))
+    rig = armature_of(garment)
+    add_jade_bones(rig, parts)
+    objects = body_meshes(garment)
+    co, tris, place = pack(objects)
+    first, inverse = weld(co)
+    faces = inverse[tris]
+    edges, start = unique_edges(faces), co[first]
+    body = skin_source(body_collection)
+    from_body = garment_weights(co, tris, body, rounds)[first]
+    # A JADE mesh carries only some body bones: the others give their weight to the nearest parent
+    keep = [n for n in parts[0]["names"] if not n.startswith("jade")]
+    family = {b.name: b.parent.name if b.parent else None for b in armature_of(body_collection).data.bones}
+
+    def home(name):
+        while name and name not in keep:
+            name = family.get(name)
+        return name or "Hips"
+
+    def under(name, roots):
+        while name:
+            if name in roots:
+                return True
+            name = family.get(name)
+        return False
+    jade = sorted({n for part in parts for n in part["names"] if n.startswith("jade")})
+    names = keep + jade
+    column = {n: k for k, n in enumerate(names)}
+    weights, arm = np.zeros((len(start), len(names))), np.zeros(len(start))
+    for k, name in enumerate(body.names):
+        weights[:, column[home(name)]] += from_body[:, k]
+        if under(name, ARM_BONES):
+            arm += from_body[:, k]
+    drape = skin_source(top, None, names)
+    probe = start.copy()  # a hem below the JADE skirt takes the weights of its lowest bones
+    probe[:, 2] = np.maximum(probe[:, 2], drape.surface.co[:, 2].min() + 0.01)
+    away = np.linalg.norm(drape.surface.closest(probe)[0] - probe, axis=1)
+    from_jade = drape.at(probe)[0][:, :len(names)]
+    share = (np.clip((0.25 - away) / 0.13, 0, 1)
+             * np.clip((drape.surface.co[:, 2].max() - start[:, 2]) / 0.06, 0, 1)
+             * (1 - np.clip(arm, 0, 1)))
+    share = smooth((share * share * (3 - 2 * share))[:, None], edges, 8)
+    weights = weights * (1 - share) + from_jade * share
+    split = jade_split(parts)
+    if split is not None:  # both meshes must give the cut the same weights: only bones they share
+        shared = np.array([n in parts[0]["names"] and n in parts[1]["names"] for n in names])
+        band = np.abs(start[:, 2] - split) < 0.05
+        kept = weights[band] * shared
+        empty = kept.sum(1) < 1e-6
+        kept[empty, column["Hips"]] = 1
+        weights[band] = kept
+        garment["cp77_jade_split"] = split
+    elif "cp77_jade_split" in garment:
+        del garment["cp77_jade_split"]
+    weights = limit_weights(weights)
+    set_weights(objects, place, weights[inverse], names)
+    garment["cp77_drape"] = True
+    garment["cp77_jade_done"] = module["key"]
+    return len(jade), float((weights[:, len(keep):].sum(1) > 0.5).mean())
+
+
+def jade_exports(collection, module, target, name, code, split):
+    """One .glb per JADE mesh, with only its bones and the part of the garment it carries.
+    Returns [(glb, .mesh to import into)]."""
+    _top, parts = jade_parts(module)
+    made, rig = [], armature_of(collection)
+    for number, part in enumerate(parts):
+        glb = target / (f"{name}_{code}.glb" if number == 0 else f"{name}_jade{number + 1}_{code}.glb")
+        keep = set(part["names"])
+        temp = bpy.data.collections.new("cp77_jade_part")
+        bpy.context.scene.collection.children.link(temp)
+        own = rig.copy()
+        own.data = rig.data.copy()
+        temp.objects.link(own)
+        copies = []
+        try:
+            edit_rig(own, lambda bones: [bones.remove(b) for b in list(bones) if b.name not in keep])
+            for obj in body_meshes(collection):
+                copy = obj.copy()
+                copy.data = obj.data.copy()
+                temp.objects.link(copy)
+                copies.append(copy)
+                copy.parent = own
+                for modifier in copy.modifiers:
+                    if modifier.type == "ARMATURE":
+                        modifier.object = own
+                mesh = bmesh.new()
+                mesh.from_mesh(copy.data)
+                if split is not None:
+                    world = copy.matrix_world
+                    upper = number == 0
+                    gone = [f for f in mesh.faces if ((world @ f.calc_center_median()).z >= split) != upper]
+                    bmesh.ops.delete(mesh, geom=gone, context="FACES")
+                    bmesh.ops.delete(mesh, geom=[v for v in mesh.verts if not v.link_faces], context="VERTS")
+                layer = mesh.verts.layers.deform.verify()
+                allowed = {g.index for g in copy.vertex_groups if g.name in keep}
+                for vertex in mesh.verts:
+                    weights = {k: w for k, w in vertex[layer].items() if k in allowed and w > 0}
+                    total = sum(weights.values())
+                    vertex[layer].clear()
+                    for k, w in weights.items():
+                        vertex[layer][k] = w / total
+                mesh.to_mesh(copy.data)
+                mesh.free()
+                for group in [g for g in copy.vertex_groups if g.name not in keep]:
+                    copy.vertex_groups.remove(group)
+            for copy in [c for c in copies if not c.data.polygons]:  # nothing of it in this part
+                data = copy.data
+                bpy.data.objects.remove(copy)
+                bpy.data.meshes.remove(data)
+            if not any(o.type == "MESH" for o in temp.objects):
+                continue
+            glb.unlink(missing_ok=True)
+            export_garment(bpy.context, temp, glb)
+            made.append((glb, module["parts"][number]["mesh"]))
+        finally:
+            for obj in list(temp.objects):
+                data = obj.data
+                bpy.data.objects.remove(obj)
+                if isinstance(data, bpy.types.Mesh):
+                    bpy.data.meshes.remove(data)
+                elif isinstance(data, bpy.types.Armature):
+                    bpy.data.armatures.remove(data)
+            bpy.data.collections.remove(temp)
+    return made
 
 
 def skin_matrices(weights, matrices):
@@ -11716,7 +12018,7 @@ def set_tags(data, tags):
 
 
 def item_data(root, app, entity, paths, uid, looks, prefix, mesh, dynamic, appearance, tags,
-              atlas=None):
+              atlas=None, extra=None, physics=None):
     """Fill the five item files. The first three start as copies of game files."""
     main = root["Data"]["RootChunk"]
     main["appearances"] = [{
@@ -11746,6 +12048,25 @@ def item_data(root, app, entity, paths, uid, looks, prefix, mesh, dynamic, appea
         "$type": "entHardTransformBinding", "bindName": cname("root")})
     main["components"] = [part]
     part["skinning"] = handle(entity, {"$type": "entSkinningBinding", "bindName": cname("root")})
+    if extra:  # the lower half of a long JADE skirt: same settings, its own mesh
+        lower = json.loads(json.dumps(part))
+        lower["name"] = cname(f"{prefix}_{uid}_2")
+        lower["id"] = str(int(hashlib.sha1(f"{uid}_2".encode()).hexdigest()[:15], 16))
+        lower["mesh"] = {**resource(extra), "Flags": "Soft" if dynamic else "Default"}
+        main["components"].append(lower)
+        lower["parentTransform"] = handle(entity, {"$type": "entHardTransformBinding", "bindName": cname("root")})
+        lower["skinning"] = handle(entity, {"$type": "entSkinningBinding", "bindName": cname("root")})
+    if physics:  # JADE: its rig and animgraph come with the JADE mod that players install
+        moving = {
+            "$type": "entAnimatedComponent", "name": cname(physics["name"]),
+            "id": str(int(hashlib.sha1(f"{uid}_{physics['name']}".encode()).hexdigest()[:15], 16)),
+            "rig": resource(physics["rig"]), "graph": resource(physics["graph"]),
+            "animations": {"$type": "animAnimSetup", "cinematics": [], "gameplay": [],
+                           "hash": "1099511628211"},
+            "calculateAccelerationWs": 1, "isEnabled": 1, "isReplicable": 0}
+        main["components"].append(moving)
+        moving["controlBinding"] = handle(entity, {"$type": "entAnimationControlBinding",
+                                                   "bindName": cname("root")})
     set_tags(entity, [])
 
     def new_file(chunk):
@@ -12762,15 +13083,22 @@ def make_item(project, item, title, slot, meshes, looks, tags):
     files = {key: folder / name for key, name in files.items()}
     paths = {key: game_path(project, path) for key, path in files.items()}
     # Several bodies: ArchiveXL picks the file, and falls back to base_body.
+    # A long JADE skirt has a second mesh (item_jade2_body), because its bones do not fit in one.
+    second = [m for m in meshes if f"{item}_jade2_" in m.name]
+    meshes = [m for m in meshes if m not in second]
     mesh, dynamic = meshes[0], len(meshes) > 1
-    if dynamic:
-        spare = folder / f"{item}_base_body.mesh"
-        if not any(m.name == spare.name for m in meshes):
-            shutil.copy2(meshes[0], spare)
+
+    def place(own, middle=""):
+        if not dynamic:
+            return game_path(project, own[0])
+        spare = folder / f"{item}{middle}_base_body.mesh"
+        if not any(m.name == spare.name for m in own):
+            shutil.copy2(own[0], spare)
             project["written"].append(spare)
-        mesh = "*" + game_path(project, folder / f"{item}_{{body}}.mesh")
-    else:
-        mesh = game_path(project, mesh)
+        return "*" + game_path(project, folder / f"{item}{middle}_{{body}}.mesh")
+    mesh = place(meshes)
+    extra = place(second, "_jade2") if second else None
+    physics = (project.get("physics") or {}).get(item)
 
     sources = game_files(project, (ROOT_ENTITY, APP_FILE, MESH_ENTITY))
     with tempfile.TemporaryDirectory(prefix="cp77_item_") as work:
@@ -12778,7 +13106,7 @@ def make_item(project, item, title, slot, meshes, looks, tags):
         data = item_data(*serialized(project["cli"], sources),
                          paths, key_name, looks, prefix, mesh, dynamic, shown, tags,
                          atlas_chunk(project, folder, f"{item}_icon", [l["appearance"] for l in looks],
-                                     ICON))
+                                     ICON), extra=extra, physics=physics)
         project["header"] = data["root"]["Header"]
         out = work / "out"
         out.mkdir()
@@ -12977,6 +13305,16 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
     options, good = options_of(config), True
     key = garment["cp77_body_key"]
     profile = body_profile(config, key)
+    jade = None
+    if garment.cp77_jade != "NONE":
+        jade = jade_module(config, garment.cp77_jade)
+        if garment.get("cp77_jade_done") != garment.cp77_jade:
+            count, share = use_jade(garment, body, jade, options.get("weight_smooth", 4))
+            lines.append(f"  JADE {jade['label']}: {count} cloth bones, {share:.0%} of the vertices move with "
+                         "the cloth")
+    if project:
+        project.setdefault("physics", {})[name] = (
+            {k: jade[k] for k in ("name", "rig", "graph")} if jade else None)
     for number, part in enumerate(objects):
         slots = part.data.materials
         material = slots[0].get("cp77_name", slots[0].name) if slots and slots[0] else "-"
@@ -13011,19 +13349,24 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
         path = target / f"{name}_{code}.glb"
         if project:
             path.unlink(missing_ok=True)  # made again on every build, so no backup is needed
-        export_garment(bpy.context, collection, path)
-        if project:
-            project["written"].append(path)
-        lines.append(f"  {path.name}")
+        if jade:
+            pieces = jade_exports(collection, jade, target, name, code, garment.get("cp77_jade_split"))
+        else:
+            export_garment(bpy.context, collection, path)
+            pieces = [(path, None)]
         if collection is not garment:
             collection.hide_viewport = True
-        if project:
+        for path, jade_mesh in pieces:
+          if project:
+            project["written"].append(path)
+          lines.append(f"  {path.name}")
+          if project:
             if project["cli"]:
                 spare = [b["template"] for b in config["bodies"].values()]  # same skeleton
                 container = next((t for t in (template, *spare) if t and Path(t).is_file()), "")
                 if not container and project["game"] and not garment.get("cp77_drape"):
                     container = game_files(project, (BODY_MESH,))[0]
-                box = "" if garment.get("cp77_drape") else container
+                box = str(jade_mesh) if jade_mesh else "" if garment.get("cp77_drape") else container
                 if background:
                     todo.append((path, box))
                     continue
@@ -13037,13 +13380,19 @@ def export_parts(garment, body, config, target, project, name, objects, lines, s
                     lines.append("  this WolvenKit can not add the bones of the upper neck, so "
                                  "the Neck bone is used. A newer WolvenKit.CLI is better here")
             continue
-        if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
+          if jade:
+            lines.append(f"  JADE {jade['label']}: import it into {Path(jade_mesh).name}")
+            continue
+          if garment.get("cp77_drape"):  # other skeleton, so the body template does not fit
             lines.append("  uses a cloth rig: import it into a copy of that rig's .mesh")
             continue
-        result = import_mesh(config, template, path)
-        if result:
+          result = import_mesh(config, template, path)
+          if result:
             lines.append(result)
-    if project and garment.get("cp77_drape"):
+    if jade:
+        lines.append(f"  moving cloth: JADE {jade['label']} (players need it: "
+                     f"{NEXUS}{jade['nexus']})" if jade["nexus"] else f"  moving cloth: JADE {jade['label']}")
+    elif project and garment.get("cp77_drape"):
         lines.append("  moving cloth: add the entAnimatedComponent of the cloth rig to the "
                      "_mesh.ent file in WolvenKit")
     if background and good:
@@ -13090,7 +13439,8 @@ def close_garment(project, garment, name, title, slot, profile, looks, materials
                     "chunks": look["chunks"]} for look in looks],
         "textures": {m["name"]: {c: p.name for c, p in m["files"].items()} for m in materials},
         "thin": thin_style(garment), "feet": garment.cp77_feet, "angle": garment.cp77_heel,
-        "drape": bool(garment.get("cp77_drape")), "neck": garment.get("cp77_neck", 0)}
+        "drape": bool(garment.get("cp77_drape")), "neck": garment.get("cp77_neck", 0),
+        "jade": garment.get("cp77_jade_done", "") if garment.cp77_jade != "NONE" else ""}
     return lines
 
 
@@ -14261,6 +14611,7 @@ def nexus_page(project, config, state, logo="", poster=""):
         for info, _uid, _colors in items)
     heels = any(info.get("feet") in ("HIGH",) or info.get("angle", 0) > 5 for info, _uid, _colors in items)
     moving = any(info.get("drape") for info, _uid, _colors in items)
+    jades = sorted({info["jade"] for info, _uid, _colors in items if info.get("jade") in JADE})
     plural = lambda count, word: f"{count} {word}{'' if count == 1 else 's'}"
 
     features = [f"{plural(len(items), 'item')} in {plural(len(every), 'colour')}, "
@@ -14279,7 +14630,10 @@ def nexus_page(project, config, state, logo="", poster=""):
         features.append("See-through lace and sheer fabric stay see-through in the game")
     if heels:
         features.append("High heels: V's feet are posed to stand in them")
-    if moving:
+    if jades:
+        features.append("Moving cloth with JADE cloth physics ("
+                        + ", ".join(JADE[k][0].lower() for k in jades) + ")")
+    elif moving:
         features.append("Moving cloth")
     features += [line.strip() for line in saved.get("nexus_extra", "").split(";") if line.strip()]
 
@@ -14298,7 +14652,8 @@ def nexus_page(project, config, state, logo="", poster=""):
         rows.append("")
     codes = [f'Game.AddToInventory("Items.{uid}{f"_{s}" if s else ""}")'
              for info, uid, _colors in items for s in info.get("suffixes", [""])]
-    needs = [*NEEDS, *([("redscript", 1511)] if store else [])]
+    needs = [*NEEDS, *([("redscript", 1511)] if store else []),
+             *((f"JADE Cloth Physics - {JADE[k][0]}", JADE[k][1]) for k in jades if JADE[k][1])]
     joined = store and saved.get("store_mode", "OWN") == "JOIN"
     shop = store_info(project, config) if joined else {}
     extra = [("Equipment-EX", 6945, "to wear everything at once in its own slots"),
@@ -14721,7 +15076,7 @@ def garment_from_glb(path, body, key, item, info, names):
     collection.cp77_price = int(info.get("price", collection.cp77_price))
     collection.cp77_icon = info.get("icon", "")
     for name, allowed in (("press", ("AUTO", "ON", "OFF")), ("squeeze", ("AUTO", "ON", "OFF")),
-                          ("feet", ("AUTO", *FEET))):
+                          ("feet", ("AUTO", *FEET)), ("jade", tuple(JADE))):
         if info.get(name) in allowed:
             setattr(collection, f"cp77_{name}", info[name])
     collection.cp77_heel = float(info.get("angle", 0))
@@ -15210,6 +15565,11 @@ def saved_props():
         "game": StringProperty(
             name="Game folder", subtype="DIR_PATH",
             description="Optional, only used with WolvenKit.CLI. Empty = find it automatically"),
+        "jade_folder": StringProperty(
+            name="JADE", subtype="DIR_PATH",
+            description="Folder with the unpacked 'FOR MODDERS' packages of JADE cloth physics (Long Skirt, "
+                        "Short Skirt, ...) from Nexus Mods. Their files go into your mods, never into this "
+                        "add-on"),
         "repo": StringProperty(
             name="Update from", default="idnayar/cp77_daz_bridge",
             description="Public GitHub repository that contains cp77_daz_bridge.py"),
@@ -16670,6 +17030,25 @@ class CP77_OT_bridge_drape(WeightOperator, bpy.types.Operator):
         return f"{count} cloth bones used, {share:.0%} of the vertices mainly follow the cloth."
 
 
+class CP77_OT_bridge_jade(WeightOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.jade"
+    bl_label = "Use JADE cloth physics"
+    bl_description = ("The skirt part of the garment follows the bones of the chosen JADE module, so it "
+                      "moves in the game; the waist and the rest keep following the body")
+
+    def work(self, _context, settings):
+        garment, _objects = settings.active_garment()
+        if not settings.body:
+            raise ValueError("Pick V's body first.")
+        if garment.cp77_jade == "NONE":
+            raise ValueError("Choose a JADE module under Cloth physics.")
+        settings.pose = "rest"
+        module = jade_module(read_config(), garment.cp77_jade)
+        count, share = use_jade(garment, settings.body, module, settings.weight_smooth)
+        return (f"JADE {module['label']}: {count} cloth bones, {share:.0%} of the vertices mainly move "
+                "with the cloth")
+
+
 class CP77_OT_bridge_reset(BridgeOperator, bpy.types.Operator):
     bl_idname = "cp77bridge.reset"
     bl_label = "Reset settings"
@@ -16923,6 +17302,19 @@ def draw_weights(layout, s, _context):
 
 
 def draw_cloth(layout, s, _context):
+    garment = s.garment
+    if garment:
+        box = layout.box()
+        box.label(text="JADE cloth physics", icon="MOD_CLOTH")
+        row = box.row(align=True)
+        row.prop(garment, "cp77_jade", text="")
+        row.operator("cp77bridge.jade", text="Apply", icon="CHECKMARK")
+        done = garment.get("cp77_jade_done")
+        if garment.cp77_jade != "NONE" and done != garment.cp77_jade:
+            hint(box, "Click Apply (export also does it).")
+        elif done:
+            hint(box, f"Uses JADE {JADE.get(done, ('?', 0))[0]}.")
+    layout.label(text="Other cloth rig (.glb):")
     layout.operator("cp77bridge.import_base", icon="IMPORT")
     layout.prop(s, "base")
     layout.operator("cp77bridge.drape", icon="MOD_CLOTH")
@@ -17051,7 +17443,7 @@ def draw_body(layout, s, _context):
 def draw_folders(layout, s, _context):
     column = layout.column()
     for name, label in (("library", "DAZ library"), ("game", "Game"), ("cli", "WolvenKit"),
-                        ("projects", "Projects"), ("output", "Output")):
+                        ("projects", "Projects"), ("output", "Output"), ("jade_folder", "JADE")):
         column.prop(s, name, text=label)
 
 
@@ -17185,6 +17577,12 @@ def garment_props():
                 ("AUTO", "Automatic", "Pressed down, except under see-through fabric"),
                 ("ON", "Press down", "Nothing pokes through, but tight layers may sink into the skin"),
                 ("OFF", "Leave as it is", "For see-through or very open clothing")]),
+        "cp77_jade": EnumProperty(
+            name="Cloth physics", description="Moving cloth in the game with JADE cloth physics. Players need "
+                                              "the JADE mod of the same name", items=[
+                ("NONE", "None", "No moving cloth"),
+                *((key, f"JADE {label}", f"Follows the bones of JADE {label}")
+                  for key, (label, _page) in JADE.items())]),
         "cp77_squeeze": EnumProperty(
             name="Under clothing", description="Its shape while another garment is worn over it", items=[
                 ("AUTO", "Automatic", "Cloth lying on the skin is pressed onto it, loose parts stay; "
