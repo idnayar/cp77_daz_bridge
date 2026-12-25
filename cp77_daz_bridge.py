@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (6, 9, 0),
+    "version": (6, 9, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -12346,6 +12346,43 @@ def save_store(name, icon, **more):
     return entry
 
 
+def found_stores(config):
+    """Stores made by this add-on in your other projects and in the game folder, which a mod can
+    put its items in: [{'name', 'words', 'folder', 'where'}]. Shops made by hand are left out,
+    because their list of items cannot be added to."""
+    saved, found, seen = config["settings"], [], set()
+    places = []
+    try:
+        places.append((project_root(config).parent, "*/source/resources/r6/scripts/*/*_store.reds"))
+    except (KeyError, ValueError, OSError):
+        pass
+    game = game_folder(saved.get("game", "")) if saved.get("game") else None
+    if game:
+        places.append((game, "r6/scripts/**/*_store.reds"))
+    for base, pattern in places:
+        try:
+            scripts = sorted(base.glob(pattern))
+        except OSError:
+            continue
+        for script in scripts:
+            try:
+                text = script.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            shop = re.search(r'GetStringArray\(t"(\w+)Shop\.Inventory"\)', text)
+            shown = re.search(r'AddStore\(\s*n"\w+",\s*"([^"]*)"', text)
+            words = script.stem[:-len("_store")].split("_")
+            if not shop or not shown or "".join(w.capitalize() for w in words) != shop[1]:
+                continue
+            if tuple(words) in seen:
+                continue
+            seen.add(tuple(words))
+            mine = "source" in script.parts
+            found.append({"name": shown[1], "words": words, "folder": script.parent.name,
+                          "where": script.parents[5].name if mine else "game"})
+    return found
+
+
 def store_info(project, config):
     """Name, icon and ID of the store. The same name gives the same ID in every mod."""
     saved = config["settings"]
@@ -12526,7 +12563,8 @@ def make_store(project, config, state, own_mod=False):
     join = saved.get("store_mode", "OWN") == "JOIN"
     if saved.get("store_name", "").strip():
         save_store(saved["store_name"], store["icon"], words=store["words"], shown=store["name"],
-                   folder=store["folder"], link=saved.get("store_link", "").strip())
+                   folder=store["folder"], link=saved.get("store_link", "").strip(),
+                   project=None if join else str(project["root"]))
     elif join:
         raise ValueError("Choose the store that already exists (Mod > Store > Name).")
     script, listed, raw, folder = store_places(project, store)
@@ -15832,15 +15870,19 @@ class CP77_OT_bridge_store(bpy.types.Operator):
     bl_idname = "cp77bridge.store"
     bl_label = "Save store"
 
-    action: EnumProperty(items=[(k, k, "") for k in ("SAVE", "USE", "REMOVE")],
+    action: EnumProperty(items=[(k, k, "") for k in ("SAVE", "USE", "REMOVE", "JOIN")],
                          options={"HIDDEN", "SKIP_SAVE"})
     name: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    words: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    folder: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def description(cls, _context, properties):
         return {"SAVE": "Save this store with its icon, to choose it in other mods",
                 "USE": "Put the garments of this mod in this store",
                 "REMOVE": "Remove this store from the list. Mods that use it do not change",
+                "JOIN": "Put the garments of this mod in this store, which another mod of yours already "
+                        "has. This mod does not make the store again",
                 }[properties.action]
 
     def execute(self, context):
@@ -15855,12 +15897,25 @@ class CP77_OT_bridge_store(bpy.types.Operator):
             config = read_config()
             config["stores"] = [e for e in saved_stores(config) if e["name"] != self.name]
             write_config(config)
+        elif self.action == "JOIN":
+            entry = save_store(self.name, "", words=self.words.split("_"), shown=self.name, folder=self.folder,
+                               elsewhere=True)
+            settings.store_name, settings.store_icon = entry["name"], ""
+            settings.store_link = entry.get("link", "")
+            settings.store_mode = "JOIN"
+            self.report({"INFO"}, f"The items of this mod go in '{entry['name']}'")
         else:
             entry = find_store(read_config(), self.name) or {"name": ""}
             settings.store_name, settings.store_icon = entry["name"], entry.get("icon", "")
             settings.store_link = entry.get("link", "")
-            # a store that has its own mod is not made again in this one
-            settings.store_mode = "JOIN" if entry.get("own_mod") else "OWN"
+            # a store that another mod already has is not made again in this one
+            config = read_config()
+            try:
+                here = str(project_root(config)) if config["settings"].get("mod_name", "").strip() else ""
+            except (KeyError, ValueError, OSError):
+                here = ""
+            elsewhere = entry.get("project") and entry["project"] != here
+            settings.store_mode = "JOIN" if entry.get("own_mod") or entry.get("elsewhere") or elsewhere else "OWN"
         return {"FINISHED"}
 
 
@@ -15876,8 +15931,29 @@ class CP77_MT_bridge_stores(bpy.types.Menu):
             button = layout.operator("cp77bridge.store", text=text, icon=icon)
             button.action, button.name = action, name
 
-        for store in sorted(saved_stores(config), key=lambda e: e["name"].casefold()):
+        stores = sorted(saved_stores(config), key=lambda e: e["name"].casefold())
+        for store in stores:
             entry(store["name"], "HOME", "USE", store["name"])
+        known = {tuple(e.get("words", ())) for e in stores}
+        try:
+            here = project_root(config).name if config["settings"].get("mod_name", "").strip() else ""
+        except (KeyError, ValueError, OSError):
+            here = ""
+        own = ()
+        if config["settings"].get("mod_name", "").strip():  # the store named after this mod is its own
+            plain = {**config, "settings": {**config["settings"], "store_name": ""}}
+            own = tuple(store_info({"tag": ""}, plain)["words"])
+        others = [f for f in found_stores(config)
+                  if tuple(f["words"]) not in known and f["where"] != here and tuple(f["words"]) != own]
+        if others:
+            layout.separator()
+            layout.label(text="In your other mods (add this mod's items to it)")
+            for store in others:
+                button = layout.operator("cp77bridge.store", text=f"{store['name']}   ({store['where']})",
+                                         icon="LINKED")
+                button.action, button.name = "JOIN", store["name"]
+                button.words, button.folder = "_".join(store["words"]), store["folder"]
+        layout.separator()
         entry("Own store for this mod", "FILE_NEW", "USE")
         current = find_store(config, settings.store_name)
         if current:
@@ -16925,6 +17001,7 @@ def draw_store(layout, s, _context):
     row.prop(s, "store_name", text="Name")
     row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
     row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
+    layout.menu("CP77_MT_bridge_stores", text="Choose a store you already have", icon="HOME")
     layout.row().prop(s, "store_mode", expand=True)
     if s.store_mode == "JOIN":
         hint(layout, "Only the items go in this mod. Players need the mod with the store too.")
