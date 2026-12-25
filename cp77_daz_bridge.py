@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 3, 0),
+    "version": (7, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -80,7 +80,7 @@ REPORT = "CP77 Report"
 
 # Settings used while converting. Everything in this table is remembered between sessions.
 DEFAULTS = {
-    "budget": 16000, "split": True, "push": True, "hug": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
+    "budget": 16000, "split": True, "push": True, "hug": True, "double": True, "gap": 0.001, "hollows": 1.0, "auto_fit": False, "loosen_by": 0.002, "weights": "AUTO",
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
@@ -5644,6 +5644,87 @@ def drop_empty_groups(meshes):
     return removed
 
 
+def real_vertices(mesh):
+    """Vertices as the game counts them: split where the UV map has seams."""
+    uv = mesh.uv_layers.active
+    if not uv or not len(mesh.loops):
+        return len(mesh.vertices)
+    corner = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corner)
+    flat = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    uv.uv.foreach_get("vector", flat)
+    key = np.column_stack([corner, np.round(flat.reshape(-1, 2) * 1e5).astype(np.int64)])
+    return len(np.unique(key, axis=0))
+
+
+def both_sides(mesh):
+    """Give every open piece of single-layer fabric a back side: a copy with the faces turned
+    around, carrying the same UVs, weights and shape keys. Closed pieces (thick fabric, buttons,
+    bones) already show from every side. Returns the number of faces added."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    try:
+        seen, chosen = set(), []
+        for start in bm.faces:
+            if start.index in seen:
+                continue
+            island, stack, opened = [], [start], False
+            seen.add(start.index)
+            while stack:
+                face = stack.pop()
+                island.append(face)
+                for edge in face.edges:
+                    if len(edge.link_faces) == 1:
+                        opened = True
+                    for other in edge.link_faces:
+                        if other.index not in seen:
+                            seen.add(other.index)
+                            stack.append(other)
+            if opened:
+                chosen += island
+        if not chosen:
+            return 0
+        share = sum(len(f.verts) for f in chosen) / max(sum(len(f.verts) for f in bm.faces), 1)
+        if real_vertices(mesh) * (1 + share) > MAX_VERTICES * 0.95:
+            return 0  # would pass the game's limit: keep one side
+        verts = list({v for f in chosen for v in f.verts})
+        edges = list({e for f in chosen for e in f.edges})
+        made = bmesh.ops.duplicate(bm, geom=verts + edges + chosen)
+        added = [g for g in made["geom"] if isinstance(g, bmesh.types.BMFace)]
+        bmesh.ops.reverse_faces(bm, faces=added)
+        bm.to_mesh(mesh)
+        mesh.update()
+        return len(added)
+    finally:
+        bm.free()
+
+
+def doubled_for_export(meshes):
+    """Swap in meshes with back sides for the export. Returns what to put back."""
+    try:
+        wanted = bpy.context.scene.cp77_bridge.double
+    except AttributeError:
+        wanted = True
+    swaps = []
+    if not wanted:
+        return swaps
+    for obj in meshes:
+        copy = obj.data.copy()
+        if both_sides(copy):
+            swaps.append((obj, obj.data))
+            obj.data = copy
+        else:
+            bpy.data.meshes.remove(copy)
+    return swaps
+
+
+def undo_doubled(swaps):
+    for obj, mesh in swaps:
+        copy = obj.data
+        obj.data = mesh
+        bpy.data.meshes.remove(copy)
+
+
 @phase("meshes")
 def export_garment(context, collection, path):
     meshes = [o for o in collection.all_objects if o.type == "MESH"]
@@ -5673,7 +5754,9 @@ def export_garment(context, collection, path):
         obj.hide_set(False)
         obj.select_set(True)
     context.view_layer.objects.active = meshes[0]
+    swaps = []
     try:
+        swaps = doubled_for_export(meshes)
         if hasattr(bpy.types, "EXPORT_SCENE_OT_cp77_glb"):
             result = bpy.ops.export_scene.cp77_glb(
                 filepath=str(path), limit_selected=True, is_skinned=True, export_poses=False)
@@ -5686,6 +5769,7 @@ def export_garment(context, collection, path):
                 export_tangents=True, export_materials="PLACEHOLDER", export_apply=False)
             tool = "Blender's glTF exporter"
     finally:
+        undo_doubled(swaps)
         for obj, own, other, wanted in reversed(renamed):
             obj.name = own
             if other:
@@ -16026,6 +16110,11 @@ def saved_props():
                         "The rest keeps its shape"),
         "gap": FloatProperty(
             name="Skin gap", min=0, max=0.02, precision=4, subtype="DISTANCE"),
+        "double": BoolProperty(
+            name="Both sides", default=True,
+            description="Cyberpunk draws only the front of each face, so single-layer cloth is "
+                        "see-through from behind and inside. The exported mesh gets a back side "
+                        "for every open piece of fabric (Blender keeps one layer to edit)"),
         "hug": BoolProperty(
             name="Hug the skin",
             description="Underwear, stockings and other tight clothing that floats off the skin is "
@@ -17879,7 +17968,7 @@ def draw_cloth(layout, s, _context):
 def draw_conversion(layout, s, _context):
     hint(layout, "Used when clothing is opened.")
     fields(layout, s, "body", "auto_fit", "shape", "budget", "split", "push", "hug", "gap", "hollows", "repair",
-           "loosen")
+           "loosen", "double")
     layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
 
