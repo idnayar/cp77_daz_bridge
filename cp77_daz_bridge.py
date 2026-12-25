@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 2, 1),
+    "version": (7, 2, 2),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -13492,7 +13492,7 @@ def open_item(item, fix, body, key, options, shapes=None, quick=False, hosts=(),
         co = co.reshape(-1, 3)
         moved = co
         for host_base, host_shape in hosts:
-            moved = ride_along(base, moved, obj.data, host_base, host_shape)
+            moved = ride_along(base, moved, obj.data, host_base, host_shape, Surface(skin @ turn.T, tris))
         if moved is not co:
             obj.data.vertices.foreach_set("co", moved.ravel())
             obj.data.update()
@@ -13968,25 +13968,39 @@ def attachments(items):
     return plan
 
 
-def ride_along(base, shape, mesh, host_base, host_shape):
+def ride_along(base, shape, mesh, host_base, host_shape, body=None):
     """Move the parts of a garment that touch another garment on plain Genesis the way that garment
-    moved, fading over 3 cm and smoothed along the mesh, so a frill stays on its dress."""
+    moved, so a frill stays on its dress. The dress's movement is averaged over a few centimetres
+    (a simulated surface is full of small folds), it fades out within 3 cm of the dress, and the
+    change is smoothed along the mesh; what then lies in the skin is lifted out as a whole area,
+    not point by point, so nothing crumples."""
     tree = KDTree(len(host_base))
     for index, point in enumerate(host_base):
         tree.insert(point, index)
     tree.balance()
-    found = [tree.find(point) for point in base]
-    index = np.array([f[1] for f in found], dtype=int)
-    away = np.array([f[2] for f in found])
-    share = np.clip((0.03 - away) / (0.03 - ATTACHED), 0, 1)
-    if not (share > 0.99).sum():
-        return shape
-    need = (host_shape[index] - host_base[index]) - (shape - base)  # move like the host there
+    host_move = host_shape - host_base
+    away = np.empty(len(base))
+    field = np.empty_like(base)
+    for n, point in enumerate(base):
+        near = tree.find_n(point, 24)
+        away[n] = near[0][2]
+        weight = np.array([1 / (0.004 + d) for _co, _i, d in near])
+        field[n] = (host_move[[i for _co, i, _d in near]] * weight[:, None]).sum(0) / weight.sum()
     edges = np.empty(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", edges)
     edges = edges.reshape(-1, 2)
-    change = smooth(need * share[:, None], edges, 6) if len(edges) else need * share[:, None]
-    return shape + change
+    share = np.clip((0.03 - away) / (0.03 - ATTACHED), 0, 1)
+    if not len(edges) or not (share > 0.99).sum():
+        return shape
+    share = smooth(share[:, None], edges, 10)
+    moved = shape + smooth((field - (shape - base)) * share, edges, 30)
+    for _ in range(8 if body is not None else 0):
+        away_skin, _hit, outward = body.signed(moved)
+        short = np.clip(0.002 - away_skin, 0, 0.02)
+        if short.max() < 2e-4:
+            break
+        moved = moved + 1.5 * smooth(outward * short[:, None], edges, 12)
+    return moved
 
 
 def open_job(job):
