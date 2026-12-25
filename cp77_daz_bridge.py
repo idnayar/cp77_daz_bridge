@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 2, 0),
+    "version": (7, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -13478,12 +13478,28 @@ def install_mod(project, packed):
 
 
 @phase("fitting")
-def open_item(item, fix, body, key, options, shapes=None, quick=False):
-    """Garment sent by DAZ -> Cyberpunk collection, ready to tweak."""
+def open_item(item, fix, body, key, options, shapes=None, quick=False, hosts=(), keep=None):
+    """Garment sent by DAZ -> Cyberpunk collection, ready to tweak.
+    hosts: [(base, shape)] of garments this one is attached to; keep: gets this one's (base, shape)."""
     turn = facing_turn(cyberpunk_joints(body))
     skin, tris = body_geometry(body)
     obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes,
                      options["shape"] if options["auto_fit"] else "DIRECT")
+    base = item_base(item, fix)
+    if base is not None and len(base) == len(obj.data.vertices):
+        co = np.empty(len(base) * 3)
+        obj.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        moved = co
+        for host_base, host_shape in hosts:
+            moved = ride_along(base, moved, obj.data, host_base, host_shape)
+        if moved is not co:
+            obj.data.vertices.foreach_set("co", moved.ravel())
+            obj.data.update()
+            obj.data["cp77_fit"] = (obj.data.get("cp77_fit", "") + ". Kept on the garment it is attached to"
+                                    ).lstrip(". ")
+        if keep is not None:
+            keep[:] = [(base, moved.copy())]
     name, fitted = safe_name(obj.name), obj.data.get("cp77_fit")
     garment, info = convert_garments([obj], body, options)
     bpy.data.objects.remove(obj)
@@ -13916,6 +13932,63 @@ def unsimulated(data, item):
     return bool(loose.sum() > 20 and np.percentile(apart[loose], 95) < 2.0)
 
 
+ATTACHED = 0.006  # metres: parts this close on plain Genesis are attached to each other
+
+
+def item_base(item, fix):
+    """The garment on plain Genesis, where build_item puts its shape (or None)."""
+    if not item.get("base"):
+        return None
+    base = daz_to_blender(np.array(item["base"], dtype=float).reshape(-1, 3))
+    return fix(base) if fix else base
+
+
+def attachments(items):
+    """{rider: [hosts]}: garments that touch a dForce garment on plain Genesis (a frill on a dress).
+    The simulation moves the dForce garment in its own way, so what is attached to it rides along.
+    Garments that DAZ Studio or Blender fit the same way stay together by themselves."""
+    bases = [np.array(item["base"], dtype=float).reshape(-1, 3) / 100 if item.get("base") else None
+             for item in items]
+    plan = {}
+    for a, first in enumerate(bases):
+        for b, second in enumerate(bases):
+            if b <= a or first is None or second is None:
+                continue
+            if bool(items[a].get("dforce")) == bool(items[b].get("dforce")):
+                continue
+            tree = KDTree(len(second))
+            for index, point in enumerate(second):
+                tree.insert(point, index)
+            tree.balance()
+            close = sum(1 for point in first if tree.find(point)[2] < ATTACHED)
+            if close < 8:
+                continue
+            host, rider = (a, b) if items[a].get("dforce") else (b, a)
+            plan.setdefault(rider, []).append(host)
+    return plan
+
+
+def ride_along(base, shape, mesh, host_base, host_shape):
+    """Move the parts of a garment that touch another garment on plain Genesis the way that garment
+    moved, fading over 3 cm and smoothed along the mesh, so a frill stays on its dress."""
+    tree = KDTree(len(host_base))
+    for index, point in enumerate(host_base):
+        tree.insert(point, index)
+    tree.balance()
+    found = [tree.find(point) for point in base]
+    index = np.array([f[1] for f in found], dtype=int)
+    away = np.array([f[2] for f in found])
+    share = np.clip((0.03 - away) / (0.03 - ATTACHED), 0, 1)
+    if not (share > 0.99).sum():
+        return shape
+    need = (host_shape[index] - host_base[index]) - (shape - base)  # move like the host there
+    edges = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+    mesh.edges.foreach_get("vertices", edges)
+    edges = edges.reshape(-1, 2)
+    change = smooth(need * share[:, None], edges, 6) if len(edges) else need * share[:, None]
+    return shape + change
+
+
 def open_job(job):
     """Open a DAZ job for tweaking. Returns (garments, body, report, failures)."""
     config = read_config()
@@ -13957,7 +14030,11 @@ def open_job(job):
             before = daz + waiting
     except (OSError, TypeError, ValueError):
         pass
-    for number, item in enumerate(items, 1):
+    plan = attachments(items)
+    shaped = {}  # item number -> [(base, shape)] once made, for the garments attached to it
+    order = sorted(range(len(items)), key=lambda n: n in plan)  # garments ridden on come first
+    for number, position in enumerate(order, 1):
+        item = items[position]
         label = decode(item["label"])
         print(f"[CP77] {number}/{len(items)} {label} ...", flush=True)
         lines.append(label)
@@ -13965,7 +14042,13 @@ def open_job(job):
         if item["label"] in joined:
             lines.append(f"  with its loose parts: {', '.join(joined[item['label']])}")
         try:
-            garment, notes = open_item(item, fix, body, key, options, shapes)
+            hosts = [pair for host in plan.get(position, ()) for pair in shaped.get(host, ())]
+            shaped[position] = []
+            garment, notes = open_item(item, fix, body, key, options, shapes, hosts=hosts,
+                                       keep=shaped[position])
+            if hosts:
+                names = ", ".join(decode(items[h]["label"]) for h in plan[position])
+                notes = [*notes, f"  attached to {names}: moved along with it"]
             if item.get("dforce") and unsimulated(data, item):
                 notes = [*notes, "  dForce: this clothing looks unsimulated (it only followed V's morph). "
                                  "Simulate it in DAZ Studio (CP77 dForce Helper or Simulate) and send it again; "
