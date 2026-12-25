@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 1, 2),
+    "version": (7, 1, 3),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -9332,11 +9332,22 @@ def build_item(item, fix, body=None, shapes=None, method="BLENDER"):
     base = np.array(item.get("base") or item["vertices"], dtype=float).reshape(-1, 3)
     if item.get("dforce"):
         mesh["cp77_dforce"] = True
-    if method == "DIRECT":
+    if item.get("dforce") and shapes:
+        # A simulation made on plain Genesis (V's morph off) hangs on the smaller body: move the
+        # drape onto V's body, as Auto fit does for other clothing. Made on V's body: kept as it is.
+        tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
+        plain, ready = (sunk(co, Surface(shape, shapes[2])) for shape in shapes[:2])
+        far = [np.clip(np.abs(Surface(shape, shapes[2]).signed(co)[0]), 0, 0.05).mean() for shape in shapes[:2]]
+        if 3 * plain + far[0] < 3 * ready + far[1]:
+            co = refit(co, tris, *shapes)
+            mesh["cp77_fit"] = ("dForce shape made on plain Genesis, moved onto V's body in Blender "
+                                "(simulate with V's shape on for the closest result)")
+        else:
+            mesh["cp77_fit"] = "shape of the dForce simulation in DAZ Studio, kept as it is"
+    elif method == "DIRECT":
         mesh["cp77_fit"] = "kept exactly as it was in DAZ Studio"
     elif item.get("dforce"):
         mesh["cp77_fit"] = "shape of the dForce simulation in DAZ Studio, kept as it is"
-        mesh["cp77_dforce"] = True
     elif shapes or item.get("base"):
         tris = np.array([(f[0], f[k], f[k + 1]) for f in faces for k in range(1, len(f) - 1)])
         base = daz_to_blender(base)
@@ -13759,6 +13770,12 @@ def open_job(job):
     else:
         fix, shapes = (lambda co: co), None
         note = "Auto fit is off: clothing keeps its shape from DAZ Studio."
+        if any(item.get("dforce") for item in data["items"]):  # to tell on which body it was simulated
+            try:
+                shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
+                                          profile.get("roots", ()))[2]
+            except (ValueError, OSError, KeyError):
+                shapes = None
     lines, garments, failed = [note] if note else [], [], 0
     body = body_of(profile)
     body.hide_viewport = False
