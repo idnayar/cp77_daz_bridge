@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 1, 0),
+    "version": (7, 1, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -2661,6 +2661,23 @@ def crumpled(rest, moved, faces):
 
 RELAX = 300  # rounds that give hard pieces their edge lengths back (engine: about 0.3 s per 200k edges)
 THICK = 0.003  # metres of volume per area (half the thickness of a bone): more is not cloth
+ROUND = 0.15  # bend of the surface times its thickness: bones and horns ~0.35, thick leather ~0.05
+
+
+def roundness(start, faces, part, count, volume, area):
+    """Per part: how round its cross-section is. A bone or horn bends as much as it is thick; cloth,
+    even thick leather with its back side modelled, is a flat sheet."""
+    normals = vertex_normals(start, faces)
+    edges = unique_edges(faces)
+    bend = (np.linalg.norm(normals[edges[:, 0]] - normals[edges[:, 1]], axis=1)
+            / np.maximum(np.linalg.norm(start[edges[:, 0]] - start[edges[:, 1]], axis=1), 1e-9))
+    owner = part[edges[:, 0]]
+    order = np.argsort(owner, kind="stable")
+    owner, bend = owner[order], bend[order]
+    cuts = np.searchsorted(owner, np.arange(count + 1))
+    middle = np.array([np.median(bend[cuts[k]:cuts[k + 1]]) if cuts[k + 1] > cuts[k] else 0.0
+                       for k in range(count)])
+    return middle * volume / np.maximum(area, 1e-9)
 
 
 class SmallParts:
@@ -2698,11 +2715,14 @@ class SmallParts:
         # with the body, but must not stretch where the body changes shape under it.
         volume = np.abs(np.bincount(self.part[faces[:, 0]], np.einsum("ij,ij->i", a, np.cross(b, c)) / 6,
                                     minlength=len(names)))
-        # closed and slim, or thicker than cloth (a bone winding around the body is long but thick)
-        carved = ~self.rigid & ~open_part & ((area < 0.2 * np.maximum(long, 1e-6))
-                                             | (volume > THICK * np.maximum(area, 1e-9)))
-        if hard is None:  # mostly closed carved pieces: a skeleton, armour
-            hard = bool(carved[self.part].mean() >= 0.5)
+        # closed and slim, or thick and round (a bone winding around the body is long but thick;
+        # leather with its back side modelled is thick too, but flat)
+        bulky = ~self.rigid & ~open_part & (volume > THICK * np.maximum(area, 1e-9))
+        if bulky.any():
+            bulky &= roundness(self.start, faces, self.part, len(names), volume, area) > ROUND
+        carved = ~self.rigid & ~open_part & (area < 0.2 * np.maximum(long, 1e-6)) | bulky
+        if hard is None:  # mostly thick round pieces: a skeleton, horns
+            hard = bool(bulky[self.part].mean() >= 0.5)
         self.hard = hard
         # A hard garment keeps every carved piece in shape, also one that reaches around the body.
         solid = carved & ((long < self.SOLID) | hard)
@@ -3919,7 +3939,10 @@ def hard_share(co, tris, objects):
     open_part[part[(key[uses == 1] // width).astype(np.int64)]] = True
     volume = np.abs(np.bincount(part[faces[:, 0]], np.einsum("ij,ij->i", a, np.cross(b, c)) / 6,
                                 minlength=len(names)))
-    carved = ~open_part & ((area < 0.2 * np.maximum(long, 1e-6)) | (volume > THICK * np.maximum(area, 1e-9)))
+    bulky = ~open_part & (volume > THICK * np.maximum(area, 1e-9))
+    if bulky.any():
+        bulky &= roundness(start, faces, part, len(names), volume, area) > ROUND
+    carved = ~open_part & (area < 0.2 * np.maximum(long, 1e-6)) | bulky
     words = " ".join([o.name for o in objects] + [m.name for o in objects for m in o.data.materials if m]
                      + [c.name for o in objects for c in o.users_collection])
     return float(carved[part].mean()), bool(HARD_WORDS.search(words))
