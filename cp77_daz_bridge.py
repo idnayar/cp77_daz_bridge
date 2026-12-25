@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 2, 2),
+    "version": (7, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -84,7 +84,7 @@ DEFAULTS = {
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
-    "live": False, "gpu": True, "engine": True, "hot": True, "cli_threads": True,
+    "live": False, "gpu": True, "engine": True, "hot": True, "cli_threads": True, "kind": "TIGHT",
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -2662,6 +2662,16 @@ def crumpled(rest, moved, faces):
 RELAX = 300  # rounds that give hard pieces their edge lengths back (engine: about 0.3 s per 200k edges)
 THICK = 0.003  # metres of volume per area (half the thickness of a bone): more is not cloth
 ROUND = 0.15  # bend of the surface times its thickness: bones and horns ~0.35, thick leather ~0.05
+KIND = {"now": None}  # "TIGHT" or "DRESS": the clothing type of the job being built
+
+
+def dress_mode():
+    if KIND["now"]:
+        return KIND["now"] == "DRESS"
+    try:
+        return bpy.context.scene.cp77_bridge.kind == "DRESS"
+    except AttributeError:
+        return False
 
 
 def roundness(start, faces, part, count, volume, area):
@@ -2718,11 +2728,11 @@ class SmallParts:
         # closed and slim, or thick and round (a bone winding around the body is long but thick;
         # leather with its back side modelled is thick too, but flat)
         bulky = ~self.rigid & ~open_part & (volume > THICK * np.maximum(area, 1e-9))
-        if bulky.any():
+        if bulky.any() and dress_mode():  # thick leather is in dresses
             bulky &= roundness(self.start, faces, self.part, len(names), volume, area) > ROUND
         carved = ~self.rigid & ~open_part & (area < 0.2 * np.maximum(long, 1e-6)) | bulky
         if hard is None:  # mostly thick round pieces: a skeleton, horns
-            hard = bool(bulky[self.part].mean() >= 0.5)
+            hard = bool((bulky if dress_mode() else carved)[self.part].mean() >= 0.5)
         self.hard = hard
         # A hard garment keeps every carved piece in shape, also one that reaches around the body.
         solid = carved & ((long < self.SOLID) | hard)
@@ -3940,7 +3950,7 @@ def hard_share(co, tris, objects):
     volume = np.abs(np.bincount(part[faces[:, 0]], np.einsum("ij,ij->i", a, np.cross(b, c)) / 6,
                                 minlength=len(names)))
     bulky = ~open_part & (volume > THICK * np.maximum(area, 1e-9))
-    if bulky.any():
+    if bulky.any() and dress_mode():  # thick leather is in dresses
         bulky &= roundness(start, faces, part, len(names), volume, area) > ROUND
     carved = ~open_part & (area < 0.2 * np.maximum(long, 1e-6)) | bulky
     words = " ".join([o.name for o in objects] + [m.name for o in objects for m in o.data.materials if m]
@@ -5838,7 +5848,8 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         oFile.writeLine("\"faces\":[" + aFaces.join(",\n") + "],");
         oFile.writeLine("\"base\":" + sBase + ",\"dforce\":" + hasDForce(oObject) + ",");
         if (oSim && oSim.count === oGeom.getNumVertices()) {
-            oFile.writeLine("\"vertices\":" + oSim.text); // the simulation, read before anything changed
+            oFile.writeLine("\"vertices\":" + oSim.text + ","); // the simulation, read before anything changed
+            oFile.writeLine("\"posed\":" + vertexText(oGeom)); // after V's morph and the zero pose
         } else {
             writeVertices(oFile, oGeom);
         }
@@ -14003,6 +14014,19 @@ def ride_along(base, shape, mesh, host_base, host_shape, body=None):
     return moved
 
 
+def as_kind(data, options):
+    """Bikini / tight: every garment is read as before the dress steps existed (the shape DAZ
+    Studio had after V's morph and the zero pose; a dForce drape counts as ordinary clothing).
+    Dress / loose: dForce garments use the simulation and the dress steps."""
+    KIND["now"] = "DRESS" if options.get("kind", "TIGHT") == "DRESS" else "TIGHT"
+    if options.get("kind", "TIGHT") != "DRESS":
+        for item in data["items"]:
+            if item.get("posed"):
+                item["vertices"] = item["posed"]
+            item["dforce"] = False
+    return data
+
+
 def open_job(job):
     """Open a DAZ job for tweaking. Returns (garments, body, report, failures)."""
     config = read_config()
@@ -14012,6 +14036,7 @@ def open_job(job):
                 if b.get("morph", f"CP77_{k}") == morph), morph)
     profile = body_profile(config, key)
     options = options_of(config)
+    as_kind(data, options)
     for old in bpy.data.collections:
         if old.get("cp77_auto") or old.get("cp77_body"):
             old.hide_viewport = True  # hidden, not deleted
@@ -14028,6 +14053,8 @@ def open_job(job):
             except (ValueError, OSError, KeyError):
                 shapes = None
     lines, garments, failed = [note] if note else [], [], 0
+    lines.append("Clothing type: Dress / loose (dForce steps on)." if options.get("kind") == "DRESS"
+                 else "Clothing type: Bikini / tight (shape from DAZ Studio, no dress steps).")
     body = body_of(profile)
     body.hide_viewport = False
     lines += [line.strip() for line in neck_note(body)]
@@ -14103,7 +14130,7 @@ def open_job(job):
 
 # Settings that change how clothing is fitted; with Live preview on, the chosen garment is built
 # again from what DAZ Studio sent whenever one of them changes.
-LIVE_KEYS = ("auto_fit", "push", "hug", "gap", "hollows", "shape", "split", "budget", "weights",
+LIVE_KEYS = ("kind", "auto_fit", "push", "hug", "gap", "hollows", "shape", "split", "budget", "weights",
              "weight_smooth", "repair")
 LIVE = {"busy": False}
 
@@ -14136,7 +14163,7 @@ def rebuild_garment(old, settings):
     colours and Look. Hand edits on it are lost: that is what Live preview is for."""
     job = Path(old["cp77_job"])
     config = read_config()
-    data = json.loads((job / "scene.json").read_text(encoding="utf-8"))
+    data = as_kind(json.loads((job / "scene.json").read_text(encoding="utf-8")), options_of(config))
     items, _joined = join_parts(data["items"])
     item = next((i for i in items if i["label"] == old["cp77_job_item"]), None)
     if item is None:
@@ -16017,6 +16044,13 @@ def saved_props():
             description=("How far fabric spans the cleavage, the crease under the chest and between "
                          "the buttocks instead of sinking in. Underwear, socks, gloves and clothing "
                          "simulated with dForce stay as they are")),
+        "kind": EnumProperty(name="Clothing type", items=[
+            ("TIGHT", "Bikini / tight", "Bikinis, lingerie and other clothing close to the skin. "
+             "Imported the proven way: the shape from DAZ Studio (dForce drape included) is kept and "
+             "only fitted to the skin; none of the dress steps"),
+            ("DRESS", "Dress / loose", "Dresses, skirts and other loose clothing draped with dForce. "
+             "Uses the simulation result, moves a drape made on plain Genesis onto V's body and "
+             "lets frills and trims follow the dress")]),
         "shape": EnumProperty(name="Fit to body", items=[
             ("BLENDER", "In Blender", "Fit the original clothing straight to V's body"),
             ("DAZ", "From DAZ", "Use the shape that DAZ Studio made with its morph")]),
@@ -16085,6 +16119,12 @@ def saved_props():
     saving_gpu = made["gpu"].keywords["update"]
     made["gpu"].keywords["update"] = new_gpu
     made["mod_name"].keywords["update"] = new_mod_name
+    saving_kind = made["kind"].keywords["update"]
+
+    def new_kind(settings, context):
+        saving_kind(settings, context)
+        KIND["now"] = settings.kind
+    made["kind"].keywords["update"] = new_kind
 
     def watching(name, saving):
         def update(settings, context):
@@ -17674,6 +17714,7 @@ def draw_clothes(layout, s, _context):
         button.data_path, button.value = "scene.cp77_bridge.tab", "SETUP"
         return
     garments = [c for c in bpy.data.collections if is_garment(c)]
+    layout.row(align=True).prop(s, "kind", expand=True)
     big_button(layout, "cp77bridge.open_job", highlight=not garments, icon="IMPORT")
     row = layout.row(align=True)
     row.prop(s, "auto_fit")
