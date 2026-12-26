@@ -14,6 +14,20 @@ Blender add-on that brings DAZ Studio clothing to Cyberpunk 2077.
 
 Works with Blender 4.2 or newer and DAZ Studio 4 and 6. Made for Genesis 8 Female; V's head is only added on that figure.
 
+## New in 8.0
+
+- **Cleaner panel.** One status line at the top (how many garments, how many problems), one row to open, open a project, save and toggle Live preview, and an icon toolbar under the garment list. Settings are grouped (Fit, Mesh, Repair) instead of one long column. **Shift+Alt+C** in the viewport opens a quick pie menu.
+- **Type per garment.** Each garment is **Tight** (bikini, lingerie) or **Dress** (dress or skirt draped with dForce). The DAZ toolkit sends the type with each item; you can change it in the Garment panel, and the garment is built again.
+- **Problem map.** Colours the clothing: red where it is stretched or squashed compared with DAZ Studio, purple where it is inside the skin.
+- **Shape from DAZ.** Shows the chosen garment as DAZ Studio sent it, as a wire over the fitted one.
+- **As in the game.** Shows the clothing the way Cyberpunk draws it (front faces only, plus the back side that Both sides adds).
+- **Check now.** Looks for points inside the skin, missing weights, UV maps, textures and vertex limits. Click a problem to go to its garment.
+- **Presets** for the conversion settings (Bikini / tight, Dress / loose, Shoes and hard parts, and your own).
+- **Snapshots.** Tighten, Loosen, the weight tools and Test and fix keep a snapshot first; go back from the Garment panel.
+- **Save project.** Saves the work into the mod's WolvenKit project (blender/edit.blend) at any time, also before the first export. Open project brings it back.
+- **Body mods, automatic.** Setup > Bodies finds the body mods installed in the game (those that register an ArchiveXL body tag, such as Angel, EBB, EBBP, EBBRB, Lush, Solo Ultimate, Songbird, Elegy, Ishtar, EVE). One click reads each body's meshes with WolvenKit.CLI, together with its own skin textures and the head's, and makes its DAZ slider. Clothing is then exported for every prepared body, and ArchiveXL picks the right mesh for the body the player uses ({body} in the mesh path, base_body otherwise).
+- **DAZ toolkit.** A Type column (Tight or Dress, remembered per item), Type…, Hide unticked, Show all, Open last job, and a choice between the last frame of the timeline and the current frame.
+
 ## Install
 
 1. Download [`cp77_daz_bridge.py`](cp77_daz_bridge.py).

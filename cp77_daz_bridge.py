@@ -19,7 +19,7 @@ Original DAZ files are never changed. To remove a morph, delete its .dsf file.
 bl_info = {
     "name": "CP77 DAZ Bridge",
     "author": "ryourbee",
-    "version": (7, 4, 0),
+    "version": (8, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > CP77 DAZ",
     "description": "Fit DAZ Studio clothing to Cyberpunk 2077 bodies",
@@ -84,7 +84,7 @@ DEFAULTS = {
     "weight_smooth": 3, "support": True, "support_offset": 0.0005, "presses": True,
     "repair": True, "loosen": 0.003, "shape": "BLENDER", "textures": True, "texture_size": "2048",
     "all_bodies": False, "atelier": True, "daz_colors": True, "match_colors": True, "fancy_colors": True,
-    "live": False, "gpu": True, "engine": True, "hot": True, "cli_threads": True, "kind": "TIGHT",
+    "live": False, "gpu": True, "engine": True, "hot": True, "cli_threads": True, "kind": "TIGHT", "preset": "",
 }
 # Folders and names. Remembered too, and never touched by "Reset settings".
 PLACES = ("library", "figure", "figure_file", "label", "code", "output", "cli", "game", "head",
@@ -2663,6 +2663,12 @@ RELAX = 300  # rounds that give hard pieces their edge lengths back (engine: abo
 THICK = 0.003  # metres of volume per area (half the thickness of a bone): more is not cloth
 ROUND = 0.15  # bend of the surface times its thickness: bones and horns ~0.35, thick leather ~0.05
 KIND = {"now": None}  # "TIGHT" or "DRESS": the clothing type of the job being built
+
+
+def garment_kind(garment):
+    """'TIGHT' or 'DRESS' of a garment (collection)."""
+    kind = garment.get("cp77_kind_set") if garment else None
+    return kind if kind in ("TIGHT", "DRESS") else "TIGHT"
 
 
 def dress_mode():
@@ -5706,11 +5712,18 @@ def doubled_for_export(meshes):
     except AttributeError:
         wanted = True
     swaps = []
-    if not wanted:
-        return swaps
     for obj in meshes:
         copy = obj.data.copy()
-        if both_sides(copy):
+        stripped = False
+        for name in (PROBLEM_ATTR, DAZ_ATTR):  # only for the viewport
+            layer = copy.color_attributes.get(name) or copy.attributes.get(name)
+            if layer:
+                try:
+                    copy.color_attributes.remove(layer) if name == PROBLEM_ATTR else copy.attributes.remove(layer)
+                    stripped = True
+                except (RuntimeError, TypeError):
+                    pass
+        if (wanted and both_sides(copy)) or stripped:
             swaps.append((obj, obj.data))
             obj.data = copy
         else:
@@ -5755,6 +5768,7 @@ def export_garment(context, collection, path):
         obj.select_set(True)
     context.view_layer.objects.active = meshes[0]
     swaps = []
+    remove_game_view(meshes)
     try:
         swaps = doubled_for_export(meshes)
         if hasattr(bpy.types, "EXPORT_SCENE_OT_cp77_glb"):
@@ -5903,6 +5917,20 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         return oParent && oParent.elementID !== oFigure.elementID ? oParent : null;
     }
 
+    // Bikini / tight or Dress / loose: chosen in the toolkit and remembered per item, else guessed.
+    var oLooseWords = /dress|skirt|gown|robe|cape|cloak|coat|kimono|cheongsam|qipao|hanfu|toga|sari|poncho/i;
+    function kindOf(oNode) {
+        var sSaved = oSettings.getStringValue("kind/" + oNode.getLabel(), "");
+        if (sSaved === "TIGHT" || sSaved === "DRESS") {
+            return sSaved;
+        }
+        return hasDForce(meshOf(oNode)) && oLooseWords.test(oNode.getLabel()) ? "DRESS" : "TIGHT";
+    }
+
+    function kindText(sKind) {
+        return sKind === "DRESS" ? "Dress" : "Tight";
+    }
+
     function writeItem(oFile, oNode, sBase, nOwner, sEnd, oSim) {
         var i, uv, f, bQuad;
         var oObject = meshOf(oNode);
@@ -5930,7 +5958,8 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 [f.uvwIdx1, f.uvwIdx2, f.uvwIdx3].join(",") + (bQuad ? "," + f.uvwIdx4 : "") + "]");
         }
         oFile.writeLine("\"faces\":[" + aFaces.join(",\n") + "],");
-        oFile.writeLine("\"base\":" + sBase + ",\"dforce\":" + hasDForce(oObject) + ",");
+        oFile.writeLine("\"base\":" + sBase + ",\"dforce\":" + hasDForce(oObject) + ",\"kind\":\"" +
+            kindOf(oNode) + "\",");
         if (oSim && oSim.count === oGeom.getNumVertices()) {
             oFile.writeLine("\"vertices\":" + oSim.text + ","); // the simulation, read before anything changed
             oFile.writeLine("\"posed\":" + vertexText(oGeom)); // after V's morph and the zero pose
@@ -6044,7 +6073,8 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         // The current frame comes back afterwards with the other values.
         try {
             var oRange = Scene.getPlayRange(), nNow = Scene.getTime();
-            if (oRange && oRange.end > oRange.start && oRange.end !== nNow) {
+            if (oSettings.getIntValue("frame", 0) === 0 && oRange && oRange.end > oRange.start &&
+                oRange.end !== nNow) {
                 aRestore.push([{setValue: function (nTime) { Scene.setTime(nTime); }}, nNow]);
                 Scene.setTime(oRange.end);
                 refresh();
@@ -6168,6 +6198,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             }
         }
         restore(aRestore);
+        oSettings.setStringValue("lastJob", sJob);
         launch(sJob);
         return true;
     }
@@ -6615,10 +6646,64 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         }
     }
 
+    // A small window with Tight / Dress for each ticked item.
+    function chooseKinds(aRows) {
+        var k, wDlg = new DzBasicDialog(), wBox = new DzWidget(wDlg), lBox = new DzVBoxLayout(wBox), oLine;
+        var aCombos = [];
+        wDlg.caption = sTitle + "  Type";
+        try {
+            wDlg.getWidget().styleSheet = STYLE;
+        } catch (ignore) {}
+        lBox.addWidget(label(wBox, "Tight: bikini, lingerie, close to the skin. Dress: dress or skirt " +
+            "draped with dForce (frills on it stay Tight).", "hint"));
+        for (k = 0; k < aRows.length; k++) {
+            if (!aRows[k].row.on) {
+                continue;
+            }
+            oLine = row(wBox);
+            oLine.layout.addWidget(label(oLine.widget, aRows[k].node.getLabel(), ""));
+            oLine.layout.addStretch(1);
+            var wCombo = new DzComboBox(oLine.widget);
+            wCombo.addItem("Tight");
+            wCombo.addItem("Dress");
+            wCombo.currentItem = kindOf(aRows[k].node) === "DRESS" ? 1 : 0;
+            oLine.layout.addWidget(wCombo);
+            lBox.addWidget(oLine.widget);
+            aCombos.push({entry: aRows[k], combo: wCombo});
+        }
+        if (!aCombos.length) {
+            MessageBox.information("Tick at least one item.", sTitle, "&OK");
+            return;
+        }
+        wDlg.addWidget(wBox);
+        wDlg.setAcceptButtonText("OK");
+        if (!wDlg.exec()) {
+            return;
+        }
+        for (k = 0; k < aCombos.length; k++) {
+            var sKind = aCombos[k].combo.currentItem === 1 ? "DRESS" : "TIGHT";
+            oSettings.setStringValue("kind/" + aCombos[k].entry.node.getLabel(), sKind);
+            aCombos[k].entry.row.setText(1, kindText(sKind));
+        }
+    }
+
+    function summaryOf(aRows) {
+        var k, nItems = 0, nVerts = 0, nDress = 0;
+        for (k = 0; k < aRows.length; k++) {
+            if (aRows[k].row.on) {
+                nItems += 1;
+                nVerts += meshOf(aRows[k].node).getCurrentShape().getGeometry().getNumVertices();
+                nDress += kindOf(aRows[k].node) === "DRESS" ? 1 : 0;
+            }
+        }
+        return nItems + " ticked (" + nDress + " Dress), " + nVerts + " vertices. Ticked items and their " +
+            "types are sent; Blender keeps a Tight item's shape from DAZ Studio.";
+    }
+
     // ---- the window
     function toolkit() {
         var i, oFound, oFigure, oWorn, aRows = [], aLoose, sNew, oChoice = {send: false};
-        var wDlg, wBox, lBox, wList, oRow, oLine, wMode, wShape, wNews, wUpdate, oMorph;
+        var wDlg, wBox, lBox, wList, oRow, oLine, wMode, wFrame, wShape, wNews, wUpdate, oMorph;
         oFound = findFigure();
         if (!oFound) {
             noFigure();
@@ -6672,6 +6757,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         lBox = new DzVBoxLayout(wBox);
         wList = new DzListView(wBox);
         wList.addColumn("Item");
+        wList.addColumn("Type");
         wList.addColumn("Vertices");
         wList.addColumn("Notes");
         wList.allColumnsShowFocus = true;
@@ -6679,15 +6765,17 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             wList.setSorting(-1);
         } catch (ignore) {}
         wList.setColumnWidth(0, 230);
-        wList.setColumnWidth(1, 70);
-        wList.setColumnWidth(2, 300);
+        wList.setColumnWidth(1, 60);
+        wList.setColumnWidth(2, 70);
+        wList.setColumnWidth(3, 300);
         wList.minHeight = 220;
         oWorn = wornItems(oFigure);
         for (i = oWorn.all.length - 1; i >= 0; i--) { // each new row goes on top
             oRow = new DzCheckListItem(wList, DzCheckListItem.CheckBox, i);
             oRow.setText(0, oWorn.all[i].getLabel());
-            oRow.setText(1, String(meshOf(oWorn.all[i]).getCurrentShape().getGeometry().getNumVertices()));
-            oRow.setText(2, notesOf(oWorn.all[i]));
+            oRow.setText(1, kindText(kindOf(oWorn.all[i])));
+            oRow.setText(2, String(meshOf(oWorn.all[i]).getCurrentShape().getGeometry().getNumVertices()));
+            oRow.setText(3, notesOf(oWorn.all[i]));
             oRow.on = oWorn.all[i].isVisible() && !oSkip.test(oWorn.all[i].getLabel());
             aRows.unshift({node: oWorn.all[i], row: oRow});
         }
@@ -6706,6 +6794,27 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                         garmentOf(aRows[k].node, oFigure).isSelected());
                 }
             }));
+        oLine.layout.addWidget(button(oLine.widget, "Type…", "Tight (bikini, lingerie) or Dress (dress, skirt " +
+            "draped with dForce) for each ticked item. Blender reads them differently", function () {
+                chooseKinds(aRows);
+            }));
+        oLine.layout.addWidget(button(oLine.widget, "Hide unticked", "Hides what is not ticked, to check " +
+            "the rest (can be undone)", function () {
+                var k;
+                beginUndo();
+                for (k = 0; k < aRows.length; k++) {
+                    aRows[k].node.setVisible(aRows[k].row.on);
+                }
+                acceptUndo("CP77 hide unticked");
+            }));
+        oLine.layout.addWidget(button(oLine.widget, "Show all", "Shows every item again", function () {
+            var k;
+            beginUndo();
+            for (k = 0; k < aRows.length; k++) {
+                aRows[k].node.setVisible(true);
+            }
+            acceptUndo("CP77 show all");
+        }));
         aLoose = looseClothing(oFigure);
         if (aLoose.length) {
             oLine.layout.addWidget(button(oLine.widget, "Fit " + aLoose.length + " loose item" +
@@ -6746,6 +6855,16 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
                 zeroPose(oFigure);
             }));
         oLine.layout.addWidget(button(oLine.widget, "dForce Helper", "Opens the dForce Helper", runHelper));
+        oLine.layout.addWidget(button(oLine.widget, "Open last job", "Opens the last sent clothing in " +
+            "Blender again, without sending it again", function () {
+                var sLast = oSettings.getStringValue("lastJob", "");
+                if (sLast && fileExists(sLast + "/scene.json")) {
+                    bTweak = true;
+                    launch(sLast);
+                } else {
+                    MessageBox.information("Nothing was sent yet.", sTitle, "&OK");
+                }
+            }));
         oLine.layout.addWidget(button(oLine.widget, "Jobs folder", "Where sent clothing is kept", function () {
             openPath(sJobs);
         }));
@@ -6764,12 +6883,18 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
         wBox = new DzGroupBox(wDlg);
         wBox.title = "Send";
         lBox = new DzVBoxLayout(wBox);
+        lBox.addWidget(label(wBox, summaryOf(aRows), "hint"));
         oLine = row(wBox);
         wMode = new DzComboBox(oLine.widget);
         wMode.addItem("Open in Blender to tweak");
         wMode.addItem("Export the mod right away");
         wMode.currentItem = oSettings.getIntValue("mode", bTweak ? 0 : 1);
         oLine.layout.addWidget(wMode);
+        wFrame = new DzComboBox(oLine.widget);
+        wFrame.addItem("Last frame of the timeline");
+        wFrame.addItem("Current frame");
+        wFrame.currentItem = oSettings.getIntValue("frame", 0);
+        oLine.layout.addWidget(wFrame);
         oLine.layout.addStretch(1);
         oLine.layout.addWidget(named(button(oLine.widget, "Send to Blender", "Sends the ticked items", function () {
             var k, nCount = 0;
@@ -6793,6 +6918,7 @@ SEND_SCRIPT = r"""// DAZ Studio version 4.x filetype DAZ Script
             return;
         }
         oSettings.setIntValue("mode", wMode.currentItem);
+        oSettings.setIntValue("frame", wFrame.currentItem);
         bTweak = wMode.currentItem === 0;
         var aChosen = [];
         for (i = 0; i < aRows.length; i++) {
@@ -9209,6 +9335,7 @@ def read_config():
             **{k: str(config.pop(k)) for k in ("output", "cli", "texture_size") if config.get(k)}}
     config.setdefault("bodies", {})
     STATUS["bodies"], STATUS["last"] = list(config["bodies"]), config.get("last")
+    STATUS["codes"] = {b.get("label", k): b.get("code", "") for k, b in config["bodies"].items()}
     return config
 
 
@@ -9217,6 +9344,7 @@ def write_config(config):
     fresh = path.with_suffix(".new")
     fresh.write_text(json.dumps(config, indent=1), encoding="utf-8")
     STATUS["bodies"], STATUS["last"] = list(config["bodies"]), config.get("last")
+    STATUS["codes"] = {b.get("label", k): b.get("code", "") for k, b in config["bodies"].items()}
     os.replace(fresh, path)  # a crash while saving never leaves half a file
     shutil.copy2(path, path.with_suffix(".bak"))
 
@@ -9294,8 +9422,9 @@ def figure_paths(settings):
 
 def save_body(collection, name):
     path = config_folder() / f"{name}.blend"
-    bpy.data.libraries.write(str(path), {collection}, compress=True)
-    return {"file": str(path), "collection": collection.name}
+    head = bpy.data.collections.get(collection.get("cp77_head", ""))
+    bpy.data.libraries.write(str(path), {collection, *([head] if head else [])}, compress=True)
+    return {"file": str(path), "collection": collection.name, **({"head": head.name} if head else {})}
 
 
 def body_profile(config, name):
@@ -9308,15 +9437,25 @@ def body_profile(config, name):
 def load_body(entry):
     stamp = f"{entry['file']}|{Path(entry['file']).stat().st_mtime}"
     for collection in bpy.context.scene.collection.children:
-        if collection.get("cp77_body") == stamp and body_meshes(collection):
+        if collection.get("cp77_body") == stamp and not collection.get("cp77_is_head") and body_meshes(collection):
             return collection
+    wanted = [entry["collection"], *([entry["head"]] if entry.get("head") else [])]
     with bpy.data.libraries.load(entry["file"], link=False) as (source, target):
-        target.collections = [n for n in source.collections if n == entry["collection"]]
-    if not target.collections or not target.collections[0]:
+        target.collections = [n for n in source.collections if n in wanted]
+    found = [c for c in target.collections if c]
+    collection = next((c for c in found if c.get("cp77_head") is not None or len(found) == 1), None) \
+        or next((c for c in found if not c.name.startswith("HEAD_")), None)
+    if not collection:
         raise ValueError("The saved body is damaged. Create the morph in Setup again.")
-    collection = target.collections[0]
     collection["cp77_body"] = stamp
     bpy.context.scene.collection.children.link(collection)
+    head = next((c for c in found if c is not collection), None)
+    if head:  # the head with its textures, only to look at
+        head["cp77_body"], head["cp77_is_head"] = stamp, True
+        bpy.context.scene.collection.children.link(head)
+        collection["cp77_head"] = head.name
+        for obj in head.all_objects:
+            obj.hide_select = True
     bpy.context.view_layer.update()
     return collection
 
@@ -13580,6 +13719,7 @@ def open_item(item, fix, body, key, options, shapes=None, quick=False, hosts=(),
     skin, tris = body_geometry(body)
     obj = build_item(item, fix, Surface(skin @ turn.T, tris), shapes,
                      options["shape"] if options["auto_fit"] else "DIRECT")
+    keep_daz_shape(obj, item, fix)
     base = item_base(item, fix)
     if base is not None and len(base) == len(obj.data.vertices):
         co = np.empty(len(base) * 3)
@@ -13621,6 +13761,7 @@ def open_item(item, fix, body, key, options, shapes=None, quick=False, hosts=(),
 def finish_item(garment, body, config, folder, project=None):
     """Finish weights, GarmentSupport and textures, then export. Returns (report, ok)."""
     options = options_of(config)
+    KIND["now"] = garment_kind(garment)
     name = garment.get("cp77_item") or re.sub("_CP77.*$", "", garment.name)
     if project:
         name = name.lower()  # the game only knows lower-case paths
@@ -14098,16 +14239,21 @@ def ride_along(base, shape, mesh, host_base, host_shape, body=None):
     return moved
 
 
-def as_kind(data, options):
-    """Bikini / tight: every garment is read as before the dress steps existed (the shape DAZ
-    Studio had after V's morph and the zero pose; a dForce drape counts as ordinary clothing).
+def as_kind(data, options, chosen=None):
+    """Each garment's type: from 'chosen' ({DAZ label: type}), else what DAZ Studio sent, else the
+    default type. Bikini / tight: read as before the dress steps existed (the shape DAZ Studio had
+    after V's morph and the zero pose; a dForce drape counts as ordinary clothing).
     Dress / loose: dForce garments use the simulation and the dress steps."""
-    KIND["now"] = "DRESS" if options.get("kind", "TIGHT") == "DRESS" else "TIGHT"
-    if options.get("kind", "TIGHT") != "DRESS":
-        for item in data["items"]:
+    default = "DRESS" if options.get("kind", "TIGHT") == "DRESS" else "TIGHT"
+    for item in data["items"]:
+        kind = (chosen or {}).get(item["label"]) or item.get("kind")
+        kind = kind if kind in ("TIGHT", "DRESS") else default
+        item["cp77_kind"] = kind
+        if kind != "DRESS":
             if item.get("posed"):
                 item["vertices"] = item["posed"]
             item["dforce"] = False
+    KIND["now"] = default
     return data
 
 
@@ -14137,8 +14283,8 @@ def open_job(job):
             except (ValueError, OSError, KeyError):
                 shapes = None
     lines, garments, failed = [note] if note else [], [], 0
-    lines.append("Clothing type: Dress / loose (dForce steps on)." if options.get("kind") == "DRESS"
-                 else "Clothing type: Bikini / tight (shape from DAZ Studio, no dress steps).")
+    kinds = [item["cp77_kind"] for item in data["items"]]
+    lines.append(f"Clothing type: {kinds.count('TIGHT')} Bikini / tight, {kinds.count('DRESS')} Dress / loose.")
     body = body_of(profile)
     body.hide_viewport = False
     lines += [line.strip() for line in neck_note(body)]
@@ -14169,6 +14315,7 @@ def open_job(job):
         try:
             hosts = [pair for host in plan.get(position, ()) for pair in shaped.get(host, ())]
             shaped[position] = []
+            KIND["now"] = item.get("cp77_kind", "TIGHT")
             garment, notes = open_item(item, fix, body, key, options, shapes, hosts=hosts,
                                        keep=shaped[position])
             if hosts:
@@ -14179,6 +14326,7 @@ def open_job(job):
                                  "Simulate it in DAZ Studio (CP77 dForce Helper or Simulate) and send it again; "
                                  "ignore this if it is tight and was simulated"]
             garment["cp77_job"], garment["cp77_job_item"] = str(job), item["label"]
+            garment["cp77_kind_set"] = item.get("cp77_kind", "TIGHT")
             garments.append(garment)
             lines += notes
             lines.append(f"  ready in {time.monotonic() - begun:.0f} s")
@@ -14219,6 +14367,28 @@ LIVE_KEYS = ("kind", "auto_fit", "push", "hug", "gap", "hollows", "shape", "spli
 LIVE = {"busy": False}
 
 
+KIND_CHANGE = {"name": ""}
+
+
+def rebuild_kind():
+    """Build a garment again after its type changed."""
+    settings = bpy.context.scene.cp77_bridge
+    garment = bpy.data.collections.get(KIND_CHANGE["name"])
+    if not garment or LIVE["busy"]:
+        return None
+    LIVE["busy"] = True
+    try:
+        settings.garment = garment
+        rebuild_garment(garment, settings)
+        STATUS["note"] = ""
+    except (ValueError, OSError, KeyError, RuntimeError) as error:
+        STATUS["note"] = f"Type not changed: {error}"
+        print(f"[CP77] {STATUS['note']}", flush=True)
+    finally:
+        LIVE["busy"] = False
+    return None
+
+
 def schedule_live():
     """Rebuild a moment after the last change, so dragging a slider builds once."""
     if bpy.app.timers.is_registered(live_rebuild):
@@ -14247,7 +14417,8 @@ def rebuild_garment(old, settings):
     colours and Look. Hand edits on it are lost: that is what Live preview is for."""
     job = Path(old["cp77_job"])
     config = read_config()
-    data = as_kind(json.loads((job / "scene.json").read_text(encoding="utf-8")), options_of(config))
+    data = as_kind(json.loads((job / "scene.json").read_text(encoding="utf-8")), options_of(config),
+                   {old["cp77_job_item"]: garment_kind(old)})
     items, _joined = join_parts(data["items"])
     item = next((i for i in items if i["label"] == old["cp77_job_item"]), None)
     if item is None:
@@ -14259,8 +14430,16 @@ def rebuild_garment(old, settings):
                                               profile.get("roots", ()))
     else:
         fix, shapes = (lambda co: co), None
+        if item.get("dforce"):  # to tell on which body it was simulated, as when opening
+            try:
+                shapes = shape_correction(data["figure"], profile["genesis"], options["shape"],
+                                          profile.get("roots", ()))[2]
+            except (ValueError, OSError, KeyError):
+                shapes = None
     body = settings.body or body_of(profile)
+    KIND["now"] = item.get("cp77_kind", "TIGHT")
     new, _lines = open_item(item, fix, body, key, options, shapes, quick=True)
+    new["cp77_kind_set"] = item.get("cp77_kind", "TIGHT")
     for name in ("cp77_job", "cp77_job_item", "cp77_daz_label", "cp77_item", "cp77_name_turn"):
         if name in old:
             new[name] = old[name]
@@ -15430,7 +15609,10 @@ def note_change(*_args):
 
 @bpy.app.handlers.persistent
 def before_leaving(*_args):
-    keep_copy()
+    try:
+        keep_copy()
+    except TypeError:  # Python is already shutting down
+        pass
 
 
 def backup_timer():
@@ -15755,7 +15937,7 @@ TABS = (("CLOTHES", "Clothes", "Open clothing from DAZ Studio and choose its nam
         ("MOD", "Mod", "Name the mod, export it and share it"),
         ("SETUP", "Setup", "V's body, folders and updates"))
 TAB_ICONS = {"CLOTHES": "MATCLOTH", "FIT": "MOD_CLOTH", "MOD": "PACKAGE", "SETUP": "PREFERENCES"}
-STATUS = {"bodies": None, "last": None}  # prepared bodies, so drawing does not have to read a file
+STATUS = {"bodies": None, "last": None, "note": ""}  # prepared bodies, so drawing does not have to read a file
 
 FIGURES = (
     ("Genesis 8/Female/Genesis8Female.dsf", "Genesis 8 Female"),
@@ -16133,7 +16315,8 @@ def saved_props():
             description=("How far fabric spans the cleavage, the crease under the chest and between "
                          "the buttocks instead of sinking in. Underwear, socks, gloves and clothing "
                          "simulated with dForce stay as they are")),
-        "kind": EnumProperty(name="Clothing type", items=[
+        "preset": StringProperty(name="Preset", description="The preset last used"),
+        "kind": EnumProperty(name="Default type", items=[
             ("TIGHT", "Bikini / tight", "Bikinis, lingerie and other clothing close to the skin. "
              "Imported the proven way: the shape from DAZ Studio (dForce drape included) is kept and "
              "only fitted to the skin; none of the dress steps"),
@@ -16574,6 +16757,66 @@ def mesh_to_glb(path, settings):
     return found[0]
 
 
+def import_body_files(context, chosen, materials=False):
+    """Import body, arm and head .glb files into a BODY_ collection (the head kept apart)."""
+    paths = chosen = list(chosen)
+    if not all(p.is_file() for p in paths):
+        raise ValueError("File not found.")
+    paths = [mesh_to_glb(p, context.scene.cp77_bridge) if p.suffix.lower() == ".mesh" else p for p in paths]
+    paths = list(dict.fromkeys(paths))  # a .mesh and its .glb count once
+    before = set(bpy.data.objects)
+    folders = set(bpy.data.collections)
+    source = {}
+    # Materials only when the textures came along (body mods); else the IO Suite warns about them.
+    suite = getattr(context.scene, "cp77_panel_props", None)
+    before_materials = getattr(suite, "with_materials", None)
+    if before_materials is not None:
+        suite.with_materials = materials
+    try:
+        for path in paths:
+            known = set(bpy.data.objects)
+            if hasattr(bpy.types, "IO_SCENE_GLTF_OT_cp77"):
+                bpy.ops.io_scene_gltf.cp77(filepath=str(path))
+            else:
+                bpy.ops.import_scene.gltf(filepath=str(path))
+            source.update({o: path for o in bpy.data.objects if o not in known})
+    finally:
+        if before_materials is not None:
+            suite.with_materials = before_materials
+    added = [o for o in bpy.data.objects if o not in before]
+    keep = [o for o in added
+            if o.type == "ARMATURE" or (o.type == "MESH" and o.vertex_groups)]
+    if not any(o.type == "MESH" for o in keep):
+        raise ValueError("These files contain no weighted mesh.")
+    heads = [o for o in keep if is_head(o)]
+    # Seam covers lie on top of the body, which already has that shape.
+    covers = [o for o in keep if source.get(o) and "seamfix" in source[o].stem.lower()]
+    rest = [p for p in paths if "seamfix" not in p.stem.lower()
+            and not any(source.get(o) == p for o in heads)]
+    if not rest:
+        for obj in added:
+            bpy.data.objects.remove(obj)
+        raise ValueError("This is only a head. Also pick the .glb files of the body and both arms.")
+    main = next((p for p in rest if "base__full" in p.stem), rest[0])
+    collection = bpy.data.collections.new(f"BODY_{main.stem}")
+    context.scene.collection.children.link(collection)
+    if heads:  # kept apart, so clothing still uses the body's rig and weights
+        folder = bpy.data.collections.new(f"HEAD_{main.stem}")
+        context.scene.collection.children.link(folder)
+        collection["cp77_head"] = folder.name
+    for obj in added:
+        if obj not in keep or obj in covers:
+            bpy.data.objects.remove(obj)
+            continue
+        for old in list(obj.users_collection):
+            old.objects.unlink(obj)
+        (folder if obj in heads else collection).objects.link(obj)
+    for empty in [c for c in bpy.data.collections if c not in folders and c != collection]:
+        if not empty.all_objects:
+            bpy.data.collections.remove(empty)
+    return chosen, collection
+
+
 class BodyFiles(BridgeOperator):
     """File picker for body meshes, shared by several buttons."""
 
@@ -16588,62 +16831,7 @@ class BodyFiles(BridgeOperator):
 
     def import_files(self, context):
         chosen = [Path(self.directory) / f.name for f in self.files if f.name]
-        chosen = paths = chosen or [Path(self.filepath)]
-        if not all(p.is_file() for p in paths):
-            raise ValueError("File not found.")
-        paths = [mesh_to_glb(p, context.scene.cp77_bridge) if p.suffix.lower() == ".mesh" else p for p in paths]
-        paths = list(dict.fromkeys(paths))  # a .mesh and its .glb count once
-        before = set(bpy.data.objects)
-        folders = set(bpy.data.collections)
-        source = {}
-        # Materials are not needed; with them on, the IO Suite warns about missing textures.
-        suite = getattr(context.scene, "cp77_panel_props", None)
-        materials = getattr(suite, "with_materials", None)
-        if materials:
-            suite.with_materials = False
-        try:
-            for path in paths:
-                known = set(bpy.data.objects)
-                if hasattr(bpy.types, "IO_SCENE_GLTF_OT_cp77"):
-                    bpy.ops.io_scene_gltf.cp77(filepath=str(path))
-                else:
-                    bpy.ops.import_scene.gltf(filepath=str(path))
-                source.update({o: path for o in bpy.data.objects if o not in known})
-        finally:
-            if materials:
-                suite.with_materials = True
-        added = [o for o in bpy.data.objects if o not in before]
-        keep = [o for o in added
-                if o.type == "ARMATURE" or (o.type == "MESH" and o.vertex_groups)]
-        if not any(o.type == "MESH" for o in keep):
-            raise ValueError("These files contain no weighted mesh.")
-        heads = [o for o in keep if is_head(o)]
-        # Seam covers lie on top of the body, which already has that shape.
-        covers = [o for o in keep if source.get(o) and "seamfix" in source[o].stem.lower()]
-        rest = [p for p in paths if "seamfix" not in p.stem.lower()
-                and not any(source.get(o) == p for o in heads)]
-        if not rest:
-            for obj in added:
-                bpy.data.objects.remove(obj)
-            raise ValueError("This is only a head. Also pick the .glb files of the body and both arms.")
-        main = next((p for p in rest if "base__full" in p.stem), rest[0])
-        collection = bpy.data.collections.new(f"BODY_{main.stem}")
-        context.scene.collection.children.link(collection)
-        if heads:  # kept apart, so clothing still uses the body's rig and weights
-            folder = bpy.data.collections.new(f"HEAD_{main.stem}")
-            context.scene.collection.children.link(folder)
-            collection["cp77_head"] = folder.name
-        for obj in added:
-            if obj not in keep or obj in covers:
-                bpy.data.objects.remove(obj)
-                continue
-            for old in list(obj.users_collection):
-                old.objects.unlink(obj)
-            (folder if obj in heads else collection).objects.link(obj)
-        for empty in [c for c in bpy.data.collections if c not in folders and c != collection]:
-            if not empty.all_objects:
-                bpy.data.collections.remove(empty)
-        return chosen, collection
+        return import_body_files(context, chosen or [Path(self.filepath)])
 
 
 class CP77_OT_bridge_prepare(BodyFiles, bpy.types.Operator):
@@ -17057,11 +17245,13 @@ class CP77_UL_bridge_garments(bpy.types.UIList):
             draw_swatch(row, garment.cp77_colors[garment.cp77_color])
         row.prop(garment, "cp77_title", text="", emboss=False)
         count = sum(color.use for color in garment.cp77_colors)
+        side = row.row(align=True)
+        side.alignment, side.enabled = "RIGHT", False
         if count > 1:
-            side = row.row()
-            side.alignment = "RIGHT"
-            side.enabled = False
-            side.label(text=str(count))
+            side.label(text=f"{count} colours")
+        side.label(text="Dress" if garment_kind(garment) == "DRESS" else "Tight")
+        verts = sum(len(o.data.vertices) for o in body_meshes(garment))
+        side.label(text=f"{verts / 1000:.1f}k" if verts >= 1000 else str(verts))
         hidden = is_hidden(body_meshes(garment))
         eye = row.operator("cp77bridge.visible", text="", icon="HIDE_ON" if hidden else "HIDE_OFF", emboss=False)
         eye.kind, eye.name = "GARMENT", garment.name
@@ -17709,6 +17899,802 @@ class CP77_OT_bridge_pose(BridgeOperator, bpy.types.Operator):
         return f"Poking through: {sum(before.values())} points, most in pose {worst}."
 
 
+# ------------------------------------------------------------------- tools around the garment list
+
+PROBLEM_ATTR, DAZ_ATTR, GAME_VIEW = "cp77_check", "cp77_daz", "CP77 game view"
+VIEW = {"color_type": None}
+
+
+def garment_objects(garment):
+    return [o for o in garment.all_objects if o.type == "MESH"] if garment else []
+
+
+def keep_daz_shape(obj, item, fix):
+    """Remember where every vertex was in DAZ Studio, for the problem map."""
+    co = daz_to_blender(np.array(item["vertices"], dtype=float).reshape(-1, 3))
+    co = fix(co) if fix else co
+    if len(co) != len(obj.data.vertices):
+        return
+    attribute = obj.data.attributes.get(DAZ_ATTR) or obj.data.attributes.new(DAZ_ATTR, "FLOAT_VECTOR", "POINT")
+    attribute.data.foreach_set("vector", co.astype(np.float32).ravel())
+
+
+def problem_values(obj, body):
+    """Per vertex: (stretch against the shape from DAZ Studio or None, depth inside the skin)."""
+    mesh = obj.data
+    co = to_world(obj, rest_coordinates(obj))
+    depth = -body.signed(co)[0] if body else np.zeros(len(co))
+    stretch = None
+    attribute = mesh.attributes.get(DAZ_ATTR)
+    if attribute and attribute.domain == "POINT" and len(mesh.edges):
+        daz = np.empty(len(co) * 3, dtype=np.float32)
+        attribute.data.foreach_get("vector", daz)
+        daz = daz.reshape(-1, 3)
+        edges = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+        mesh.edges.foreach_get("vertices", edges)
+        edges = edges.reshape(-1, 2)
+        before = np.linalg.norm(daz[edges[:, 0]] - daz[edges[:, 1]], axis=1)
+        after = np.linalg.norm(co[edges[:, 0]] - co[edges[:, 1]], axis=1)
+        good = before > 1e-7
+        if good.any():
+            ratio = after[good] / before[good]
+            ratio /= max(np.median(ratio), 1e-9)  # the same scale, whatever the units
+            change = np.abs(ratio - 1)
+            stretch = np.zeros(len(co))
+            for k in range(2):
+                np.maximum.at(stretch, edges[good, k], change)
+    return stretch, depth
+
+
+def paint_problems(garments, body):
+    """Colour each garment: grey = fine, orange to red = stretched or squashed against DAZ Studio,
+    purple = inside the skin. Returns (stretched, inside, without a DAZ shape)."""
+    stretched = inside = unknown = 0
+    surface = body_surface(body) if body else None
+    for garment in garments:
+        for obj in garment_objects(garment):
+            stretch, depth = problem_values(obj, surface)
+            color = np.tile(np.array([0.72, 0.72, 0.74, 1.0]), (len(depth), 1))
+            if stretch is None:
+                unknown += 1
+            else:
+                heat = np.clip((stretch - 0.08) / 0.27, 0, 1)[:, None]
+                color[:, :3] = color[:, :3] * (1 - heat) + np.array([0.95, 0.12, 0.05]) * heat
+                stretched += int((stretch > 0.2).sum())
+            deep = depth > 0.001
+            color[deep, :3] = (0.55, 0.15, 0.9)
+            inside += int(deep.sum())
+            mesh = obj.data
+            layer = mesh.color_attributes.get(PROBLEM_ATTR) or mesh.color_attributes.new(
+                PROBLEM_ATTR, "FLOAT_COLOR", "POINT")
+            layer.data.foreach_set("color", color.astype(np.float32).ravel())
+            mesh.color_attributes.active_color = layer
+    return stretched, inside, unknown
+
+
+def clear_problems():
+    for garment in my_garments():
+        for obj in garment_objects(garment):
+            layer = obj.data.color_attributes.get(PROBLEM_ATTR)
+            if layer:
+                obj.data.color_attributes.remove(layer)
+
+
+def problems_shown():
+    return any(PROBLEM_ATTR in o.data.color_attributes for g in my_garments() for o in garment_objects(g))
+
+
+def view_spaces(context):
+    screen = context.screen if context else None
+    return [a.spaces.active for a in (screen.areas if screen else ()) if a.type == "VIEW_3D"]
+
+
+class CP77_OT_bridge_problems(bpy.types.Operator):
+    bl_idname = "cp77bridge.problems"
+    bl_label = "Problem map"
+    bl_description = ("Colour the clothing where it went wrong: red = stretched or squashed compared with "
+                      "DAZ Studio, purple = inside the skin. Click again to turn it off")
+
+    def execute(self, context):
+        if problems_shown():
+            clear_problems()
+            for space in view_spaces(context):
+                space.shading.color_type = VIEW["color_type"] or "MATERIAL"
+            return {"FINISHED"}
+        settings = context.scene.cp77_bridge
+        garments = my_garments()
+        if not garments:
+            self.report({"ERROR"}, "Open clothing first.")
+            return {"CANCELLED"}
+        stretched, inside, unknown = paint_problems(garments, settings.body)
+        for space in view_spaces(context):
+            if space.shading.color_type != "VERTEX":
+                VIEW["color_type"] = space.shading.color_type
+            space.shading.type, space.shading.color_type = "SOLID", "VERTEX"
+        note = " (some parts have no DAZ shape to compare with)" if unknown else ""
+        self.report({"INFO"}, f"{stretched} points stretched over 20%, {inside} inside the skin{note}")
+        return {"FINISHED"}
+
+
+def daz_item_of(garment):
+    """The garment as DAZ Studio sent it, with its type, or None."""
+    job = garment.get("cp77_job") if garment else None
+    if not job or not (Path(job) / "scene.json").is_file():
+        return None
+    data = json.loads((Path(job) / "scene.json").read_text(encoding="utf-8"))
+    as_kind(data, options_of(read_config()), {garment["cp77_job_item"]: garment_kind(garment)})
+    items, _joined = join_parts(data["items"])
+    return next((i for i in items if i["label"] == garment["cp77_job_item"]), None)
+
+
+def ghosts():
+    return [o for o in bpy.data.objects if o.get("cp77_ghost")]
+
+
+class CP77_OT_bridge_ghost(bpy.types.Operator):
+    bl_idname = "cp77bridge.ghost"
+    bl_label = "Shape from DAZ"
+    bl_description = ("Show the chosen garment as DAZ Studio sent it, as a wire over the fitted one, to "
+                      "compare. Click again to hide it")
+
+    def execute(self, context):
+        if ghosts():
+            for obj in ghosts():
+                mesh = obj.data
+                bpy.data.objects.remove(obj)
+                bpy.data.meshes.remove(mesh)
+            return {"FINISHED"}
+        settings = context.scene.cp77_bridge
+        garment, body = settings.garment, settings.body
+        item = daz_item_of(garment) if garment and body else None
+        if item is None:
+            self.report({"ERROR"}, "Pick a garment that was sent by DAZ Studio (its job folder is needed).")
+            return {"CANCELLED"}
+        turn = np.linalg.inv(facing_turn(cyberpunk_joints(body)))
+        co = daz_to_blender(np.array(item["vertices"], dtype=float).reshape(-1, 3)) @ turn.T
+        faces = [face[1:1 + (len(face) - 1) // 2] for face in item["faces"]]
+        mesh = bpy.data.meshes.new(f"CP77 DAZ shape {garment.cp77_title or garment.name}")
+        mesh.from_pydata(co.tolist(), [], faces)
+        obj = bpy.data.objects.new(mesh.name, mesh)
+        obj["cp77_ghost"] = garment.name
+        obj.display_type, obj.show_in_front, obj.hide_select = "WIRE", True, True
+        obj.color = (0.2, 0.8, 1.0, 1.0)
+        context.scene.collection.objects.link(obj)
+        self.report({"INFO"}, "Wire = the shape from DAZ Studio")
+        return {"FINISHED"}
+
+
+def game_view_on():
+    return any(m.name == GAME_VIEW for g in my_garments() for o in garment_objects(g) for m in o.modifiers)
+
+
+def remove_game_view(objects=None):
+    for obj in objects if objects is not None else [o for g in my_garments() for o in garment_objects(g)]:
+        for modifier in [m for m in obj.modifiers if m.name == GAME_VIEW]:
+            obj.modifiers.remove(modifier)
+
+
+class CP77_OT_bridge_game_view(bpy.types.Operator):
+    bl_idname = "cp77bridge.game_view"
+    bl_label = "As in the game"
+    bl_description = ("Show the clothing the way Cyberpunk draws it: only the front of each face, plus "
+                      "the back side that Both sides adds when exporting. See-through spots show up here")
+
+    def execute(self, context):
+        on = not game_view_on()
+        remove_game_view()
+        double = context.scene.cp77_bridge.double
+        for space in view_spaces(context):
+            space.shading.show_backface_culling = on
+        if on:
+            for garment in my_garments():
+                for obj in garment_objects(garment):
+                    # The marker modifier also tells the panel that the game view is on.
+                    modifier = obj.modifiers.new(GAME_VIEW, "SOLIDIFY")
+                    modifier.thickness, modifier.offset = 0.0002, -1.0
+                    modifier.use_rim, modifier.show_in_editmode = False, False
+                    modifier.show_viewport = modifier.show_render = double
+        self.report({"INFO"}, ("Game view on" + ("" if double else ": Both sides is off, so see-through "
+                                                 "spots stay")) if on else "Game view off")
+        return {"FINISHED"}
+
+
+# ---- checks that can be clicked
+
+def heavy_checks(garment, body):
+    """Slow checks, run with Check now; the results are kept on the garment."""
+    found = []
+    surface = body_surface(body) if body else None
+    objects = garment_objects(garment)
+    inside = sum(int((problem_values(o, surface)[1] > 0.002).sum()) for o in objects) if surface else 0
+    if inside:
+        found.append(("ERROR" if inside > 50 else "INFO", f"{inside} points inside the skin at rest"))
+    for obj in objects:
+        mesh = obj.data
+        real = real_vertices(mesh)
+        if real > MAX_VERTICES:
+            found.append(("ERROR", f"{obj.name}: {real:,} vertices, the game allows {MAX_VERTICES:,}"))
+        elif real * 2 > MAX_VERTICES and obj.data.polygons:
+            found.append(("INFO", f"{obj.name}: too many vertices for Both sides"))
+        if not mesh.uv_layers:
+            found.append(("ERROR", f"{obj.name}: no UV map"))
+        weights = np.zeros(len(mesh.vertices))
+        for vertex in mesh.vertices:
+            weights[vertex.index] = sum(g.weight for g in vertex.groups)
+        empty = int((weights < 1e-4).sum())
+        if empty:
+            found.append(("ERROR", f"{obj.name}: {empty} points without weights (they would not move)"))
+        stretch = problem_values(obj, None)[0]
+        if stretch is not None and (stretch > 0.35).sum() > 20:
+            found.append(("INFO", f"{obj.name}: {int((stretch > 0.35).sum())} points stretched over 35%"))
+        for slot in obj.material_slots:
+            for node in (slot.material.node_tree.nodes if slot.material and slot.material.node_tree else ()):
+                image = getattr(node, "image", None)
+                if image and not image.packed_file and image.filepath and not Path(
+                        bpy.path.abspath(image.filepath)).is_file():
+                    found.append(("ERROR", f"{obj.name}: texture missing ({Path(image.filepath).name})"))
+    return found
+
+
+class CP77_OT_bridge_check(bpy.types.Operator):
+    bl_idname = "cp77bridge.check"
+    bl_label = "Check now"
+    bl_description = ("Look for points inside the skin, missing weights, UV maps and textures, and vertex "
+                      "limits on every garment of the mod")
+
+    def execute(self, context):
+        body = context.scene.cp77_bridge.body
+        total = 0
+        for garment in my_garments():
+            found = heavy_checks(garment, body)
+            garment["cp77_issues"] = json.dumps(found)
+            total += sum(icon == "ERROR" for icon, _text in found)
+        self.report({"INFO"} if not total else {"WARNING"},
+                    "No problems found" if not total else f"{total} problems: click one to go to it")
+        return {"FINISHED"}
+
+
+class CP77_OT_bridge_pick(bpy.types.Operator):
+    bl_idname = "cp77bridge.pick"
+    bl_label = "Go to garment"
+    bl_description = "Choose this garment and select it in the viewport"
+    name: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def execute(self, context):
+        garment = bpy.data.collections.get(self.name)
+        if not garment:
+            return {"CANCELLED"}
+        settings = context.scene.cp77_bridge
+        settings.garment = garment
+        settings.tab = "CLOTHES"
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        for obj in garment_objects(garment):
+            if obj.name in context.view_layer.objects:
+                obj.hide_set(False)
+                obj.select_set(True)
+                context.view_layer.objects.active = obj
+        return {"FINISHED"}
+
+
+# ---- presets
+
+PRESET_KEYS = ("kind", "auto_fit", "push", "hug", "gap", "hollows", "shape", "split", "budget", "weights",
+               "weight_smooth", "repair", "loosen", "loosen_by", "double")
+BUILT_IN_PRESETS = {
+    "Bikini / tight": {"kind": "TIGHT", "push": True, "hug": True, "double": True},
+    "Dress / loose": {"kind": "DRESS", "push": True, "hug": False, "double": True},
+    "Shoes and hard parts": {"kind": "TIGHT", "push": True, "hug": False, "split": True, "double": False},
+}
+
+
+def all_presets():
+    return {**BUILT_IN_PRESETS, **read_config().get("presets", {})}
+
+
+class CP77_OT_bridge_preset(bpy.types.Operator):
+    bl_idname = "cp77bridge.preset"
+    bl_label = "Preset"
+    bl_options = {"REGISTER"}
+    action: EnumProperty(items=[(k, k, "") for k in ("LOAD", "SAVE", "REMOVE")], options={"HIDDEN", "SKIP_SAVE"})
+    name: StringProperty(name="Name")
+
+    @classmethod
+    def description(cls, _context, properties):
+        return {"LOAD": f"Use the settings of '{properties.name}'",
+                "SAVE": "Save the current settings under a name",
+                "REMOVE": f"Forget the preset '{properties.name}'"}[properties.action]
+
+    def invoke(self, context, event):
+        if self.action == "SAVE":
+            return context.window_manager.invoke_props_dialog(self)
+        return self.execute(context)
+
+    def execute(self, context):
+        settings = context.scene.cp77_bridge
+        config = read_config()
+        saved = config.setdefault("presets", {})
+        if self.action == "SAVE":
+            name = self.name.strip()
+            if not name:
+                self.report({"ERROR"}, "Type a name.")
+                return {"CANCELLED"}
+            saved[name] = {key: getattr(settings, key) for key in PRESET_KEYS if hasattr(settings, key)}
+            write_config(config)
+            self.report({"INFO"}, f"Preset '{name}' saved")
+        elif self.action == "REMOVE":
+            saved.pop(self.name, None)
+            write_config(config)
+        else:
+            values = all_presets().get(self.name, {})
+            for key, value in values.items():
+                if hasattr(settings, key):
+                    try:
+                        setattr(settings, key, value)
+                    except (TypeError, ValueError):
+                        pass
+            settings.preset = self.name
+            self.report({"INFO"}, f"Preset '{self.name}'")
+        return {"FINISHED"}
+
+
+class CP77_MT_bridge_presets(bpy.types.Menu):
+    bl_label = "Presets"
+
+    def draw(self, _context):
+        layout = self.layout
+        own = read_config().get("presets", {})
+        for name in BUILT_IN_PRESETS:
+            op = layout.operator("cp77bridge.preset", text=name, icon="PRESET")
+            op.action, op.name = "LOAD", name
+        if own:
+            layout.separator()
+            for name in own:
+                row = layout.row(align=True)
+                op = row.operator("cp77bridge.preset", text=name, icon="USER")
+                op.action, op.name = "LOAD", name
+                op = row.operator("cp77bridge.preset", text="", icon="X")
+                op.action, op.name = "REMOVE", name
+        layout.separator()
+        layout.operator("cp77bridge.preset", text="Save current…", icon="ADD").action = "SAVE"
+
+
+# ---- snapshots
+
+SNAPSHOTS_KEPT = 6
+
+
+def snapshots(garment):
+    try:
+        return json.loads(garment.get("cp77_snaps", "[]")) if garment else []
+    except (TypeError, ValueError):
+        return []
+
+
+def take_snapshot(garment, label):
+    """Copies of the garment's meshes (shape, weights, shape keys), to go back to later."""
+    if not garment:
+        return None
+    meshes = {}
+    for obj in garment_objects(garment):
+        copy = obj.data.copy()
+        copy.name = f"CP77 snapshot {obj.name}"
+        copy.use_fake_user = True
+        meshes[obj.name] = copy.name
+    kept = snapshots(garment) + [{"label": label, "time": time.strftime("%H:%M:%S"), "meshes": meshes}]
+    while len(kept) > SNAPSHOTS_KEPT:
+        for name in kept.pop(0)["meshes"].values():
+            old = bpy.data.meshes.get(name)
+            if old:
+                bpy.data.meshes.remove(old)
+    garment["cp77_snaps"] = json.dumps(kept)
+    return kept[-1]
+
+
+def restore_snapshot(garment, number):
+    snap = snapshots(garment)[number]
+    done = 0
+    for obj_name, mesh_name in snap["meshes"].items():
+        obj, saved = bpy.data.objects.get(obj_name), bpy.data.meshes.get(mesh_name)
+        if not obj or not saved:
+            continue
+        old, copy = obj.data, saved.copy()
+        copy.use_fake_user = False
+        copy.name = old.name
+        obj.data = copy
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
+        done += 1
+    return done
+
+
+class CP77_OT_bridge_snapshot(bpy.types.Operator):
+    bl_idname = "cp77bridge.snapshot"
+    bl_label = "Snapshot"
+    bl_options = {"REGISTER", "UNDO"}
+    number: IntProperty(default=-1, options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.number < 0:
+            return ("Keep the chosen garment as it is now (shape and weights), to go back to it later. "
+                    "Tighten, Loosen, weights and Test and fix take one by themselves")
+        return "Go back to this snapshot (the current state is kept as a snapshot first)"
+
+    def execute(self, context):
+        garment = context.scene.cp77_bridge.garment
+        if not garment:
+            self.report({"ERROR"}, "Choose a garment first.")
+            return {"CANCELLED"}
+        if self.number < 0:
+            take_snapshot(garment, "By hand")
+            self.report({"INFO"}, "Snapshot taken")
+            return {"FINISHED"}
+        if self.number >= len(snapshots(garment)):
+            return {"CANCELLED"}
+        snap = snapshots(garment)[self.number]
+        take_snapshot(garment, "Before going back")
+        done = restore_snapshot(garment, self.number)
+        self.report({"INFO"}, f"Back to {snap['label']} ({snap['time']}), {done} meshes")
+        return {"FINISHED"}
+
+
+class CP77_MT_bridge_snapshots(bpy.types.Menu):
+    bl_label = "Snapshots"
+
+    def draw(self, context):
+        layout = self.layout
+        garment = context.scene.cp77_bridge.garment
+        kept = snapshots(garment)
+        for number in range(len(kept) - 1, -1, -1):
+            layout.operator("cp77bridge.snapshot", text=f"{kept[number]['time']}  {kept[number]['label']}",
+                            icon="LOOP_BACK").number = number
+        if not kept:
+            layout.label(text="No snapshots yet")
+        layout.separator()
+        layout.operator("cp77bridge.snapshot", text="Take snapshot", icon="ADD").number = -1
+
+
+SNAPSHOT_BEFORE = {"cp77bridge.tighten": "Tighten", "cp77bridge.loosen": "Loosen",
+                   "cp77bridge.hollows": "Span hollows", "cp77bridge.weights": "Transfer weights",
+                   "cp77bridge.smooth_weights": "Smooth weights", "cp77bridge.tidy_weights": "Clean up weights",
+                   "cp77bridge.mirror_weights": "Mirror weights", "cp77bridge.pose": "Test and fix",
+                   "cp77bridge.jade": "JADE physics"}
+
+
+def snapshot_first(cls):
+    """Take a snapshot of the chosen garment before an operator that changes it."""
+    label, plain = SNAPSHOT_BEFORE[cls.bl_idname], cls.execute
+
+    def execute(self, context):
+        if cls.bl_idname != "cp77bridge.pose" or getattr(self, "repair", False):
+            try:
+                take_snapshot(context.scene.cp77_bridge.garment, label)
+            except (RuntimeError, ReferenceError, AttributeError) as error:
+                print(f"[CP77] no snapshot: {error}")
+        return plain(self, context)
+    cls.execute = execute
+    return cls
+
+
+# ---- save project
+
+def save_project(context):
+    """Save the work into the mod's WolvenKit project, also before it was ever exported."""
+    settings = context.scene.cp77_bridge
+    if not re.search("[A-Za-z0-9]", settings.mod_name):
+        first = next((g for g in my_garments()), None)
+        name = (getattr(first, "cp77_title", "") or (first.name if first else "")).strip()
+        settings.mod_name = re.sub(r"_CP77.*$", "", name) or "My clothing"
+    config = read_config()
+    root = open_project(config)["root"]
+    folder = root / "blender"
+    folder.mkdir(parents=True, exist_ok=True)
+    edit, older = folder / "edit.blend", folder / "edit_previous.blend"
+    fresh = folder / "edit_new.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(fresh), copy=True, check_existing=False)
+    if edit.is_file():
+        os.replace(edit, older)
+    os.replace(fresh, edit)
+    (folder / "autosave.blend").unlink(missing_ok=True)
+    BACKUP["project"], BACKUP["changed"] = root, False
+    return edit
+
+
+class CP77_OT_bridge_save_project(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.save_project"
+    bl_label = "Save project"
+    bl_description = ("Save everything into the mod's WolvenKit project (blender/edit.blend), so Open "
+                      "project brings it back. Works before the first export too")
+
+    def work(self, context, settings):
+        if not my_garments():
+            raise ValueError("There is no clothing to save yet.")
+        path = save_project(context)
+        return f"Saved: {path}"
+
+
+# ---- pie menu
+
+class CP77_MT_bridge_pie(bpy.types.Menu):
+    bl_idname = "CP77_MT_bridge_pie"
+    bl_label = "CP77 DAZ Bridge"
+
+    def draw(self, _context):
+        pie = self.layout.menu_pie()
+        pie.operator("cp77bridge.open_job", text="Open last Send", icon="IMPORT")  # left
+        pie.operator("cp77bridge.build", text="Export and install", icon="PLAY").install = True  # right
+        pie.operator("cp77bridge.save_project", icon="FILE_TICK")  # bottom
+        pie.operator("cp77bridge.pose", text="Test and fix", icon="ARMATURE_DATA").repair = True  # top
+        pie.operator("cp77bridge.visible", text="Solo", icon="SOLO_ON").kind = "SOLO"
+        pie.operator("cp77bridge.problems", icon="ERROR")
+        pie.operator("cp77bridge.game_view", icon="HIDE_OFF")
+        pie.operator("cp77bridge.snapshot", text="Snapshot", icon="CAMERA_DATA").number = -1
+
+
+KEYMAPS = []
+
+
+def add_keymap():
+    keys = bpy.context.window_manager.keyconfigs.addon if bpy.context.window_manager else None
+    if not keys:
+        return
+    keymap = keys.keymaps.new(name="3D View", space_type="VIEW_3D")
+    item = keymap.keymap_items.new("wm.call_menu_pie", "C", "PRESS", shift=True, alt=True)
+    item.properties.name = "CP77_MT_bridge_pie"
+    KEYMAPS.append((keymap, item))
+
+
+def remove_keymap():
+    for keymap, item in KEYMAPS:
+        try:
+            keymap.keymap_items.remove(item)
+        except (RuntimeError, ReferenceError):
+            pass
+    KEYMAPS.clear()
+
+
+# ------------------------------------------------------------------- body mods
+
+# Female V body mods that register an ArchiveXL body tag (redmodding wiki, "ArchiveXL: body mods and
+# refits"). {body} in a mesh path becomes the value in snake case; without a body mod it is base_body.
+BODY_MODS = (
+    ("Angel", "Hyst Angel", "nexusmods.com/cyberpunk2077/mods/14896"),
+    ("EBB", "Hyst Enhanced Big Breasts", "nexusmods.com/cyberpunk2077/mods/4654"),
+    ("EBBP", "Hyst EBB Push Up", "nexusmods.com/cyberpunk2077/mods/9083"),
+    ("EBBRB", "Hyst EBB + Realistic Butt", "nexusmods.com/cyberpunk2077/mods/4654"),
+    ("EBBPRB", "Hyst EBB Push Up + Realistic Butt", "nexusmods.com/cyberpunk2077/mods/9083"),
+    ("RB", "Hyst Realistic Butt", "nexusmods.com/cyberpunk2077/mods/4420"),
+    ("EVE", "Hyst EVE", "nexusmods.com/cyberpunk2077/mods/29810"),
+    ("EVB", "Hyst Enhanced Vanilla Body", "nexusmods.com/cyberpunk2077/mods/11489"),
+    ("VHD", "Vanilla HD Body", "nexusmods.com/cyberpunk2077/mods/7054"),
+    ("Lush", "Lush / SoLush", "nexusmods.com/cyberpunk2077/mods/4901"),
+    ("Ult", "Solo Ultimate", "nexusmods.com/cyberpunk2077/mods/6944"),
+    ("Solo_OG", "Solo 2.0", "nexusmods.com/cyberpunk2077/mods/15869"),
+    ("SoloArms", "Solo Arms", "nexusmods.com/cyberpunk2077/mods/7148"),
+    ("Song2", "Songbird 2.0", "nexusmods.com/cyberpunk2077/mods/12898"),
+    ("Flat", "Na's Flat Chest", "nexusmods.com/cyberpunk2077/mods/6883"),
+    ("ELEGY", "Elegy", "nexusmods.com/cyberpunk2077/mods/19821"),
+    ("Ishtar", "Ishtar", "nexusmods.com/cyberpunk2077/mods/24846"),
+    ("Small", "FemV Small Body", "nexusmods.com/cyberpunk2077/mods/19286"),
+    ("Big", "FemV Big Body", "nexusmods.com/cyberpunk2077/mods/19286"),
+)
+MALE_BODY_TAGS = {"Adonis", "Atlas", "Gymfiend"}
+BODY_FOUND = {"list": None, "game": None}  # the last scan, so drawing never reads the disk
+
+
+def snake(tag):
+    """BoobsForBackProblems -> boobs_for_back_problems, EBBP -> ebbp, Solo_OG -> solo_og."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tag.strip())
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def xl_body_tags(text):
+    """Body tags registered in an ArchiveXL .xl file (bodyTypes: [A, B] or a - list)."""
+    found = []
+    for match in re.finditer(r"bodyTypes\s*:\s*\[([^\]]*)\]", text):
+        found += [t.strip().strip("'\"") for t in match[1].split(",")]
+    for match in re.finditer(r"bodyTypes\s*:\s*\n((?:[ \t]*-[^\n]*\n?)+)", text):
+        found += [line.strip()[1:].split("#")[0].strip().strip("'\"") for line in match[1].splitlines()]
+    return [t for t in found if t]
+
+
+def find_body_mods(game):
+    """Body mods installed in the game: [{tag, code, label, archives}] (female V only)."""
+    folder = game / "archive" / "pc" / "mod" if game else None
+    if not folder or not folder.is_dir():
+        return []
+    known = {tag.lower(): label for tag, label, _link in BODY_MODS}
+    found = {}
+    archives = sorted(folder.rglob("*.archive"))
+    for xl in sorted(folder.rglob("*.xl")):
+        try:
+            text = xl.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for tag in xl_body_tags(text):
+            if tag in MALE_BODY_TAGS:
+                continue
+            stem = xl.name.split(".")[0].lower()
+            own = [a for a in archives if a.parent == xl.parent and a.name.split(".")[0].lower() == stem]
+            own = own or [a for a in archives if a.parent == xl.parent and
+                          re.split(r"[^a-z0-9]", a.name.lower())[0] == re.split(r"[^a-z0-9]", stem)[0]]
+            entry = found.setdefault(snake(tag), {"tag": tag, "code": snake(tag),
+                                                  "label": known.get(tag.lower(), tag), "archives": []})
+            entry["archives"] += [str(a) for a in own if str(a) not in entry["archives"]]
+    return sorted(found.values(), key=lambda e: e["label"].lower())
+
+
+def scan_body_mods(settings, force=False):
+    game = game_folder(settings.game)
+    if force or BODY_FOUND["list"] is None or BODY_FOUND["game"] != str(game):
+        try:
+            BODY_FOUND["list"] = find_body_mods(game)
+        except OSError as error:
+            print(f"[CP77] body mods not read: {error}")
+            BODY_FOUND["list"] = []
+        BODY_FOUND["game"] = str(game)
+    return BODY_FOUND["list"]
+
+
+BODY_PARTS = {  # part -> pattern of the file name (female V)
+    "body": r"^t0_\d{3}_pwa.*\.mesh$",
+    "arms": r"^a0_\d{3}_pwa.*\.mesh$",
+    "head": r"^h0_\d{3}_pwa_c__basehead.*\.mesh$",
+}
+NOT_BODY = re.compile(r"fpp|cyber|mantis|monowire|launcher|blade|nail|tattoo|scar|hair|_shadow", re.I)
+
+
+def pick_parts(meshes):
+    """{part: [meshes]} out of extracted .mesh files: the full body, both arms, the head."""
+    chosen = {}
+    for part, pattern in BODY_PARTS.items():
+        hits = [m for m in meshes if re.match(pattern, m.name, re.I) and not NOT_BODY.search(m.stem)]
+        if part == "body":
+            hits = sorted(hits, key=lambda m: ("full" not in m.stem, "base" not in m.stem, -m.stat().st_size))[:1]
+        elif part == "arms":
+            sides = {}
+            for mesh in sorted(hits, key=lambda m: ("base" not in m.stem, -m.stat().st_size)):
+                side = "l" if re.search(r"_l$|_l_|left", mesh.stem, re.I) else (
+                    "r" if re.search(r"_r$|_r_|right", mesh.stem, re.I) else "both")
+                sides.setdefault(side, mesh)
+            hits = list(sides.values())
+        else:
+            hits = hits[:1]
+        if hits:
+            chosen[part] = hits
+    return chosen
+
+
+def extract_body(cli, game, archives, work):
+    """The body, arm and head meshes of a body mod (with their materials and textures), and the
+    game's own for the parts the mod does not change. Returns [.mesh files], notes."""
+    notes, pattern = [], r"\.(mesh|xbm|mi|mt|mlsetup|mlmask)$"
+    own = work / "mod"
+    for archive in archives:
+        failed, said = run_cli(cli, "unbundle", archive, "-o", own, "-r", pattern)
+        if failed:
+            notes.append(f"{Path(archive).name}: {said}")
+    parts = pick_parts(list(own.rglob("*.mesh")))
+    missing = [p for p in BODY_PARTS if p not in parts]
+    if missing:
+        vanilla = work / "game"
+        names = {"body": re.escape(BODY_MESH), "head": re.escape(HEAD_MESH),
+                 "arms": r"a0_\d{3}_pwa[^\\/]*\.mesh"}
+        run_cli(cli, "unbundle", game / "archive" / "pc" / "content", "-o", vanilla,
+                "-r", rf"[\\/]({'|'.join(names[p] for p in missing)})$")
+        more = pick_parts(list(vanilla.rglob("*.mesh")))
+        for part in missing:
+            if part in more:
+                parts[part] = more[part]
+                notes.append(f"{part}: the game's own (the body mod does not change it)")
+    if "body" not in parts:
+        raise ValueError("No body mesh (t0_..._pwa) was found in the body mod or the game.")
+    return [m for part in ("body", "arms", "head") for m in parts.get(part, ())], notes
+
+
+def mesh_with_materials(cli, game, mesh, out):
+    """.mesh -> .glb with a Material.json and PNG textures for the IO Suite; plain .glb if that fails."""
+    out.mkdir(parents=True, exist_ok=True)
+    depot = next((p for p in mesh.parents if p.name in ("mod", "game")), mesh.parent)
+    failed, said = run_cli(cli, "export", mesh, "-o", out, "-gp", game, "--uext", "png",
+                           "--mesh-export-type", "WithMaterials", "--mesh-export-material-repo", depot)
+    found = sorted(out.rglob(f"{mesh.stem}*.glb"))
+    if failed or not found:
+        run_cli(cli, "export", mesh, "-o", out, "-gp", game)
+        found = sorted(out.rglob(f"{mesh.stem}*.glb"))
+    if not found:
+        raise ValueError(f"WolvenKit.CLI could not export {mesh.name}: {said}")
+    return found[0]
+
+
+def keep_textures(collections, key):
+    """Copy the body's textures next to the saved body, so they survive the temporary folder."""
+    folder = config_folder() / "textures" / key
+    folder.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    images = {node.image for c in collections if c for o in c.all_objects if o.type == "MESH"
+              for slot in o.material_slots if slot.material and slot.material.node_tree
+              for node in slot.material.node_tree.nodes if getattr(node, "image", None)}
+    for image in images:
+        source = Path(bpy.path.abspath(image.filepath)) if image.filepath else None
+        if source and source.is_file():
+            target = folder / source.name
+            if source != target:
+                shutil.copy2(source, target)
+            image.filepath = str(target)
+            copied += 1
+    return copied
+
+
+def set_up_body(context, entry):
+    """Make one body mod ready, like Setup > Create morph, without picking files. Returns report lines."""
+    settings = context.scene.cp77_bridge
+    cli, problem = wolvenkit_cli(settings.cli)
+    game = game_folder(settings.game)
+    if problem or not game:
+        raise ValueError(problem or "Set the game folder in Setup > Folders first.")
+    work = Path(tempfile.mkdtemp(prefix=f"cp77_body_{entry['code']}_"))
+    try:
+        meshes, notes = extract_body(cli, game, entry["archives"], work)
+        glbs = [mesh_with_materials(cli, game, mesh, work / "glb") for mesh in meshes]
+        label, code, body = settings.label, settings.code, settings.body
+        settings.label, settings.code = entry["label"].split(" / ")[0].replace("Hyst ", ""), entry["code"]
+        try:
+            _paths, settings.body = import_body_files(context, glbs, materials=True)
+            head = bpy.data.collections.get(settings.body.get("cp77_head", ""))
+            textures = keep_textures([settings.body, head], safe_name(settings.label))
+            lines = [f"{entry['label']} ({{body}} = {entry['code']})", *[f"  {n}" for n in notes],
+                     f"  {len(meshes)} meshes, {textures} textures"]
+            lines += [f"  {line}" for line in prepare(settings, glbs)]
+        finally:
+            settings.label, settings.code = label, code
+            if body:
+                settings.body = body
+        return lines
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+class CP77_OT_bridge_body_mods(BridgeOperator, bpy.types.Operator):
+    bl_idname = "cp77bridge.body_mods"
+    bl_label = "Set up body mods"
+    bl_options = {"REGISTER"}
+    code: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    scan: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.scan:
+            return "Look again for body mods in the game's archive/pc/mod folder"
+        if properties.code:
+            return "Make this body mod ready: its meshes and textures are read from the game, and its DAZ slider is made"
+        return ("Make every body mod found in the game ready at once: meshes, textures and DAZ sliders. "
+                "Clothing is then exported for each of them, and ArchiveXL picks the right one in the game")
+
+    def work(self, context, settings):
+        found = scan_body_mods(settings, force=True)
+        if self.scan:
+            return f"{len(found)} body mods found"
+        chosen = [e for e in found if not self.code or e["code"] == self.code]
+        if not chosen:
+            raise ValueError("No body mod found in the game's archive/pc/mod folder "
+                             "(a body mod registers its body in an ArchiveXL .xl file).")
+        lines, done = [], 0
+        for entry in chosen:
+            try:
+                lines += set_up_body(context, entry)
+                done += 1
+            except (ValueError, OSError, RuntimeError) as error:
+                lines += [entry["label"], f"  FAILED: {error}"]
+        read_config()  # the new bodies show in the panel
+        if done > 1 and not settings.all_bodies:
+            settings.all_bodies = True
+            lines.append("Export for every prepared body is now on.")
+        show_report("Body mods", lines)
+        return f"{done} of {len(chosen)} body mods ready. Restart DAZ Studio for the new sliders."
+
+
 # ------------------------------------------------------------------- panels
 
 PICTURES = {}
@@ -17754,7 +18740,7 @@ def drop_pictures():
 
 def big_button(layout, operator, highlight=True, **options):
     row = layout.row()
-    row.scale_y = 1.6
+    row.scale_y = 1.4
     return row.operator(operator, depress=highlight, **options)
 
 
@@ -17772,25 +18758,56 @@ def fields(layout, data, *names):
     return column
 
 
+def side_text(row, text, enabled=False):
+    side = row.row()
+    side.alignment, side.enabled = "RIGHT", enabled
+    side.label(text=text)
+
+
+def all_checks(s):
+    """(icon, text, garment name or '') for the Check panel: quick checks, then those of Check now."""
+    found = [(icon, text, "") for icon, text in mod_problems(s)]
+    for garment in my_garments():
+        try:
+            kept = json.loads(garment.get("cp77_issues", "[]"))
+        except (TypeError, ValueError):
+            kept = []
+        title = getattr(garment, "cp77_title", "") or garment.name
+        found += [(icon, f"{title}: {text}", garment.name) for icon, text in kept]
+    return found
+
+
+def status_line(s):
+    garments = [g for g in bpy.data.collections if is_garment(g)]
+    if not garments:
+        return ("No clothing open", "BLANK1")
+    errors = sum(icon == "ERROR" for icon, _text, _name in all_checks(s))
+    count = f"{len(garments)} garment{'s' if len(garments) != 1 else ''}"
+    return (f"{count} · {errors} to fix", "ERROR") if errors else (f"{count} · ready", "CHECKMARK")
+
+
 def draw_top(layout, s, context):
     if not s.loaded:  # drawing may not change settings, so do it right after
         bpy.app.timers.register(on_load)
-    row = layout.row()
+    row = layout.row(align=True)
     row.label(text="CP77 DAZ Bridge", **(
         {"icon_value": PICTURES["logo"]} if PICTURES.get("logo") else {"icon": "MATCLOTH"}))
-    version = row.row()
-    version.alignment, version.enabled = "RIGHT", False
-    version.label(text=version_text(bl_info["version"]))
+    text, icon = status_line(s)
+    side = row.row()
+    side.alignment = "RIGHT"
+    side.label(text=text, icon=icon)
     draw_update(layout)
     row = layout.row(align=True)
-    row.scale_y = 1.3
+    row.scale_y = 1.2
     for key, label, _description in TABS:
         if key == "SETUP":
             row.prop_enum(s, "tab", key, text="", icon="PREFERENCES")
         else:
             row.prop_enum(s, "tab", key, text=label, icon=TAB_ICONS[key])
+    if STATUS.get("note"):
+        layout.label(text=STATUS["note"], icon="ERROR")
     if s.tab in {"CLOTHES", "MOD"}:  # the part that is always open
-        layout.separator(factor=0.5)
+        layout.separator(factor=0.4)
         (draw_clothes if s.tab == "CLOTHES" else draw_mod)(layout, s, context)
     elif s.tab == "FIT" and not s.garment:
         hint(layout, "Open clothing first.")
@@ -17798,65 +18815,81 @@ def draw_top(layout, s, context):
 
 def draw_clothes(layout, s, _context):
     if STATUS["bodies"] == []:
-        hint(layout, "First turn V's body into", "a slider for DAZ Studio.")
+        hint(layout, "First make V's body a slider for DAZ Studio.")
         button = big_button(layout, "wm.context_set_enum", text="Set up V's body", icon="FORWARD")
         button.data_path, button.value = "scene.cp77_bridge.tab", "SETUP"
         return
     garments = [c for c in bpy.data.collections if is_garment(c)]
-    layout.row(align=True).prop(s, "kind", expand=True)
-    big_button(layout, "cp77bridge.open_job", highlight=not garments, icon="IMPORT")
     row = layout.row(align=True)
-    row.prop(s, "auto_fit")
-    row.prop(s, "push", text="Out of skin")
-    row = layout.row(align=True)
-    row.prop(s, "live", icon="PLAY" if not s.live else "PAUSE")
-    row = layout.row(align=True)
-    row.operator("cp77bridge.open_project", icon="FILE_FOLDER")
+    row.scale_y = 1.4
+    row.operator("cp77bridge.open_job", text="Open last Send", icon="IMPORT", depress=not garments)
+    row.operator("cp77bridge.open_project", text="", icon="FILE_FOLDER")
+    row.operator("cp77bridge.save_project", text="", icon="FILE_TICK")
+    row.prop(s, "live", text="", icon="PAUSE" if s.live else "PLAY")
     if not garments and (config_folder() / "autosave.blend").is_file():
-        row.operator("cp77bridge.open_project", text="Recover", icon="RECOVER_LAST").recover = True
-    if garments:
-        layout.template_list("CP77_UL_bridge_garments", "", bpy.data, "collections",
-                             s, "garment_index", rows=min(max(len(garments), 2), 6))
-        row = layout.row(align=True)
-        body = meshes_of("BODY", "")
-        eye = row.operator("cp77bridge.visible", text="Body", icon="HIDE_ON" if is_hidden(body) else "HIDE_OFF")
-        eye.kind = "BODY"
-        row.operator("cp77bridge.visible", text="Solo", icon="SOLO_ON").kind = "SOLO"
-        row.operator("cp77bridge.visible", text="Show all", icon="HIDE_OFF").kind = "ALL"
-        if any(len(getattr(g, "cp77_colors", ())) > 1 for g in garments):
-            row = layout.row(align=True)
-            row.operator("cp77bridge.color_set", text="", icon="TRIA_LEFT").step = -1
-            row.prop(s, "color_set", text="")
-            row.operator("cp77bridge.color_set", text="", icon="TRIA_RIGHT").step = 1
-    else:
-        hint(layout, "Dress Genesis in DAZ Studio,", "then run Scripts > CP77 > Send.")
+        layout.operator("cp77bridge.open_project", text="Recover unsaved clothing",
+                        icon="RECOVER_LAST").recover = True
+    if not garments:
+        hint(layout, "Dress Genesis in DAZ Studio, then run", "Scripts > CP77 > Toolkit or Send.")
+        return
+    layout.template_list("CP77_UL_bridge_garments", "", bpy.data, "collections",
+                         s, "garment_index", rows=min(max(len(garments), 3), 7))
+    row = layout.row(align=True)
+    group = row.row(align=True)
+    body = meshes_of("BODY", "")
+    group.operator("cp77bridge.visible", text="", icon="HIDE_ON" if is_hidden(body) else "OUTLINER_OB_ARMATURE"
+                   ).kind = "BODY"
+    group.operator("cp77bridge.visible", text="", icon="SOLO_ON").kind = "SOLO"
+    group.operator("cp77bridge.visible", text="", icon="HIDE_OFF").kind = "ALL"
+    row.separator(factor=0.6)
+    group = row.row(align=True)
+    group.operator("cp77bridge.problems", text="", icon="ERROR", depress=problems_shown())
+    group.operator("cp77bridge.ghost", text="", icon="MOD_WIREFRAME", depress=bool(ghosts()))
+    group.operator("cp77bridge.game_view", text="", icon="HIDE_OFF" if not game_view_on() else "VIS_SEL_11",
+                   depress=game_view_on())
+    if any(len(getattr(g, "cp77_colors", ())) > 1 for g in garments):
+        row.separator(factor=0.6)
+        group = row.row(align=True)
+        group.operator("cp77bridge.color_set", text="", icon="TRIA_LEFT").step = -1
+        group.prop(s, "color_set", text="")
+        group.operator("cp77bridge.color_set", text="", icon="TRIA_RIGHT").step = 1
+    if problems_shown():
+        hint(layout, "Red: stretched · purple: inside the skin", icon="ERROR")
+    elif ghosts():
+        hint(layout, "Blue wire: the shape from DAZ Studio", icon="MOD_WIREFRAME")
 
 
 def draw_details(layout, s, _context):
     garment = s.garment
     if s.item_files:
-        row = layout.row(align=True)
-        row.prop(garment, "cp77_title")
-        fields(layout, garment, "cp77_outfit_slot")
+        layout.prop(garment, "cp77_title")
+        layout.prop(garment, "cp77_outfit_slot")
     else:
-        fields(layout, garment, "cp77_file")
-    layout.prop(garment, "cp77_thin")
-    if garment.cp77_thin:
-        layout.row().prop(garment, "cp77_thin_mode", expand=True)
+        layout.prop(garment, "cp77_file")
+    row = layout.row(align=True)
+    row.prop(garment, "cp77_kind", expand=True)
+    row = layout.row(heading="See-through")
+    row.prop(garment, "cp77_thin", text="")
+    sub = row.row(align=True)
+    sub.active = garment.cp77_thin
+    sub.prop(garment, "cp77_thin_mode", expand=True)
     if garment.cp77_outfit_slot == "Feet":
         fields(layout, garment, "cp77_feet", "cp77_heel")
     meshes = body_meshes(garment)
     if len(meshes) > 1:
         column = layout.column(align=True)
+        column.use_property_split = False
         for obj in meshes:
             row = column.row(align=True)
             eye = row.operator("cp77bridge.visible", text="",
                                icon="HIDE_ON" if is_hidden([obj]) else "HIDE_OFF", emboss=False)
             eye.kind, eye.name = "OBJECT", obj.name
             row.label(text=obj.name)
-            side = row.row()
-            side.alignment, side.enabled = "RIGHT", False
-            side.label(text=f"{len(obj.data.vertices):,}")
+            side_text(row, f"{len(obj.data.vertices):,}")
+    row = layout.row(align=True)
+    kept = snapshots(garment)
+    row.operator("cp77bridge.snapshot", text="Snapshot", icon="CAMERA_DATA").number = -1
+    row.menu("CP77_MT_bridge_snapshots", text=f"Back ({len(kept)})" if kept else "Back", icon="LOOP_BACK")
 
 
 def draw_colors(layout, s, _context):
@@ -17879,7 +18912,7 @@ def draw_colors(layout, s, _context):
     if partners:
         hint(layout, "Same colour on " + ", ".join(g.cp77_title or g.name for g, _c in partners), icon="LINKED")
     elif color.lonely:
-        hint(layout, "No matching colour on the other parts of the set", icon="UNLINKED")
+        hint(layout, "No matching colour on the other parts", icon="UNLINKED")
     drawn = []
     for part in garment.cp77_colors[garment.cp77_color].parts:
         if not part.material or part.material in drawn:
@@ -17908,89 +18941,268 @@ def draw_garment_more(layout, s, _context):
 def draw_motion(layout, s, _context):
     layout.prop(s, "pose")
     row = layout.row(align=True)
-    row.scale_y = 1.3
-    row.operator("cp77bridge.pose", text="Test").repair = False
-    row.operator("cp77bridge.pose", text="Test and fix", depress=True).repair = True
+    row.scale_y = 1.25
+    row.operator("cp77bridge.pose", text="Test", icon="PLAY").repair = False
+    row.operator("cp77bridge.pose", text="Test and fix", icon="CHECKMARK", depress=True).repair = True
     row = layout.row(align=True)
-    row.operator("cp77bridge.tighten", icon="FULLSCREEN_EXIT")
-    row.operator("cp77bridge.loosen", icon="FULLSCREEN_ENTER")
+    row.operator("cp77bridge.tighten", text="Tighten", icon="FULLSCREEN_EXIT")
+    row.operator("cp77bridge.loosen", text="Loosen", icon="FULLSCREEN_ENTER")
     row.prop(s, "loosen_by", text="")
     layout.operator("cp77bridge.hollows", icon="MOD_SMOOTH")
 
 
 def draw_weights(layout, s, _context):
-    layout.operator("cp77bridge.paint", icon="WPAINT_HLT")
+    big_button(layout, "cp77bridge.paint", highlight=False, icon="WPAINT_HLT")
     fields(layout, s, "weights", "weight_smooth", "only_selected")
     column = layout.column(align=True)
-    column.operator("cp77bridge.weights", text="Transfer from body")
+    column.operator("cp77bridge.weights", text="Transfer from body", icon="MOD_DATA_TRANSFER")
     row = column.row(align=True)
-    row.operator("cp77bridge.smooth_weights")
-    row.operator("cp77bridge.tidy_weights")
+    row.operator("cp77bridge.smooth_weights", icon="MOD_SMOOTH")
+    row.operator("cp77bridge.tidy_weights", icon="BRUSH_DATA")
     row = column.row(align=True)
-    row.operator("cp77bridge.mirror_weights", text="Left to right").from_left = True
-    row.operator("cp77bridge.mirror_weights", text="Right to left").from_left = False
+    row.operator("cp77bridge.mirror_weights", text="Left → right", icon="MOD_MIRROR").from_left = True
+    row.operator("cp77bridge.mirror_weights", text="Right → left", icon="MOD_MIRROR").from_left = False
 
 
 def draw_cloth(layout, s, _context):
     garment = s.garment
     if garment:
-        box = layout.box()
-        box.label(text="JADE cloth physics", icon="MOD_CLOTH")
-        row = box.row(align=True)
+        layout.label(text="JADE cloth physics", icon="MOD_CLOTH")
+        row = layout.row(align=True)
         row.prop(garment, "cp77_jade", text="")
         row.operator("cp77bridge.jade", text="Apply", icon="CHECKMARK")
         done = garment.get("cp77_jade_done")
         if garment.cp77_jade != "NONE" and done != garment.cp77_jade:
-            hint(box, "Click Apply (export also does it).")
+            hint(layout, "Click Apply (export also does it).")
         elif done:
-            hint(box, f"Uses JADE {JADE.get(done, ('?', 0))[0]}.")
+            hint(layout, f"Uses JADE {JADE.get(done, ('?', 0))[0]}.", icon="CHECKMARK")
         if garment.cp77_jade != "NONE":
-            row = box.row(align=True)
-            row.operator("cp77bridge.jade_paint", text="Paint physics", icon="BRUSH_DATA",
+            row = layout.row(align=True)
+            row.operator("cp77bridge.jade_paint", text="Paint", icon="BRUSH_DATA",
                          depress=bool(garment.get("cp77_jade_paint")))
             row.operator("cp77bridge.jade_auto", text="Automatic", icon="LOOP_BACK")
             if garment.get("cp77_jade_paint"):
-                hint(box, "Painted: 1 moves with the cloth, 0 follows the body. Apply after painting.")
+                hint(layout, "1 moves with the cloth, 0 follows the body.")
             names = garment_materials(garment)
             if len(names) > 1:
                 still = jade_still(garment, keep=False)
-                box.label(text="Stays on the body (garters, belts):")
-                column = box.column(align=True)
+                column = layout.column(align=True)
+                column.label(text="Stays on the body:")
                 for name in names:
                     column.operator("cp77bridge.jade_still", text=name,
                                     icon="CHECKBOX_HLT" if name in still else "CHECKBOX_DEHLT").name = name
-    layout.label(text="Other cloth rig (.glb):")
-    layout.operator("cp77bridge.import_base", icon="IMPORT")
-    layout.prop(s, "base")
+        layout.separator(factor=0.6)
+    layout.label(text="Other cloth rig", icon="ARMATURE_DATA")
+    row = layout.row(align=True)
+    row.prop(s, "base", text="")
+    row.operator("cp77bridge.import_base", text="", icon="IMPORT")
     layout.operator("cp77bridge.drape", icon="MOD_CLOTH")
 
 
 def draw_conversion(layout, s, _context):
-    hint(layout, "Used when clothing is opened.")
-    fields(layout, s, "body", "auto_fit", "shape", "budget", "split", "push", "hug", "gap", "hollows", "repair",
-           "loosen", "double")
+    row = layout.row(align=True)
+    row.menu("CP77_MT_bridge_presets", text=s.preset or "Presets", icon="PRESET")
+    op = row.operator("cp77bridge.preset", text="", icon="ADD")
+    op.action = "SAVE"
+    column = layout.column(heading="Clothing")
+    column.prop(s, "kind")
+    column.prop(s, "body")
+    column = layout.column(heading="Fit")
+    column.prop(s, "auto_fit")
+    if s.auto_fit:
+        column.prop(s, "shape")
+    column.prop(s, "push")
+    column.prop(s, "hug")
+    column.prop(s, "gap")
+    column = layout.column(heading="Mesh")
+    column.prop(s, "budget")
+    column.prop(s, "split")
+    column.prop(s, "hollows")
+    column.prop(s, "double")
+    column = layout.column(heading="Repair")
+    column.prop(s, "repair")
+    column.prop(s, "loosen")
     layout.operator("cp77bridge.reset", icon="LOOP_BACK")
 
 
 def draw_mod(layout, s, _context):
     layout.use_property_split = True
     garments = any(is_garment(c) for c in bpy.data.collections)
-    fields(layout, s, "mod_name")
+    layout.prop(s, "mod_name")
     row = layout.row(align=True)
     row.prop(s, "line_name")
-    row.operator("cp77bridge.name_ideas", text="Ideas", icon="FONTPREVIEW")
-    fields(layout, s, "author")
+    row.operator("cp77bridge.name_ideas", text="", icon="FONTPREVIEW")
+    layout.prop(s, "author")
     if not wolvenkit_cli(s.cli)[0]:
-        box = layout.box()
-        box.label(text="WolvenKit.CLI is needed", icon="ERROR")
-        box.prop(s, "cli", text="")
-    column = layout.column(align=True)
-    big_button(column, "cp77bridge.build", text="Export and install", highlight=garments,
-               icon="PLAY").install = True
-    column.operator("cp77bridge.build", icon="PACKAGE").install = False
+        row = layout.row(align=True)
+        row.alert = True
+        row.prop(s, "cli", text="WolvenKit.CLI", icon="ERROR")
+    layout.separator(factor=0.4)
+    row = layout.row(align=True)
+    row.scale_y = 1.4
+    row.operator("cp77bridge.build", text="Export and install", icon="PLAY", depress=garments).install = True
+    row.operator("cp77bridge.build", text="", icon="PACKAGE").install = False
     if STATUS["last"]:
         done = STATUS["last"][1] == ""
         hint(layout, *filter(None, STATUS["last"]), icon="CHECKMARK" if done else "ERROR")
+
+
+def draw_check(layout, s, _context):
+    found = all_checks(s)
+    errors = sum(icon == "ERROR" for icon, _text, _name in found)
+    row = layout.row(align=True)
+    row.label(text="Ready to export" if not errors else f"{errors} to fix",
+              icon="CHECKMARK" if not errors else "ERROR")
+    row.operator("cp77bridge.check", text="Check now", icon="VIEWZOOM")
+    column = layout.column(align=True)
+    shown = sorted(found, key=lambda f: f[0] != "ERROR")
+    for icon, text, name in shown[:9]:
+        if name:
+            column.operator("cp77bridge.pick", text=text, icon=icon, emboss=False).name = name
+        else:
+            column.label(text=text, icon=icon)
+    if len(shown) > 9:
+        hint(column, f"and {len(shown) - 9} more")
+
+
+def draw_store(layout, s, _context):
+    layout.active = s.atelier
+    row = layout.row(align=True)
+    row.prop(s, "store_name", text="Name")
+    row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
+    row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
+    layout.row().prop(s, "store_mode", expand=True)
+    if s.store_mode == "JOIN":
+        hint(layout, "Only the items go in this mod; players need the store's mod.")
+        layout.prop(s, "store_link")
+    else:
+        layout.prop(s, "store_icon")
+    row = layout.row(align=True)
+    row.operator("cp77bridge.store_only", icon="HOME")
+    row.operator("cp77bridge.store_mod", icon="PACKAGE")
+
+
+def draw_share(layout, s, _context):
+    layout.prop(s, "version")
+    row = layout.row(align=True)
+    row.scale_y = 1.2
+    row.operator("cp77bridge.poster", text="Poster", icon="IMAGE_DATA")
+    row.operator("cp77bridge.release", text="ZIP", icon="PACKAGE")
+    row.operator("cp77bridge.nexus_page", text="Nexus page", icon="TEXT")
+    column = layout.column(heading="Nexus page")
+    for name in ("logo_url", "poster_url", "nexus_extra", "credits"):
+        column.prop(s, name)
+
+
+def draw_mod_more(layout, s, _context):
+    fields(layout, s, "prefix", "appearance", "item_files", "daz_colors",
+           *(["match_colors", "fancy_colors"] if s.daz_colors else []), "all_bodies")
+    fields(layout, s, "support", *(["support_offset", "presses"] if s.support else []))
+    fields(layout, s, "textures", *(["texture_size"] if s.textures else []))
+
+
+def draw_glb(layout, s, _context):
+    hint(layout, "To build the mod in WolvenKit yourself.")
+    layout.prop(s, "output")
+    layout.operator("cp77bridge.finish", icon="EXPORT")
+
+
+def draw_body(layout, s, _context):
+    layout.use_property_split = False
+    prepared = STATUS.get("codes") or {}
+    column = layout.column(align=True)
+    for key, code in prepared.items():
+        row = column.row(align=True)
+        row.label(text=key, icon="CHECKMARK")
+        side_text(row, f"{{body}} = {code}")
+    found = scan_body_mods(s) if game_folder(s.game) else []
+    ready = set(prepared.values())
+    new = [e for e in found if e["code"] not in ready]
+    layout.separator(factor=0.5)
+    row = layout.row(align=True)
+    row.label(text=f"Body mods in the game: {len(found)}", icon="ARMATURE_DATA")
+    row.operator("cp77bridge.body_mods", text="", icon="FILE_REFRESH").scan = True
+    if found:
+        column = layout.column(align=True)
+        for entry in found:
+            row = column.row(align=True)
+            done = entry["code"] in ready
+            row.label(text=entry["label"], icon="CHECKMARK" if done else "DOT")
+            op = row.operator("cp77bridge.body_mods", text="Again" if done else "Set up", emboss=not done)
+            op.code = entry["code"]
+        if new:
+            big_button(layout, "cp77bridge.body_mods", text=f"Set up {len(new)} new body mod"
+                       f"{'s' if len(new) > 1 else ''}", icon="FORWARD")
+    elif not game_folder(s.game):
+        hint(layout, "Set the game folder to find body mods.")
+    else:
+        hint(layout, "None found in archive/pc/mod.")
+    layout.separator(factor=0.5)
+    layout.use_property_split = True
+    column = layout.column(heading="By hand")
+    column.prop(s, "figure")
+    if s.figure == "CUSTOM":
+        column.prop(s, "figure_file")
+    column.prop(s, "label")
+    column.prop(s, "code")
+    layout.operator("cp77bridge.prepare", icon="IMPORT", depress=not STATUS["bodies"])
+
+
+def draw_folders(layout, s, _context):
+    column = layout.column()
+    checks = {"library": lambda v: bool(v.strip()) and Path(bpy.path.abspath(v)).is_dir(),
+              "game": lambda v: game_folder(v) is not None,
+              "cli": lambda v: wolvenkit_cli(v)[0] is not None,
+              "jade_folder": lambda v: not v.strip() or Path(bpy.path.abspath(v)).is_dir()}
+    for name, label in (("library", "DAZ library"), ("game", "Game"), ("cli", "WolvenKit"),
+                        ("projects", "Projects"), ("output", "Output"), ("jade_folder", "JADE")):
+        row = column.row(align=True)
+        row.prop(s, name, text=label)
+        if name in checks:
+            try:
+                good = checks[name](getattr(s, name))
+            except (OSError, ValueError):
+                good = False
+            row.label(text="", icon="CHECKMARK" if good else "ERROR")
+
+
+def draw_speed(layout, s, _context):
+    layout.use_property_split = False
+    grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+    for name in ("engine", "hot", "cli_threads", "gpu"):
+        grid.prop(s, name)
+    notes = []
+    if s.engine and ENGINE["tried"]:
+        notes.append(f"Engine: {ENGINE['cores']} threads" if ENGINE["lib"] else "Engine not loaded")
+    if s.gpu and GPU["device"]:
+        notes.append(GPU["name"] if GPU["device"] == "GPU" else "No GPU for Cycles")
+    if notes:
+        hint(layout, " · ".join(notes), icon="CHECKMARK")
+    log = timing_log()
+    column = layout.column(align=True)
+    for kind in ("import", "export"):
+        summary = timing_summary(kind, log)
+        last = next((r for r in reversed(log) if r.get("kind") == kind), None)
+        row = column.row()
+        row.label(text=summary[0].upper() + summary[1:] if summary else f"No {kind} timed yet",
+                  icon="IMPORT" if kind == "import" else "EXPORT")
+        if last:
+            side_text(row, duration(last["seconds"]))
+            for name, seconds in list(last.get("phases", {}).items())[:4]:
+                sub = column.row()
+                sub.enabled = False
+                sub.label(text=f"    {name}")
+                side_text(sub, duration(seconds))
+    if log:
+        layout.operator("cp77bridge.clear_times", icon="TRASH")
+
+
+def draw_about(layout, s, _context):
+    layout.use_property_split = False
+    layout.prop(s, "auto_check")
+    layout.operator("cp77bridge.update", icon="FILE_REFRESH")
+    hint(layout, "Shift+Alt+C in the viewport: quick menu", icon="EVENT_C")
+    draw_credits(layout)
 
 
 def mod_problems(s):
@@ -18023,117 +19235,6 @@ def mod_problems(s):
     return found
 
 
-def draw_check(layout, s, _context):
-    problems = mod_problems(s)
-    if not any(icon == "ERROR" for icon, _text in problems):
-        layout.label(text="Ready to export", icon="CHECKMARK")
-    column = layout.column(align=True)
-    for icon, text in problems:
-        column.label(text=text, icon=icon)
-
-
-def draw_store(layout, s, _context):
-    layout.active = s.atelier
-    row = layout.row(align=True)
-    row.prop(s, "store_name", text="Name")
-    row.menu("CP77_MT_bridge_stores", text="", icon="DOWNARROW_HLT")
-    row.operator("cp77bridge.store", text="", icon="ADD").action = "SAVE"
-    layout.menu("CP77_MT_bridge_stores", text="Choose a store you already have", icon="HOME")
-    layout.row().prop(s, "store_mode", expand=True)
-    if s.store_mode == "JOIN":
-        hint(layout, "Only the items go in this mod. Players need the mod with the store too.")
-        layout.prop(s, "store_link")
-    else:
-        layout.prop(s, "store_icon")
-    row = layout.row(align=True)
-    row.operator("cp77bridge.store_only", icon="HOME")
-    row.operator("cp77bridge.store_mod", icon="PACKAGE")
-
-
-def draw_share(layout, s, _context):
-    layout.prop(s, "version")
-    row = layout.row(align=True)
-    row.operator("cp77bridge.poster", text="Poster")
-    row.operator("cp77bridge.release", text="ZIP for Nexus")
-    box = layout.box()
-    box.label(text="Nexus page", icon="URL")
-    column = box.column(align=True)
-    for name in ("logo_url", "poster_url", "nexus_extra", "credits"):
-        column.prop(s, name)
-    row = box.row()
-    row.scale_y = 1.3
-    row.operator("cp77bridge.nexus_page", text="Make page (BBCode)", icon="TEXT")
-
-
-def draw_mod_more(layout, s, _context):
-    fields(layout, s, "prefix", "appearance", "item_files", "daz_colors",
-           *(["match_colors", "fancy_colors"] if s.daz_colors else []), "all_bodies")
-    fields(layout, s, "support", *(["support_offset", "presses"] if s.support else []))
-    fields(layout, s, "textures", *(["texture_size"] if s.textures else []))
-
-
-def draw_glb(layout, s, _context):
-    hint(layout, "To build the mod in WolvenKit yourself.")
-    layout.prop(s, "output")
-    layout.operator("cp77bridge.finish", icon="EXPORT")
-
-
-def draw_body(layout, s, _context):
-    if STATUS["bodies"]:
-        hint(layout, f"Ready: {', '.join(STATUS['bodies'])}", icon="CHECKMARK")
-    fields(layout, s, "figure", *(["figure_file"] if s.figure == "CUSTOM" else []), "label", "code")
-    big_button(layout, "cp77bridge.prepare", highlight=not STATUS["bodies"])
-
-
-def draw_folders(layout, s, _context):
-    column = layout.column()
-    for name, label in (("library", "DAZ library"), ("game", "Game"), ("cli", "WolvenKit"),
-                        ("projects", "Projects"), ("output", "Output"), ("jade_folder", "JADE")):
-        column.prop(s, name, text=label)
-
-
-def draw_speed(layout, s, _context):
-    layout.use_property_split = False
-    layout.prop(s, "engine")
-    if s.engine and ENGINE["tried"]:
-        hint(layout, f"Engine on, {ENGINE['cores']} processor threads" if ENGINE["lib"] else
-             "Engine could not load: Blender's own tools are used", icon="CHECKMARK" if ENGINE["lib"] else "INFO")
-    layout.prop(s, "hot")
-    layout.prop(s, "cli_threads")
-    layout.prop(s, "gpu")
-    if s.gpu and GPU["device"]:
-        hint(layout, f"Renders on {GPU['name']}" if GPU["device"] == "GPU" else
-             "No graphics card found that Cycles can use", icon="CHECKMARK" if GPU["device"] == "GPU" else "INFO")
-    log = timing_log()
-    column = layout.column(align=True)
-    for kind in ("import", "export"):
-        summary = timing_summary(kind, log)
-        column.label(text=summary[0].upper() + summary[1:] if summary else f"No {kind} timed yet",
-                     icon="IMPORT" if kind == "import" else "EXPORT")
-    for kind in ("import", "export"):
-        last = next((r for r in reversed(log) if r.get("kind") == kind), None)
-        if not last:
-            continue
-        column.separator()
-        column.label(text=f"Last {kind}: {duration(last['seconds'])}, {last.get('garments', 0)} garments" +
-                     (f" on {last['gpu']}" if last.get("gpu") else ""))
-        for name, seconds in list(last.get("phases", {}).items())[:6]:
-            row = column.row()
-            row.label(text=f"    {name}")
-            side = row.row()
-            side.alignment = "RIGHT"
-            side.label(text=duration(seconds))
-    if log:
-        layout.operator("cp77bridge.clear_times", icon="TRASH")
-
-
-def draw_about(layout, s, _context):
-    layout.use_property_split = False
-    layout.prop(s, "auto_check")
-    layout.operator("cp77bridge.update", icon="FILE_REFRESH")
-    draw_credits(layout)
-
-
 def has_garment(s):
     return bool(s.garment) and is_garment(s.garment)
 
@@ -18161,7 +19262,7 @@ PANELS = (  # tab, name, label ("" = no header), drawing, options
     ("MOD", "share", "Share", draw_share, {}),
     ("MOD", "mod_more", "Options", draw_mod_more, {"closed": True}),
     ("MOD", "glb", "Export .glb only", draw_glb, {"closed": True}),
-    ("SETUP", "body", "V's body", draw_body, {}),
+    ("SETUP", "body", "Bodies", draw_body, {}),
     ("SETUP", "folders", "Folders", draw_folders, {"when": is_ready}),
     ("SETUP", "speed", "Speed", draw_speed, {}),
     ("SETUP", "about", "About", draw_about, {}),
@@ -18192,8 +19293,8 @@ def make_panel(order, tab, name, label, drawing, options):
         "poll": classmethod(poll), "draw": draw, **({"draw_header": draw_header} if toggle else {})})
 
 
-CLASSES = [item for name, item in list(globals().items())
-           if name.startswith(("CP77_OT_", "CP77_MT_", "CP77_UL_"))]
+CLASSES = [snapshot_first(item) if getattr(item, "bl_idname", "") in SNAPSHOT_BEFORE else item
+           for name, item in list(globals().items()) if name.startswith(("CP77_OT_", "CP77_MT_", "CP77_UL_"))]
 CLASSES += [make_panel(order, *row) for order, row in enumerate(PANELS)]
 CLASSES = [CP77ColorPart, CP77Color, CP77BridgePreferences, CP77BridgeSettings, *CLASSES]
 
@@ -18204,7 +19305,29 @@ def garment_props():
         if re.search("[A-Za-z0-9]", value):
             garment["cp77_item"] = safe_name(value)
 
+    def get_kind(garment):
+        return 1 if garment_kind(garment) == "DRESS" else 0
+
+    def set_kind(garment, value):
+        kind = "DRESS" if value == 1 else "TIGHT"
+        if kind == garment_kind(garment):
+            return
+        garment["cp77_kind_set"] = kind
+        if garment.get("cp77_job"):
+            KIND_CHANGE["name"] = garment.name
+            if bpy.app.timers.is_registered(rebuild_kind):
+                bpy.app.timers.unregister(rebuild_kind)
+            bpy.app.timers.register(rebuild_kind, first_interval=0.2)
+
     return {
+        "cp77_kind": EnumProperty(
+            name="Type", get=get_kind, set=set_kind,
+            description="How this garment is read from DAZ Studio. Changing it builds the garment again "
+                        "from what DAZ Studio sent (hand edits on it are lost; take a snapshot first)",
+            items=[("TIGHT", "Tight", "Bikini, lingerie and other clothing close to the skin: the shape "
+                                      "from DAZ Studio is kept and only fitted to the skin"),
+                   ("DRESS", "Dress", "Dresses and skirts draped with dForce: simulation result, refit "
+                                      "from plain Genesis, frills follow the dress")]),
         "cp77_export": BoolProperty(
             name="Export", default=True, description="Put this garment in the mod"),
         "cp77_title": StringProperty(name="Name", description="Name of the item in the game"),
@@ -18351,6 +19474,7 @@ def register():
             getattr(bpy.app.handlers, name).append(handler)
     bpy.app.timers.register(first_load, first_interval=0.1)
     if not bpy.app.background:
+        add_keymap()
         bpy.app.timers.register(backup_timer, first_interval=BACKUP_SECONDS, persistent=True)
         bpy.app.timers.register(watch_jobs, first_interval=2.0, persistent=True)
 
@@ -18364,6 +19488,7 @@ def unregister():
     if bpy.app.timers.is_registered(watch_jobs):
         bpy.app.timers.unregister(watch_jobs)
     stop_watching()
+    remove_keymap()
     drop_pictures()
     del bpy.types.Scene.cp77_bridge
     for name in garment_props():
